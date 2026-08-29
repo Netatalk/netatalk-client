@@ -115,21 +115,23 @@ int main(int argc, char **argv)
     };
     /* FPLogin with the guest UAM, which has no info. */
     static const unsigned char login_parameters[24] = {
-        afpLogin, 6, 'A', 'F', 'P', '3', '.', '4',
+        afpLogin, 6, 'A', 'F', 'P', '2', '.', '2',
         15, 'N', 'o', ' ', 'U', 's', 'e', 'r', ' ',
         'A', 'u', 't', 'h', 'e', 'n', 't',
     };
     /* FPLoginExt for DHX2 as user "abc": both lengths lie at odd offsets,
      * and a pad byte precedes the info. */
-    static const unsigned char loginext_odd_parameters[28] = {
+    static const unsigned char loginext_odd_parameters[36] = {
         afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
-        4, 'D', 'H', 'X', '2', 3, 0, 3, 'a', 'b', 'c', 3, 0, 0, 0, 1, 2,
+        4, 'D', 'H', 'X', '2', 3, 0x08, 0, 1, 3, 0, 3, 'a', 'b', 'c',
+        3, 0x08, 0, 1, 3, 0, 0, 0, 1, 2,
     };
     /* FPLoginExt for SRP as user "test": the empty path's length lies at an
      * odd offset, and a pad byte precedes the info. */
-    static const unsigned char loginext_parameters[28] = {
+    static const unsigned char loginext_parameters[36] = {
         afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
-        3, 'S', 'R', 'P', 3, 0, 4, 't', 'e', 's', 't', 3, 0, 0, 0, 1, 2,
+        3, 'S', 'R', 'P', 3, 0x08, 0, 1, 3, 0, 4, 't', 'e', 's', 't',
+        3, 0x08, 0, 1, 3, 0, 0, 0, 1, 2,
     };
     /* FPSetExtAttr of "n" on "f" in directory 2, 1 MiB: the name leaves
      * the value's size at an odd offset. */
@@ -139,6 +141,7 @@ int main(int argc, char **argv)
         3, 0x08, 0, 1, 3, 0, 1, 'f',
         0, 1, 'n', 0, 0x10, 0, 0,
     };
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
     static struct afp_versions afp34 = { "AFP3.4", 34 };
     char auth_info[2] = { 1, 2 };
     struct afp_volume volume;
@@ -177,18 +180,24 @@ int main(int argc, char **argv)
     CHECK(afp_setextattr(&volume, 2, 0, 0, "f", 1, "n", sizeof(data) - 33,
                          data) == 0 && sent_subcommand == afpSetExtAttr);
     volume.server->quantum = 0;
-    volume.server->using_version = &afp34;
-    CHECK(afp_login(volume.server, "No User Authent", NULL, 0, NULL) == 0);
+    volume.server->using_version = &afp22;
+    CHECK(afp_login_initial(volume.server, "No User Authent", NULL, 0,
+                            NULL, 0, NULL) == 0);
     CHECK(sent_subcommand == afpLogin && sent_size == 40);
     CHECK(memcmp(sent_head + 16, login_parameters, 24) == 0);
-    CHECK(afp_loginext(volume.server, "DHX2", "abc", auth_info,
-                       sizeof(auth_info), NULL) == 0);
-    CHECK(sent_subcommand == afpLoginExt && sent_size == 44
-          && memcmp(sent_head + 16, loginext_odd_parameters, 28) == 0);
-    CHECK(afp_loginext(volume.server, "SRP", "test", auth_info,
-                       sizeof(auth_info), NULL) == 0);
-    CHECK(sent_subcommand == afpLoginExt && sent_size == 44);
-    CHECK(memcmp(sent_head + 16, loginext_parameters, 28) == 0);
+    volume.server->using_version = &afp34;
+    CHECK(afp_login_initial(volume.server, "DHX2", "abc", 1, auth_info,
+                            sizeof(auth_info), NULL) == 0);
+    CHECK(sent_subcommand == afpLoginExt
+          && sent_size == 16 + sizeof(loginext_odd_parameters)
+          && memcmp(sent_head + 16, loginext_odd_parameters,
+                    sizeof(loginext_odd_parameters)) == 0);
+    CHECK(afp_login_initial(volume.server, "SRP", "test", 0, auth_info,
+                            sizeof(auth_info), NULL) == 0);
+    CHECK(sent_subcommand == afpLoginExt
+          && sent_size == 16 + sizeof(loginext_parameters));
+    CHECK(memcmp(sent_head + 16, loginext_parameters,
+                 sizeof(loginext_parameters)) == 0);
     /* A wait goes to the send as given, the sentinel of the default too. */
     CHECK(afp_getsrvrmsg(volume.server, AFPMESG_LOGIN, 1, DSI_DEFAULT_TIMEOUT,
                          NULL) == 0 && sent_subcommand == afpGetSrvrMsg
