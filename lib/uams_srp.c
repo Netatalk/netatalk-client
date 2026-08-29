@@ -180,8 +180,8 @@ int srp_login(struct afp_server *server, char *username, char *passwd)
     }
 
     rbuf.size = 0;
-    ret = afp_loginext(server, "SRP", username,
-                       (char *)init_marker, sizeof(init_marker), &rbuf);
+    ret = afp_login_initial(server, "SRP", username, 0,
+                            init_marker, sizeof(init_marker), &rbuf);
 
     if (ret != kFPAuthContinue) {
         if (ret == SRP_AUTH_FAILURE) {

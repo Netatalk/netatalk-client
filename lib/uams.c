@@ -38,6 +38,7 @@
 #endif
 
 #include "afp_internal.h"
+#include "codepage.h"
 #include "compat.h"
 #include "dsi.h"
 #include "uam_registry.h"
@@ -47,6 +48,7 @@
 struct afp_uam {
     unsigned int bitmap;
     char name[AFP_UAM_LENGTH];
+    int min_version;
     int (*do_server_login)(struct afp_server *server, char *username,
                            char *password);
     int (*do_server_passwd)(struct afp_server * server, char *username,
@@ -59,23 +61,31 @@ static struct afp_uam *uam_base = NULL;
 static int noauth_login(struct afp_server *server, char *username,
                         char *passwd);
 
-static struct afp_uam uam_noauth =
-{UAM_NOUSERAUTHENT, "No User Authent", &noauth_login, NULL, NULL};
+static struct afp_uam uam_noauth = {
+    UAM_NOUSERAUTHENT, "No User Authent", 0, &noauth_login, NULL, NULL
+};
 static struct afp_uam uam_cleartxt = {
-    UAM_CLEARTXTPASSWRD, "Cleartxt Passwrd", &cleartxt_login,
+    UAM_CLEARTXTPASSWRD, "Cleartxt Passwrd", 0, &cleartxt_login,
     &cleartxt_passwd, NULL
 };
 #ifdef HAVE_LIBGCRYPT
-static struct afp_uam uam_randnum =
-{UAM_RANDNUMEXCHANGE, "Randnum Exchange", &randnum_login, &randnum_passwd, NULL};
-static struct afp_uam uam_randnum2 =
-{UAM_2WAYRANDNUM, "2-Way Randnum Exchange", &randnum2_login, &randnum_passwd, NULL};
-static struct afp_uam uam_dhx =
-{UAM_DHCAST128, "DHCAST128", &dhx_login, &dhx_passwd, NULL};
-static struct afp_uam uam_dhx2 =
-{UAM_DHX2, "DHX2", &dhx2_login, &dhx2_passwd, NULL};
-static struct afp_uam uam_srp =
-{UAM_SRP, "SRP", &srp_login, NULL, NULL};
+static struct afp_uam uam_randnum = {
+    UAM_RANDNUMEXCHANGE, "Randnum Exchange", 20, &randnum_login,
+    &randnum_passwd, NULL
+};
+static struct afp_uam uam_randnum2 = {
+    UAM_2WAYRANDNUM, "2-Way Randnum Exchange", 21, &randnum2_login,
+    &randnum_passwd, NULL
+};
+static struct afp_uam uam_dhx = {
+    UAM_DHCAST128, "DHCAST128", 22, &dhx_login, &dhx_passwd, NULL
+};
+static struct afp_uam uam_dhx2 = {
+    UAM_DHX2, "DHX2", 22, &dhx2_login, &dhx2_passwd, NULL
+};
+static struct afp_uam uam_srp = {
+    UAM_SRP, "SRP", 30, &srp_login, NULL, NULL
+};
 
 #endif /* HAVE_LIBGCRYPT */
 
@@ -165,6 +175,38 @@ unsigned int find_uam_by_name(const char *name)
 }
 
 /*!
+ * @brief Return the mask of registered UAMs eligible for an AFP version
+ *
+ * @param[in] afp_version  AFP version number (e.g. 22 for AFP 2.2, 30 for 3.0)
+ * @returns bitmask of registered UAMs whose minimum AFP version is met
+ */
+unsigned int uams_for_afp_version(int afp_version)
+{
+    unsigned int mask = 0;
+
+    for (struct afp_uam *u = uam_base; u != NULL; u = u->next) {
+        if (afp_version >= u->min_version) {
+            mask |= u->bitmap;
+        }
+    }
+
+    return mask;
+}
+
+/*!
+ * @brief Return the minimum AFP version number required by a UAM
+ *
+ * @param[in] uam  single UAM bit from uam_registry.h
+ * @returns minimum AFP version number (e.g. 30 for AFP 3.0), or 0 when
+ *          unrestricted or unknown
+ */
+int uam_min_afp_version(unsigned int uam)
+{
+    struct afp_uam *u = find_uam_by_bitmap(uam);
+    return u != NULL ? u->min_version : 0;
+}
+
+/*!
  * @brief Register the client's UAMs
  *
  * @returns 0, or -1 when one does not register
@@ -196,7 +238,8 @@ static int noauth_login(
     char *passwd _U_
 )
 {
-    return afp_login(server, "No User Authent", NULL, 0, NULL);
+    return afp_login_initial(server, "No User Authent", NULL, 0,
+                             NULL, 0, NULL);
 }
 
 int afp_dologin(struct afp_server *server,
@@ -210,6 +253,15 @@ int afp_dologin(struct afp_server *server,
         return -1;
     }
 
+    if (u->min_version > 0
+            && (server == NULL || server->using_version == NULL
+                || server->using_version->av_number < u->min_version)) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "%s requires AFP %d.%d or later",
+                       u->name, u->min_version / 10, u->min_version % 10);
+        return kFPBadVersNum;
+    }
+
     return u->do_server_login(server, username, passwd);
 }
 
@@ -218,6 +270,7 @@ int afp_dopasswd(struct afp_server *server,
                  char *oldpasswd, char *newpasswd)
 {
     struct afp_uam * u;
+    char legacy_username[AFPC_MAX_USERNAME_LEN] = { 0 };
 
     if ((u = find_uam_by_bitmap(uam)) == NULL) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
@@ -230,6 +283,27 @@ int afp_dopasswd(struct afp_server *server,
                        "afp_dopasswd -- UAM %s does not support password change",
                        u->name);
         return kFPCallNotSupported;
+    }
+
+    if (server->using_version->av_number < 30) {
+        /* Validate the source, then apply the Pascal limit to wire bytes. */
+        if (afp_validate_utf8_name(username, SIZE_MAX, NULL) != 0
+                || (*username != '\0'
+                    && convert_utf8_to_mac_roman(username, strlen(username),
+                                                 legacy_username,
+                                                 sizeof(legacy_username)) != 0)) {
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "Username cannot be encoded for legacy AFP 2.x");
+            return -1;
+        }
+
+        if (afp_validate_legacy_username(legacy_username, NULL) != 0) {
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "Username exceeds the legacy AFP 2.x limit");
+            return -1;
+        }
+
+        username = legacy_username;
     }
 
     return u->do_server_passwd(server, username, oldpasswd, newpasswd);

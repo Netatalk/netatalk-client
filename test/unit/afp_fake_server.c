@@ -314,12 +314,34 @@ static size_t status_block(const struct afp_fake_server *fake,
     put16(block, fake->bad_status ? 0xffff : (uint16_t)(p - block));
     p = put_pascal(p, machine);
     put16(block + 2, (uint16_t)(p - block));
-    *p++ = 1;
-    p = put_pascal(p, "AFP3.4");
+    {
+        static const char *const default_versions[] = { "AFP3.4", NULL };
+        const char *const *versions = fake->versions ? fake->versions
+                                      : default_versions;
+        unsigned char *count_pos = p++;
+        unsigned char count = 0;
+
+        for (; versions[count] != NULL; count++) {
+            p = put_pascal(p, versions[count]);
+        }
+
+        *count_pos = count;
+    }
     put16(block + 4, (uint16_t)(p - block));
-    *p++ = 2;
-    p = put_pascal(p, "No User Authent");
-    p = put_pascal(p, "Cleartxt Passwrd");
+    {
+        static const char *const default_uams[] = {
+            "No User Authent", "Cleartxt Passwrd", NULL
+        };
+        const char *const *uams = fake->uams ? fake->uams : default_uams;
+        unsigned char *count_pos = p++;
+        unsigned char count = 0;
+
+        for (; uams[count] != NULL; count++) {
+            p = put_pascal(p, uams[count]);
+        }
+
+        *count_pos = count;
+    }
     put16(block + 6, 0);
     put16(block + 8, fake->status_flags);
     offsets = put16(offsets, (uint16_t)(p - block));

@@ -85,6 +85,8 @@ struct afp_fake_server {
     uint16_t status_flags;  /*!< the flags of the status reply */
     const char *machine_type; /*!< the type reported, or Netatalk4.2.3 */
     const char *server_name;  /*!< the Mac Roman name, or "fake" */
+    const char *const *versions; /*!< AFP versions reported, or AFP3.4 */
+    const char *const *uams;  /*!< UAMs reported, or guest and cleartext */
     uint8_t bad_status;     /*!< whether the status points past its end */
     uint8_t afpd_offsets;   /*!< afpd's four offsets, whatever the type */
     int hold_status_ms;     /*!< ms the status waits for a 2nd connection */

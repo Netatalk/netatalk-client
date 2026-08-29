@@ -3,6 +3,7 @@
  *
  *  Copyright (C) 2007 Alex deVries <alexthepuffin@gmail.com>
  *  Copyright (C) 2026 Andy Lemin (andylemin)
+ *  Copyright (C) 2026 Daniel Markstedt <daniel@mindani.net>
  *
  *  This program can be distributed under the terms of the GNU GPL.
  *  See the file COPYING.
@@ -59,8 +60,20 @@ struct afp_server *afp_server_complete_connection(
     char mesg[MAX_ERROR_LEN];
     unsigned int len = 0;
     memset(loginmsg, 0, AFP_LOGINMESG_LEN);
+
+    if (afp_validate_username(username, NULL) != 0) {
+        errno = EINVAL;
+        goto error;
+    }
+
     server->requested_version = requested_version;
-    strlcpy(server->username, username, sizeof(server->username));
+
+    if (strlcpy(server->username, username, sizeof(server->username))
+            >= sizeof(server->username)) {
+        errno = ENAMETOOLONG;
+        goto error;
+    }
+
     strlcpy(server->password, password, sizeof(server->password));
 
     if (afp_server_open_session(server) != 0) {
@@ -85,22 +98,42 @@ struct afp_server *afp_server_complete_connection(
         goto error;
     }
 
-    using_uam = pick_uam(server->supported_uams, uam_mask);
+    unsigned int version_uams = uams_for_afp_version(
+                                    server->using_version->av_number);
+    using_uam = pick_uam(server->supported_uams & version_uams, uam_mask);
 
     if (using_uam == -1) {
-        log_for_client(priv, AFPFSD, LOG_ERR,
-                       "Could not pick a matching UAM");
+        int incompatible_uam = pick_uam(server->supported_uams, uam_mask);
+        int min_version = incompatible_uam != -1
+                          ? uam_min_afp_version((unsigned int) incompatible_uam)
+                          : 0;
+
+        if (min_version > server->using_version->av_number) {
+            const char *uam_name = uam_bitmap_to_string(
+                                       (unsigned int) incompatible_uam);
+            log_for_client(priv, AFPFSD, LOG_ERR,
+                           "%s requires AFP %d.%d or later",
+                           uam_name != NULL ? uam_name : "Selected UAM",
+                           min_version / 10, min_version % 10);
+        } else {
+            log_for_client(priv, AFPFSD, LOG_ERR,
+                           "Could not pick a matching UAM");
+        }
+
         errno = EPROTONOSUPPORT;
         goto error;
     }
 
     server->using_uam = using_uam;
+    errno = 0;
 
     if (afp_server_login(server, mesg, &len, MAX_ERROR_LEN)) {
+        int login_errno = (errno == EILSEQ || errno == ENAMETOOLONG
+                           || errno == ENOMEM) ? errno : EACCES;
         explicit_bzero(server->password, sizeof(server->password));
         log_for_client(priv, AFPFSD, LOG_ERR,
                        "Login error: %s", mesg);
-        errno = EACCES;
+        errno = login_errno;
         goto error;
     }
 

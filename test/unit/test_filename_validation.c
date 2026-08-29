@@ -107,6 +107,8 @@ int main(int argc, char **argv)
     char legacy_long_source[UINT8_MAX + 2U];
     char legacy_long_name[UINT8_MAX + 2U];
     char *long_url;
+    char *username_url;
+    char too_many_username_chars[AFPC_MAX_USERNAME_CHARS + 2U];
     struct afpc_url parsed_url;
     struct afpc_path owned_path = { 0 };
     struct afpc_path copied_path = { 0 };
@@ -125,9 +127,12 @@ int main(int argc, char **argv)
     supplementary_name_255 = supplementary_utf8_name(AFP_MAX_UTF8_NAME_CHARS);
     converted_supplementary_name = malloc(AFPC_MAX_NAME_BYTES + 1U);
     long_url = malloc(sizeof("afp://server/volume/") + long_path_len);
+    username_url = malloc(sizeof("afp://@server")
+                          + AFPC_MAX_USERNAME_BYTES);
     CHECK(name_255 != NULL && name_256 != NULL && supplementary_name_255 != NULL
           && converted_supplementary_name != NULL);
     CHECK(long_url != NULL);
+    CHECK(username_url != NULL);
     CHECK(afpc_path_set(&owned_path, "/parent", AFPC_MAX_UTF8_PATH_BYTES) == 0);
     CHECK(afpc_path_join(&copied_path, owned_path.data, "child",
                          AFPC_MAX_UTF8_PATH_BYTES) == 0);
@@ -343,10 +348,6 @@ int main(int argc, char **argv)
     CHECK((unsigned char)utf8_path[6] == 3);
     CHECK((unsigned char)legacy_path[0] == kFPLongName);
     CHECK((unsigned char)legacy_path[1] == 3);
-    free(name_255);
-    free(name_256);
-    free(supplementary_name_255);
-    free(converted_supplementary_name);
 
     if (long_url) {
         strcpy(long_url, "afp://server/volume/");
@@ -358,7 +359,103 @@ int main(int argc, char **argv)
         afpc_path_clear(&parsed_url.path);
     }
 
+    if (username_url && supplementary_name_255) {
+        size_t username_len = strlen(supplementary_name_255 + 1);
+        memcpy(username_url, "afp://", strlen("afp://"));
+        memcpy(username_url + strlen("afp://"), supplementary_name_255 + 1,
+               username_len);
+        strcpy(username_url + strlen("afp://") + username_len, "@server");
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, username_url) == 0);
+        CHECK(memcmp(parsed_url.username, supplementary_name_255 + 1,
+                     username_len + 1U) == 0);
+        afpc_path_clear(&parsed_url.path);
+    }
+
+    memset(too_many_username_chars, 'u',
+           sizeof(too_many_username_chars) - 1U);
+    too_many_username_chars[sizeof(too_many_username_chars) - 1U] = '\0';
+
+    if (username_url) {
+        snprintf(username_url,
+                 sizeof("afp://@server") + AFPC_MAX_USERNAME_BYTES,
+                 "afp://%s@server", too_many_username_chars);
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, username_url) != 0);
+        afpc_path_clear(&parsed_url.path);
+    }
+
+    {
+        /* Doubled colons in usernames must not trigger infinite recursion or
+         * under-reads in escape_strrchr(), including across the expanded
+         * authority and 255-character username limits. */
+        char expected_251[252];
+        char expected_255[256];
+        char url_251[sizeof("afp://::@server") + 250U]; //NOSONAR c:S2068: test fixture, not a password
+        char url_255[sizeof("afp://::@server") + 254U]; //NOSONAR c:S2068: test fixture, not a password
+        char url_256[sizeof("afp://::@server") + 255U]; //NOSONAR c:S2068: test fixture, not a password
+        memset(expected_251, 'u', 250U);
+        expected_251[250] = ':';
+        expected_251[251] = '\0';
+        CHECK(snprintf(url_251, sizeof(url_251), "afp://%.*s::@server",
+                       250, expected_251) < (int)sizeof(url_251));
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, url_251) == 0);
+        CHECK(strcmp(parsed_url.username, expected_251) == 0);
+        CHECK(parsed_url.password[0] == '\0');
+        CHECK(strcmp(parsed_url.servername, "server") == 0);
+        afpc_path_clear(&parsed_url.path);
+        memset(expected_255, 'u', 254U);
+        expected_255[254] = ':';
+        expected_255[255] = '\0';
+        CHECK(snprintf(url_255, sizeof(url_255), "afp://%.*s::@server",
+                       254, expected_255) < (int)sizeof(url_255));
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, url_255) == 0);
+        CHECK(strcmp(parsed_url.username, expected_255) == 0);
+        CHECK(parsed_url.password[0] == '\0');
+        afpc_path_clear(&parsed_url.path);
+        CHECK(snprintf(url_256, sizeof(url_256), "afp://%.*s::@server",
+                       255, too_many_username_chars) < (int)sizeof(url_256));
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, url_256) != 0);
+        afpc_path_clear(&parsed_url.path);
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, "afp://::@server") == 0);
+        CHECK(strcmp(parsed_url.username, ":") == 0);
+        CHECK(parsed_url.password[0] == '\0');
+        CHECK(strcmp(parsed_url.servername, "server") == 0);
+        afpc_path_clear(&parsed_url.path);
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url, "afp://user:::pass@server")
+              == 0);
+        CHECK(strcmp(parsed_url.username, "user:") == 0);
+        CHECK(strcmp(parsed_url.password, "pass") == 0);
+        CHECK(strcmp(parsed_url.servername, "server") == 0);
+        afpc_path_clear(&parsed_url.path);
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url,
+                                  "afp://user::name;AUTH=DHX2:pass@server")
+              == 0);
+        CHECK(strcmp(parsed_url.username, "user:name") == 0);
+        CHECK(strcmp(parsed_url.uamname, "DHX2") == 0);
+        CHECK(strcmp(parsed_url.password, "pass") == 0);
+        afpc_path_clear(&parsed_url.path);
+        afp_default_url(&parsed_url);
+        CHECK(afp_parse_url_quiet(&parsed_url,
+                                  "afp://user::name;AUTH=DHX2@server") == 0);
+        CHECK(strcmp(parsed_url.username, "user:name") == 0);
+        CHECK(strcmp(parsed_url.uamname, "DHX2") == 0);
+        CHECK(parsed_url.password[0] == '\0');
+        afpc_path_clear(&parsed_url.path);
+    }
+
     free(long_url);
+    free(username_url);
+    free(name_255);
+    free(name_256);
+    free(supplementary_name_255);
+    free(converted_supplementary_name);
     afpc_path_clear(&owned_path);
     afpc_path_clear(&copied_path);
     return test_tap_finish();
