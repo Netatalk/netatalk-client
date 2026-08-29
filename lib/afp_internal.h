@@ -531,6 +531,8 @@ char *uam_bitmap_to_string(unsigned int bitmap);
 char *get_uam_names_list(char *names, size_t size);
 
 unsigned int default_uams_mask(void);
+unsigned int uams_for_afp_version(int afp_version);
+int uam_min_afp_version(unsigned int uam);
 
 enum afpc_server_type afp_identify_machine_type(const char *machine_type);
 int server_version_parse(const char *text,
@@ -720,14 +722,11 @@ int afp_getappl(struct afp_volume *volume, unsigned int filecreator,
 int afp_getsrvrmsg(struct afp_server *server, unsigned short messagetype,
                    unsigned char utf8, int wait, char *mesg);
 
-int afp_login(struct afp_server *server, const char *uaname,
-              char *userauthinfo, unsigned int userauthinfo_len,
-              struct afp_rx_buffer *rx);
-
-int afp_loginext(struct afp_server *server, const char *uaname,
-                 const char *username,
-                 char *userauthinfo, unsigned int userauthinfo_len,
-                 struct afp_rx_buffer *rx);
+int afp_login_initial(struct afp_server *server, const char *uaname,
+                      const char *username, int pad_before_authinfo,
+                      const void *userauthinfo,
+                      unsigned int userauthinfo_len,
+                      struct afp_rx_buffer *rx);
 
 int afp_changepassword(struct afp_server *server, const char *uaname,
                        char *userauthinfo, unsigned int userauthinfo_len,
