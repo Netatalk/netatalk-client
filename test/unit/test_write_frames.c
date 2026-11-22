@@ -131,17 +131,15 @@ int main(int argc, char **argv)
     };
     /* FPLoginExt for DHX2 as user "abc": both lengths lie at odd offsets,
      * and a pad byte precedes the info. */
-    static const unsigned char loginext_odd_parameters[36] = {
+    static const unsigned char loginext_odd_parameters[28] = {
         afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
-        4, 'D', 'H', 'X', '2', 3, 0x08, 0, 1, 3, 0, 3, 'a', 'b', 'c',
-        3, 0x08, 0, 1, 3, 0, 0, 0, 1, 2,
+        4, 'D', 'H', 'X', '2', 3, 0, 3, 'a', 'b', 'c', 3, 0, 0, 0, 1, 2,
     };
     /* FPLoginExt for SRP as user "test": the empty path's length lies at an
      * odd offset, and a pad byte precedes the info. */
-    static const unsigned char loginext_parameters[36] = {
+    static const unsigned char loginext_parameters[28] = {
         afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
-        3, 'S', 'R', 'P', 3, 0x08, 0, 1, 3, 0, 4, 't', 'e', 's', 't',
-        3, 0x08, 0, 1, 3, 0, 0, 0, 1, 2,
+        3, 'S', 'R', 'P', 3, 0, 4, 't', 'e', 's', 't', 3, 0, 0, 0, 1, 2,
     };
     /* FPLoginExt for the guest UAM: empty username, path and auth info. */
     static const unsigned char loginext_guest_parameters[] = {
