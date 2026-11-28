@@ -16,5 +16,6 @@ Manual pages
 * [afpgetstatus](afpgetstatus.1.html)
 * [afpsld](afpsld.1.html)
 * [mount_afpfs](mount_afpfs.1.html)
+* [netatalk-client-diag](netatalk-client-diag.8.html)
 * [vfs_lantest](vfs_lantest.1.html)
 * [vfs_speedtest](vfs_speedtest.1.html)

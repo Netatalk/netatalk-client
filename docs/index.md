@@ -21,5 +21,6 @@ available command-line tools.
 - [afpgetstatus — AFP server status tool](afpgetstatus.1.html)
 - [afpsld — stateless AFP daemon](afpsld.1.html)
 - [mount_afpfs — FUSE AFP filesystem mount command](mount_afpfs.1.html)
+- [netatalk-client-diag — diagnostics of a slow client](netatalk-client-diag.8.html)
 - [vfs_lantest — file operation latency benchmark for a mount](vfs_lantest.1.html)
 - [vfs_speedtest — file transfer throughput benchmark for a mount](vfs_speedtest.1.html)

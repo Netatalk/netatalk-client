@@ -1,37 +1,34 @@
-# Performance image: the per-pin base of test/perf/base.Dockerfile (server,
-# container entrypoint, Samba, profiling tools) with this tree's client and
-# mount benchmarks installed over it. Built by .github/workflows/perf.yml;
-# test/perf/README.md has the local recipe.
-#
-# BASE_IMAGE is the base image of the pinned netatalk commit, passed with
-# --build-arg as the workflow and test/perf/README.md do. The build stage uses
-# the same Alpine release so the client links against the libraries the base
-# ships.
+# Performance image: test/perf/base.Dockerfile's image (BASE_IMAGE) with this
+# tree's client and benchmarks on top, built in the same Debian release so the
+# client links against the libraries the base ships. Built by
+# .github/workflows/perf.yml; test/perf/README.md has the local recipe.
 
 ARG BASE_IMAGE
 # perl: meson resolves the Perl test runner of test/unit at configure time
 ARG BUILD_DEPS="\
-    build-base \
-    fuse3-dev \
+    build-essential \
     libedit-dev \
-    libgcrypt-dev \
+    libfuse3-dev \
+    libgcrypt20-dev \
     meson \
-    ninja \
+    ninja-build \
     perl \
     pkgconf \
     "
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
+FROM debian:13.7-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a AS build
 
 ARG BUILD_DEPS
 ENV BUILD_DEPS=$BUILD_DEPS
 
-RUN apk update \
-&&  apk add --no-cache $BUILD_DEPS
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+&&  apt-get install --yes --no-install-recommends $BUILD_DEPS
 
 WORKDIR /netatalk-client-code
 COPY cmdline/ ./cmdline/
 COPY common/ ./common/
+COPY contrib/ ./contrib/
 COPY control/ ./control/
 COPY daemon/ ./daemon/
 COPY discovery/ ./discovery/
@@ -44,12 +41,13 @@ COPY meson.build .
 RUN rm -rf build
 
 # Release, as the server's perf image; -g adds the symbols perf resolves and
-# changes no generated code.
+# changes no generated code; libdir=lib is where entrypoint.sh's nm looks.
 RUN meson setup build \
     -Dbuildtype=release \
     -Dc_args=-g \
     -Denable-docs=false \
     -Denable-fuse=true \
+    -Dlibdir=lib \
     -Dwith-testsuite=true \
     -Dzeroconf=disabled \
 &&  meson compile -C build
@@ -60,7 +58,15 @@ RUN meson install --destdir=/staging/ -C build \
 
 FROM ${BASE_IMAGE} AS deploy
 
+# tc delays the loopback link for a run that asks for it.
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+&&  apt-get install --yes --no-install-recommends iproute2 \
+&&  rm -rf /var/lib/apt/lists/*
+
 COPY --from=build /staging/ /
+# The loader's cache gains the client's library.
+RUN ldconfig
 COPY test/perf/entrypoint.sh /entrypoint_perf.sh
 
 ENTRYPOINT ["/bin/sh", "/entrypoint_perf.sh"]

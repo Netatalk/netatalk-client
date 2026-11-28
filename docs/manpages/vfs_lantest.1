@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 4, 2026
 .Dt VFS_LANTEST 1
 .Os Netatalk Client
 .Sh NAME
@@ -6,7 +6,7 @@
 .Nd File operation latency benchmark for a mounted filesystem
 .Sh SYNOPSIS
 .Nm
-.Op Fl cDK
+.Op Fl cK
 .Op Fl f Ar tests
 .Op Fl n Ar iterations
 .Op Fl q Ar KiB
@@ -28,14 +28,13 @@ statistics and the CSV columns are those of
 .Xr afp_lantest 1 ,
 with the times to the microsecond.
 .Pp
-Every data read and write opens with
-.Dv O_DIRECT ,
-so the kernel page cache never answers for the filesystem behind the mount.
-A plain local filesystem refuses
-.Dv O_DIRECT
-for the 1024-byte transfers of the small-file tests; pass
-.Fl D
-there.
+The tests open their files as any program does, so a transfer goes through
+the kernel's page cache and read-ahead and through whatever the client behind
+the mount holds or asks ahead.
+A timed write ends with the file's close, and a timed read starts after
+.Xr posix_fadvise 2
+has dropped the file's cached pages, so the kernel's cache never answers for
+the filesystem behind the mount.
 .Pp
 Server-side copies are issued with
 .Xr copy_file_range 2 :
@@ -56,9 +55,6 @@ Directory on the mounted filesystem to run in.
 CSV output: one row per test with the mean, standard deviation, minimum,
 maximum and median in milliseconds to three decimals and the MB/s of the
 large-file tests, then the sum row and the aggregate block.
-.It Fl D
-Buffered I/O in place of
-.Dv O_DIRECT .
 .It Fl f Ar tests
 Comma-separated test numbers, 1 to 17 (default: all).
 The tests that use the shared 2000 files pull in their creation and
@@ -124,7 +120,7 @@ Twenty passes over a FUSE mount, as CSV:
 .Pp
 A quick run on a local directory with a 4 MiB large file:
 .Pp
-.Dl $ vfs_lantest -D -n 2 -s 4 -P /tmp/scratch
+.Dl $ vfs_lantest -n 2 -s 4 -P /tmp/scratch
 .Sh SEE ALSO
 .Xr afp_lantest 1 ,
 .Xr mount_afpfs 1 ,

@@ -269,10 +269,12 @@ Installation places the files below under the prefix and skips the components th
 | ---------------------------- | ------------------------------------------------------------------------------- |
 | `bin/`                       | *afpc*, *afpcmd*, *afpfsd*, *afpgetstatus*, *afpsld*, *mount_afpfs*             |
 | `bin/`                       | *vfs_lantest* and *vfs_speedtest* when built with `-Dwith-testsuite=true`       |
+| `sbin/`                      | *netatalk-client-diag*                                                          |
+| `libexec/netatalk-client/`   | `netatalk_client_diag.pl`, the helper of *netatalk-client-diag*                 |
 | `lib/`                       | the *libafpclient* and *libafpsl* shared libraries                              |
 | `lib/pkgconfig/`             | `libafpclient.pc` and `libafpsl.pc`                                             |
 | `include/netatalk-client/`   | the public headers                                                              |
-| `share/man/man1/`            | the manual pages of the installed programs                                      |
+| `share/man/man1/`, `man8/`   | the manual pages of the installed programs                                      |
 | `share/doc/netatalk-client/` | AUTHORS, COPYING, the NEWS and README files, and these guides                   |
 
 *mount_afpfs* is a symbolic link to *afpc*. On systems with a multiarch library layout, such as Debian, the

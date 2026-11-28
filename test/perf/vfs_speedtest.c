@@ -18,8 +18,8 @@
  * in chunks, ServerCopy hands a whole file to copy_file_range(), which an SMB
  * or NFS server and a FUSE daemon with that operation execute without the
  * data crossing the mount. Runs, warmup, statistics and the CSV layout are
- * those of afp_speedtest, which plot_speedtest.pl reads. Every data file
- * opens with O_DIRECT; -D keeps the page cache for a plain filesystem.
+ * those of afp_speedtest, which plot_speedtest.pl reads. Timed writes include
+ * the close and timed reads start uncached, so the page cache never answers.
  */
 
 #include <errno.h>
@@ -420,7 +420,19 @@ static void cleanup(void)
 }
 
 /*!
- * @brief Write test: File rewritten in place, the writes alone timed
+ * @brief Fill a file with the whole size, and close it
+ */
+static void fill_file(const char *path)
+{
+    int fd = vfs_open(path, O_RDWR);
+    write_all(fd, path);
+    vfs_close(fd, path);
+}
+
+/*!
+ * @brief Write test: File rewritten in place, the writes and the close timed
+ *
+ * The close sends what a client still holds of the file.
  */
 static void run_write(void)
 {
@@ -431,11 +443,11 @@ static void run_write(void)
     begin_op(OP_WRITE);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int fd = vfs_open(file, O_RDWR | vfs_data_flags);
+        int fd = vfs_open(file, O_RDWR);
         vfs_timer_start();
         write_all(fd, file);
-        finish_run(OP_WRITE, i);
         vfs_close(fd, file);
+        finish_run(OP_WRITE, i);
     }
 
     end_op(OP_WRITE);
@@ -444,7 +456,7 @@ static void run_write(void)
 }
 
 /*!
- * @brief Read test: File filled during the first run, the reads alone timed
+ * @brief Read test: File filled first, the reads alone timed
  */
 static void run_read(void)
 {
@@ -452,15 +464,12 @@ static void run_read(void)
     enter_opdir("Read");
     vfs_join(file, opdir, "File");
     vfs_mknod(file);
+    fill_file(file);
     begin_op(OP_READ);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int fd = vfs_open(file, O_RDWR | vfs_data_flags);
-
-        if (i == 1) {
-            write_all(fd, file);
-        }
-
+        int fd = vfs_open(file, O_RDONLY);
+        vfs_uncache(fd, file);
         vfs_timer_start();
         read_all(fd, file);
         finish_run(OP_READ, i);
@@ -473,8 +482,7 @@ static void run_read(void)
 }
 
 /*!
- * @brief Copy test: Source filled during the first run, then read into
- * Destination chunk by chunk, the transfers alone timed
+ * @brief Copy test: Source read into Destination chunk by chunk, close timed
  */
 static void run_copy(void)
 {
@@ -485,21 +493,18 @@ static void run_copy(void)
     vfs_join(dst, opdir, "Destination");
     vfs_mknod(src);
     vfs_mknod(dst);
+    fill_file(src);
     begin_op(OP_COPY);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int in = vfs_open(src, O_RDWR | vfs_data_flags);
-        int out = vfs_open(dst, O_RDWR | vfs_data_flags);
-
-        if (i == 1) {
-            write_all(in, src);
-        }
-
+        int in = vfs_open(src, O_RDONLY);
+        int out = vfs_open(dst, O_RDWR);
+        vfs_uncache(in, src);
         vfs_timer_start();
         copy_all(in, out, src, dst);
+        vfs_close(out, dst);
         finish_run(OP_COPY, i);
         vfs_close(in, src);
-        vfs_close(out, dst);
     }
 
     end_op(OP_COPY);
@@ -515,20 +520,16 @@ static void run_servercopy(void)
 {
     char src[PATH_MAX];
     char dst[PATH_MAX];
-    int in;
     enter_opdir("ServerCopy");
     vfs_join(src, opdir, "Source");
     vfs_join(dst, opdir, "Destination");
     vfs_mknod(src);
-    in = vfs_open(src, O_RDWR | vfs_data_flags);
-    write_all(in, src);
-    vfs_close(in, src);
+    fill_file(src);
     begin_op(OP_SERVERCOPY);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int out;
-        in = vfs_open(src, O_RDONLY | vfs_data_flags);
-        out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL | vfs_data_flags);
+        int in = vfs_open(src, O_RDONLY);
+        int out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL);
         vfs_timer_start();
         vfs_copy_range(in, out, (size_t)size, dst);
         finish_run(OP_SERVERCOPY, i);
@@ -556,11 +557,10 @@ static void (*const op_fn[NUM_OPS])(void) = {
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: vfs_speedtest [-cD] [-d MiB] [-f operations] [-n runs] "
+            "usage: vfs_speedtest [-c] [-d MiB] [-f operations] [-n runs] "
             "[-q KiB] [-W warmup] [-z sizes] -P directory\n"
             "\t-P\tdirectory on the mounted filesystem to run in\n"
             "\t-c\tCSV output\n"
-            "\t-D\tbuffered I/O (default: O_DIRECT on every data file)\n"
             "\t-d\tfile size in MiB (default: 64)\n"
             "\t-f\toperations, comma-separated: Read, Write, Copy, "
             "ServerCopy (default: Write)\n"
@@ -634,13 +634,6 @@ static void select_sizes(char *list)
         }
 
         sizes[num_sizes] = (off_t)(mb * MIB);
-
-        if (sizes[num_sizes] % 4096 != 0) {
-            fprintf(stderr, "%s: sweep size '%s' is not a multiple of 4 KiB\n",
-                    vfs_progname, tok);
-            usage();
-        }
-
         num_sizes++;
         tok = strtok(NULL, ",");
     }
@@ -657,14 +650,10 @@ int main(int argc, char **argv)
     op_order[0] = OP_WRITE;
     num_run_ops = 1;
 
-    while ((opt = getopt(argc, argv, "cDd:f:n:P:q:W:z:")) != -1) {
+    while ((opt = getopt(argc, argv, "cd:f:n:P:q:W:z:")) != -1) {
         switch (opt) {
         case 'c':
             csv_output = true;
-            break;
-
-        case 'D':
-            vfs_data_flags = 0;
             break;
 
         case 'd':
@@ -716,7 +705,7 @@ int main(int argc, char **argv)
         num_sizes = 1;
     }
 
-    buf = vfs_aligned_zeroed(chunk);
+    buf = vfs_zeroed(chunk);
 
     for (int s = 0; s < num_sizes; s++) {
         size = sizes[s];

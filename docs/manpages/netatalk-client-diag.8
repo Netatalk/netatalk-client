@@ -1,0 +1,248 @@
+.Dd December 4, 2026
+.Dt NETATALK-CLIENT-DIAG 8
+.Os Netatalk Client
+.Sh NAME
+.Nm netatalk-client-diag
+.Nd Collect diagnostics of a slow AFP client, with names and addresses removed
+.Sh SYNOPSIS
+.Nm
+.Op Fl a Ar server
+.Op Fl P Ar port
+.Op Fl m Ar mountpoint
+.Op Fl p Ar pid
+.Op Fl i Ar interface
+.Op Fl o Ar folder
+.Op Fl d Ar seconds
+.Op Fl M Ar MiB
+.Op Fl t Op Fl s
+.Op Fl l
+.Op Fl F
+.Op Oo Fl u Ar user Oc Fl - Ar command Op Ar argument ...
+.Nm
+.Fl o Ar folder
+.Fl k Ar label
+.Nm
+.Cm compare
+.Ar A
+.Ar B
+.Sh DESCRIPTION
+.Nm
+is run as root on the machine that mounts an AFP volume, or runs
+.Xr afpcmd 1 ,
+while the client is slow.
+It captures the AFP traffic with
+.Xr tcpdump 1 ,
+reads the status of the client's daemons and the system's counters before
+and after, and writes reports of where the time went: how long the client
+waited for the server and the network, how many round trips the work took,
+and how long the client itself took between a reply and its next request.
+The reports hold tokens and numbers in place of file, folder, volume,
+server, user and host names and of addresses, and are packed into one
+file to send to the developers.
+Read the reports before you send them.
+It is the client's counterpart of Netatalk's
+.Xr netatalk-diag 8 ,
+which is run on the server; a session captured at both ends gives both
+reports.
+.Pp
+Without a
+.Ar command
+the capture runs until Enter is pressed, or for
+.Ar seconds .
+With one,
+.Nm
+runs the command as
+.Ar user ,
+captures while it runs and reports its time and exit status.
+.Pp
+The second form marks the start of a phase in a capture that runs in
+.Ar folder ,
+so that the reports give each part of the work its own figures.
+The third prints the reports of two runs side by side and needs no root.
+.Pp
+.Nm
+needs
+.Xr perl 1
+and
+.Xr tcpdump 1 .
+It starts no daemon and changes no mount.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl a Ar server
+Capture only the traffic with the server at this address.
+.It Fl P Ar port
+The server's port, 548 unless given.
+.It Fl m Ar mountpoint
+Follow the daemon of the mount at this path, given whole.
+.It Fl p Ar pid
+Follow the client daemon with this process ID, an
+.Xr afpfsd 1
+or an
+.Xr afpsld 1 .
+The run reads the followed daemon's counters and, on Linux, its thread
+states, and
+.Fl t
+traces it.
+Without
+.Fl m
+and
+.Fl p
+the daemon is the one mount daemon, or the one
+.Xr afpsld 1
+where no single mount daemon runs.
+Where neither is single, the capture covers them all and follows none, and
+a run with
+.Fl t
+is refused: give
+.Fl m
+or
+.Fl p .
+.It Fl i Ar interface
+Capture on this interface.
+By default it is the one the route to the server uses, or the default
+route's where no server is known; on Linux, with several servers, every
+interface.
+.It Fl o Ar folder
+The folder to write, which must not exist; by default
+.Pa /var/tmp/netatalk-client-diag- Ns Aq Ar date .
+Every folder above it must be root's, and writable by root alone or
+sticky.
+.It Fl d Ar seconds
+Without a command, stop after this many seconds.
+A run with a command ends when the command does.
+.It Fl M Ar MiB
+Stop the capture at this size; by default 1024, or a quarter of the free
+space or, on Linux and
+.Fx ,
+half of the free memory if that is less.
+The reports are made from the capture in memory, which takes somewhat more
+than the capture's size.
+.It Fl t
+Trace the followed daemon's operations, with
+.Xr bpftrace 8
+on Linux and
+.Xr dtrace 1
+on FreeBSD: the time of each kind of operation and how much of it was a
+wait for the server, and, for each read and write of a file, how long the
+bytes lay in the daemon and which reads needed no request of their own.
+The client needs no change for it.
+A traced daemon is slower by tens of microseconds for each operation and
+each request, so compare the times of runs without
+.Fl t .
+.It Fl s
+With
+.Fl t ,
+count the daemon's system calls in place of its operations.
+.It Fl l
+Start before the volume is mounted, to capture the login and the
+connection's first packets, which give the link's round trip.
+No daemon is looked up at the start.
+.It Fl F
+Pack the reports even when the check for names finds one.
+Read the lines it printed first: what they name goes into the file.
+.It Fl u Ar user
+Run the command as this user; by default the user
+.Xr sudo 8
+was called by.
+.It Fl k Ar label
+Mark the start of a phase.
+A label is made of letters, digits,
+.Ql -
+and
+.Ql _ ,
+and is kept in the reports as typed: use one that names nothing private.
+The label
+.Ql all
+is refused: the reports give that name to the time before the first mark.
+A phase starts at a mark alone: no name of the volume names one, and the
+marker files that
+.Xr netatalk-diag 8
+reads at the server are files as any other here.
+.El
+.Sh REPORTS
+The file to send is
+.Pa netatalk-client-diagnostics- Ns Ao Ar date Ac Ns Pa .tar.gz
+in the folder.
+It holds a
+.Pa README.txt
+that lists every file, and among them:
+.Bl -tag -width "report-counters.txt"
+.It Pa summary.txt
+The command's time; per phase and connection the time spent waiting for
+replies, receiving them, sending written data, and in the client between a
+reply and its next request; the round trips; the state of the TCP
+connection; the reads and writes; the daemons' counters and warnings.
+.It Pa report-pcap.txt
+The AFP requests per phase and command.
+.It Pa requests.csv
+Every request with its wait, the client's gap before it and the number of
+requests ahead of it.
+.It Pa report-status.txt
+What each daemon's status showed over the run: the requests it sent by
+command and its cache's counters.
+.It Pa report-trace.txt
+The traced daemon's operations and the mount's transfers, with
+.Fl t ,
+and on Linux the followed daemon's thread states.
+.It Pa report-log.txt
+The daemons' warning lines, counted by kind.
+.It Pa report-counters.txt
+The kernel's and the followed daemon's counters that changed over the run.
+.El
+.Pp
+The capture is taken at the client.
+A request sent while none is unanswered waits one round trip of the link
+and the server's work; one sent behind others waits the server's work
+alone.
+The reports count the first kind as
+.Em flights :
+the flights of a phase are its round trips.
+.Sh PRIVACY
+The raw capture and the daemons' status texts hold names and stay in the
+folder, which only root can read.
+The reports name files and folders by tokens that differ from run to run,
+show a path by its depth as
+.Ql /+/+ ,
+and number servers, volumes, users and mounts.
+Before packing,
+.Nm
+checks every report but the counter files for the names and addresses it
+saw; a match stops the packing and is printed with its file and line.
+.Sh EXIT STATUS
+.Bl -tag -width Ds -compact
+.It 0
+The file to send was written.
+.It 1
+The run failed or refused its options, or its trace, its capture or the
+start of its command failed.
+.It 2
+An option was unknown or lacked its value, a value was not a number, or
+the operands were wrong.
+.It 3
+The check found a name or an address in a report; nothing was packed.
+.It 130
+A signal ended the run before its reports.
+Ctrl-C while the run waits ends the capture, and while its command runs
+ends the command: the reports are written either way, and the status is
+one of those above.
+.El
+.Sh EXAMPLES
+Capture while a copy runs, traced, and report:
+.Pp
+.Dl # netatalk-client-diag -m /mnt/afp -t -- cp -r /mnt/afp/project /tmp/
+.Pp
+Capture by hand and mark two phases from another terminal:
+.Pp
+.Dl # netatalk-client-diag -o /var/tmp/slow
+.Dl # netatalk-client-diag -o /var/tmp/slow -k cold
+.Dl # netatalk-client-diag -o /var/tmp/slow -k warm
+.Pp
+Compare a run before a change with one after it:
+.Pp
+.Dl $ netatalk-client-diag compare before.tar.gz after.tar.gz
+.Sh SEE ALSO
+.Xr afpc 1 ,
+.Xr afpfsd 1 ,
+.Xr afpsld 1 ,
+.Xr tcpdump 1 ,
+.Xr netatalk-diag 8
