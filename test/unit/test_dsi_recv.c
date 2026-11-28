@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -3100,7 +3101,10 @@ static int utest_tickle_waits_for_no_writer(void)
  * A few writes fill such a connection, and TCP reports room for a write
  * only when at least its low-water mark is free, so a full connection
  * takes nothing until the peer reads; a socket pair's rules for that differ
- * between systems.
+ * between systems. The accepted socket, the test's server end, sends each
+ * write at once, as afpd's DSI sockets do: with Nagle's algorithm on, a
+ * write made while the last is unacknowledged waits for the other end's
+ * delayed ACK, which FreeBSD can hold for more than 200 ms.
  *
  * @param[in]  l       the listener, whose receive buffer the accepted
  *                     socket inherits
@@ -3111,6 +3115,7 @@ static int utest_tickle_waits_for_no_writer(void)
 static int small_tcp_pair(struct listener *l, int *client, int *peer)
 {
     int size = 4096;
+    int nodelay = 1;
     *client = socket(AF_INET, SOCK_STREAM, 0);
 
     if (*client < 0) {
@@ -3128,6 +3133,13 @@ static int small_tcp_pair(struct listener *l, int *client, int *peer)
     *peer = accept_within(l->fd);
 
     if (*peer < 0) {
+        close(*client);
+        return -1;
+    }
+
+    if (setsockopt(*peer, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                   sizeof(nodelay)) != 0) {
+        close(*peer);
         close(*client);
         return -1;
     }
@@ -4230,27 +4242,41 @@ static int utest_pass_without_bytes_returns(void)
 }
 
 /*!
- * @brief A receive pass takes the bytes that wait below the mark
+ * @brief Take a reply in three pieces, the second below the mark
  *
  * A socket reports readable below its mark once its buffer or the peer's
  * window is full. The pass takes what waits and returns, and the reply
  * ends whole once its last bytes arrive. The session is TCP, as a
  * server's is: FreeBSD 15's local sockets give a read below the mark
- * nothing.
+ * nothing. A server end that leaves Nagle's algorithm on holds a piece
+ * written while the last is unacknowledged until the client's delayed
+ * ACK, which can outlast a receive's poll, so the rest is awaited before
+ * its receive, as the second piece is. A failed step says in the run's
+ * log what the session held.
  *
+ * @param[in] nagle  1 for a server end that leaves Nagle's algorithm on
  * @returns 0, or the number of the step that failed
  */
-static int utest_pass_below_the_mark_takes_what_waits(void)
+static int pass_below_the_mark(int nagle)
 {
     char payload[3000];
     char got[sizeof(payload)];
+    char peek[sizeof(payload)];
     const size_t first = 1000;
     const size_t second = 500;
+    const size_t rest = sizeof(payload) - first - second;
+    const int off = 0;
     struct session s;
     struct dsi_request pending;
     struct afp_rx_buffer rx;
     struct receive_call call;
+    struct timespec written = { 0, 0 };
+    struct timespec now;
     pthread_t thread;
+    ssize_t waiting;
+    long since = -1;
+    int received = 0;
+    int wrong = -1;
     int ret = 0;
 
     if (tcp_session_open(&s) != 0) {
@@ -4263,6 +4289,12 @@ static int utest_pass_below_the_mark_takes_what_waits(void)
         return 0;
     }
 
+    if (nagle && setsockopt(s.peer, IPPROTO_TCP, TCP_NODELAY, &off,
+                            sizeof(off)) != 0) {
+        session_close(&s);
+        return 1;
+    }
+
     for (size_t i = 0; i < sizeof(payload); i++) {
         payload[i] = (char)(i * 17 + 9);
     }
@@ -4271,47 +4303,93 @@ static int utest_pass_below_the_mark_takes_what_waits(void)
     rx.data = got;
     rx.maxsize = sizeof(got);
     queue_request(s.server, &pending, 41, afpReadExt, &rx, NULL);
+    call.server = s.server;
+    call.started = 0;
+    call.result = -9;
 
     /* The second piece then waits below the mark the first leaves. */
     if (send_reply_start(&s, 41, sizeof(payload), payload, first) != 0
             || receive_all(s.server) != 0 || rx.size != first
             || socket_option(s.server->fd, SO_RCVLOWAT) <= (int) second) {
-        session_close(&s);
-        return 2;
+        ret = 2;
+    } else if (write(s.peer, payload + first, second) != (ssize_t) second
+               || !bytes_wait(s.server->fd, second)
+               || pthread_create(&thread, NULL, receive_once, &call) != 0) {
+        ret = 3;
+    } else {
+        if (receiver_result(&call, -9) != 0 || rx.size != first + second) {
+            ret = 4;
+        }
+
+        /* The rest ends a receiver that waits in its read for the mark. */
+        clock_gettime(CLOCK_MONOTONIC, &written);
+
+        if (write(s.peer, payload + first + second, rest) != (ssize_t) rest
+                && ret == 0) {
+            ret = 5;
+        }
+
+        pthread_join(thread, NULL);
+
+        if (ret == 0 && nagle && !bytes_wait(s.server->fd, rest)) {
+            ret = 6;
+        }
+
+        if (ret == 0) {
+            received = receive_all(s.server);
+
+            for (size_t i = 0; i < rx.size && wrong < 0; i++) {
+                if (got[i] != payload[i]) {
+                    wrong = (int) i;
+                }
+            }
+
+            if (received != 0 || pending.done_waiting != 1
+                    || rx.size != sizeof(payload) || wrong >= 0) {
+                ret = 6;
+            }
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        since = (now.tv_sec - written.tv_sec) * 1000
+                + (now.tv_nsec - written.tv_nsec) / 1000000;
     }
 
-    call.server = s.server;
-    call.started = 0;
-    call.result = -9;
-
-    if (write(s.peer, payload + first, second) != (ssize_t) second
-            || !bytes_wait(s.server->fd, second)
-            || pthread_create(&thread, NULL, receive_once, &call) != 0) {
-        session_close(&s);
-        return 3;
-    }
-
-    if (receiver_result(&call, -9) != 0 || rx.size != first + second) {
-        ret = 4;
-    }
-
-    /* The rest ends a receiver that waits in its read for the mark. */
-    if (write(s.peer, payload + first + second,
-              sizeof(payload) - first - second)
-            != (ssize_t)(sizeof(payload) - first - second) && ret == 0) {
-        ret = 5;
-    }
-
-    pthread_join(thread, NULL);
-
-    if (ret == 0 && (receive_all(s.server) != 0 || pending.done_waiting != 1
-                     || rx.size != sizeof(payload)
-                     || memcmp(got, payload, sizeof(payload)) != 0)) {
-        ret = 6;
+    if (ret != 0) {
+        waiting = recv(s.server->fd, peek, sizeof(peek),
+                       MSG_PEEK | MSG_DONTWAIT);
+        printf("# below the mark%s, step %d: receive %d, request done %d, "
+               "reply %u of %zu bytes, first wrong byte %d, %zd bytes "
+               "waiting, mark %d, %ld ms after the rest's write\n",
+               nagle ? " with Nagle on" : "", ret, received,
+               pending.done_waiting, rx.size, sizeof(payload), wrong,
+               waiting < 0 ? 0 : waiting,
+               socket_option(s.server->fd, SO_RCVLOWAT), since);
     }
 
     session_close(&s);
     return ret;
+}
+
+/*!
+ * @brief A receive pass takes the bytes that wait below the mark
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_pass_below_the_mark_takes_what_waits(void)
+{
+    return pass_below_the_mark(0);
+}
+
+/*!
+ * @brief A receive pass takes the bytes that wait below the mark from a
+ *        server that leaves Nagle's algorithm on
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_pass_below_the_mark_with_nagle_on(void)
+{
+    return pass_below_the_mark(1);
 }
 
 /*! A read reply written on its own thread, as a peer sends it. */
@@ -5080,6 +5158,8 @@ int main(int argc, char **argv)
              "a receive pass that finds no bytes returns");
     TEST_int(utest_pass_below_the_mark_takes_what_waits(), 0,
              "a receive pass takes the bytes that wait below the mark");
+    TEST_int(utest_pass_below_the_mark_with_nagle_on(), 0,
+             "a receive pass takes them from a server with Nagle on");
     TEST_int(utest_mark_stays_within_half_the_buffer(), 0,
              "the socket holds back no more than half its receive buffer");
     TEST_int(utest_long_payload_is_awaited_a_batch_at_a_time(), 0,
