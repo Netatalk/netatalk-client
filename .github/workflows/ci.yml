@@ -674,7 +674,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build on VM
-        uses: vmactions/openindiana-vm@74a06af3be38c265a2d99d1af520d66a057ff222 # v1.1.9
+        uses: vmactions/openindiana-vm@b0669479e0325a25198dc7ed2a4b6089e98f91b3 # v1.2.0
         with:
           release: "202510-build"
           copyback: true
