@@ -18,10 +18,8 @@
  * kernel, the filesystem client (afpfsd and libafpclient on a FUSE mount, the
  * CIFS client on an SMB mount) and the server. Test set, order, statistics
  * and CSV columns are those of afp_lantest, with the times in milliseconds
- * to three decimals. Every data read and write opens with O_DIRECT so the
- * kernel page cache never answers for the filesystem; -D keeps the page
- * cache for a plain filesystem, which rejects O_DIRECT for the 1024-byte
- * transfers.
+ * to three decimals. Timed reads start uncached, so the page cache never
+ * answers.
  */
 
 #include <dirent.h>
@@ -92,8 +90,8 @@ static const char *test_names[NUM_TESTS] = {
     "Creating 2000 files [mknod, stat x2000]",
     "Create 2000 dirs tree (20×9×10) [mkdir x2000]",
     "Open, write 1024 bytes, close 2000 files [open, pwrite, close x2000]",
-    "Open, read 1024 bytes, close 2000 files [open, pread, close x2000]",
-    "Copying 1000 files client-side (R+W) [open, pread, close, open, pwrite, close x1000]",
+    "Open, read 1024 bytes, close 2000 files [open, posix_fadvise, pread, close x2000]",
+    "Copying 1000 files client-side (R+W) [open, posix_fadvise, pread, close, open, pwrite, close x1000]",
     "Copying 2000 files server-side [open x2, copy_file_range, close x2, x2000]",
     "Stat (lookup+getparams) 2000 files [stat x2000]",
     "Enumerate dir with 2000 files [opendir, readdir, fstatat x2000, closedir]",
@@ -345,7 +343,7 @@ static void write_big(int iteration)
     uint64_t numrw = (uint64_t)(rwsize / (off_t)chunk);
     int fd;
     vfs_join(path, testdir, "File.big");
-    fd = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC | vfs_data_flags);
+    fd = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC);
     vfs_timer_start();
 
     for (uint64_t i = 0; i < numrw; i++) {
@@ -369,7 +367,8 @@ static void read_big(int iteration)
     uint64_t numrw = (uint64_t)(rwsize / (off_t)chunk);
     int fd;
     vfs_join(path, testdir, "File.big");
-    fd = vfs_open(path, O_RDONLY | vfs_data_flags);
+    fd = vfs_open(path, O_RDONLY);
+    vfs_uncache(fd, path);
     vfs_timer_start();
 
     for (uint64_t i = 0; i < numrw; i++) {
@@ -450,7 +449,7 @@ static void write_files(int iteration)
     for (int i = 1; i <= NUM_FILES; i++) {
         int fd;
         numbered_path(path, "File.0k", i);
-        fd = vfs_open(path, O_WRONLY | vfs_data_flags);
+        fd = vfs_open(path, O_WRONLY);
         vfs_pwrite(fd, small_buf, SMALL_IO, 0, path);
         vfs_close(fd, path);
     }
@@ -469,7 +468,8 @@ static void read_files(int iteration)
     for (int i = 1; i <= NUM_FILES; i++) {
         int fd;
         numbered_path(path, "File.0k", i);
-        fd = vfs_open(path, O_RDONLY | vfs_data_flags);
+        fd = vfs_open(path, O_RDONLY);
+        vfs_uncache(fd, path);
         vfs_pread(fd, small_buf, SMALL_IO, 0, path);
         vfs_close(fd, path);
     }
@@ -490,10 +490,11 @@ static void copy_files(int iteration)
         int fd;
         numbered_path(src, "File.0k", i);
         numbered_path(dst, "File.cp", i);
-        fd = vfs_open(src, O_RDONLY | vfs_data_flags);
+        fd = vfs_open(src, O_RDONLY);
+        vfs_uncache(fd, src);
         vfs_pread(fd, small_buf, SMALL_IO, 0, src);
         vfs_close(fd, src);
-        fd = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL | vfs_data_flags);
+        fd = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL);
         vfs_pwrite(fd, small_buf, SMALL_IO, 0, dst);
         vfs_close(fd, dst);
     }
@@ -521,8 +522,8 @@ static void server_copy_files(int iteration)
         int out;
         numbered_path(src, "File.0k", i);
         numbered_path(dst, "File.sc", i);
-        in = vfs_open(src, O_RDONLY | vfs_data_flags);
-        out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL | vfs_data_flags);
+        in = vfs_open(src, O_RDONLY);
+        out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL);
         vfs_copy_range(in, out, SMALL_IO, dst);
         vfs_close(in, src);
         vfs_close(out, dst);
@@ -661,16 +662,23 @@ static void delete_files(int iteration)
 
 /*!
  * @brief Hold 2000 distinct ranges in one file, then release them, timed
+ *
+ * The file's bytes are synced before the timer starts, so neither the locks
+ * nor the close carries them.
  */
 static void byte_locks(int iteration)
 {
     char path[PATH_MAX];
     int fd;
     vfs_join(path, testdir, "File.lock");
-    fd = vfs_open(path, O_RDWR | O_CREAT | O_EXCL | vfs_data_flags);
+    fd = vfs_open(path, O_RDWR | O_CREAT | O_EXCL);
 
     for (int i = 0; i < NUM_LOCKS * LOCK_RANGE / SMALL_IO + 1; i++) {
         vfs_pwrite(fd, small_buf, SMALL_IO, (off_t)i * SMALL_IO, path);
+    }
+
+    if (fsync(fd) != 0) {
+        vfs_fatal("fsync", path);
     }
 
     vfs_timer_start();
@@ -1088,12 +1096,10 @@ static void display_results(void)
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: vfs_lantest [-cDK] [-f tests] [-n iterations] [-q KiB] "
+            "usage: vfs_lantest [-cK] [-f tests] [-n iterations] [-q KiB] "
             "[-s MiB] -P directory\n"
             "\t-P\tdirectory on the mounted filesystem to run in\n"
             "\t-c\tCSV output\n"
-            "\t-D\tbuffered I/O (default: O_DIRECT on every data read and "
-            "write)\n"
             "\t-f\ttests to run, comma-separated numbers 1-%d (default: all)\n"
             "\t-K\tcache-focused tests only (14-%d)\n"
             "\t-n\titerations, 1-%d (default: 2); above 5 the fastest and "
@@ -1162,14 +1168,10 @@ int main(int argc, char **argv)
     vfs_progname = "vfs_lantest";
     vfs_cleanup = remove_known;
 
-    while ((opt = getopt(argc, argv, "cDf:Kn:P:q:s:")) != -1) {
+    while ((opt = getopt(argc, argv, "cf:Kn:P:q:s:")) != -1) {
         switch (opt) {
         case 'c':
             csv_output = true;
-            break;
-
-        case 'D':
-            vfs_data_flags = 0;
             break;
 
         case 'f':
@@ -1252,8 +1254,8 @@ int main(int argc, char **argv)
 
     test_ops[TEST_WRITE_BIG] = (int)(rwsize / (off_t)chunk) + 1;
     test_ops[TEST_READ_BIG] = test_ops[TEST_WRITE_BIG];
-    big_buf = vfs_aligned_zeroed(chunk);
-    small_buf = vfs_aligned_zeroed(SMALL_IO);
+    big_buf = vfs_zeroed(chunk);
+    small_buf = vfs_zeroed(SMALL_IO);
     samples = calloc((size_t)iterations * NUM_TESTS, sizeof(*samples));
     valid = calloc((size_t)iterations * NUM_TESTS, sizeof(*valid));
 

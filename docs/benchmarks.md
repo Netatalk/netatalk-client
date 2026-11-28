@@ -18,8 +18,9 @@ a server measured through a mount can be compared.
 
 The tools are built with the `with-testsuite` meson option, the flag the
 Netatalk server uses for its own test suite. It is off by default and takes
-effect on Linux only, because the tools use `O_DIRECT` and
-`copy_file_range(2)`. They install beside the other Netatalk Client programs
+effect on Linux only, because the tools create files with `mknod(2)` and
+copy with `copy_file_range(2)`. They install beside the other Netatalk Client
+programs
 with the manual pages `vfs_lantest(1)` and `vfs_speedtest(1)`:
 
 ```sh
@@ -54,7 +55,7 @@ Options: `-P directory` (required), `-n iterations` (default 2; above five the
 fastest and slowest sample of every test are dropped), `-f tests` (test
 numbers; tests on the shared 2000 files pull in their creation and deletion),
 `-K` (the four cache tests only), `-s MiB` (large-file size, default 100),
-`-q KiB` (chunk size, default 1024), `-c` (CSV output), `-D` (buffered I/O).
+`-q KiB` (chunk size, default 1024), `-c` (CSV output).
 
 ```sh
 vfs_lantest -c -n 20 -P /mnt/afpfs > lantest.csv
@@ -71,8 +72,7 @@ user space one chunk at a time; `ServerCopy` hands the whole file to
 Options: `-P directory` (required), `-f operations` (default Write),
 `-n runs` (default 1), `-W warmup` (default 1), `-d MiB` (one size, default 64)
 or `-z sizes` (a sweep in MiB; fractions name KiB sizes, 4 KiB is
-0.00390625), `-q KiB` (chunk size, default 1024), `-c` (CSV output), `-D`
-(buffered I/O).
+0.00390625), `-q KiB` (chunk size, default 1024), `-c` (CSV output).
 
 ```sh
 vfs_speedtest -c -n 20 -f Read,Write,Copy,ServerCopy \
@@ -82,10 +82,12 @@ vfs_speedtest -c -n 20 -f Read,Write,Copy,ServerCopy \
 
 ## What the data path does
 
-Every data read and write opens the file with `O_DIRECT`, so the kernel page
-cache never answers for the filesystem behind the mount. A plain local
-filesystem refuses `O_DIRECT` for the 1024-byte transfers of the small-file
-tests; pass `-D` for buffered I/O there.
+The tools open their files as any program does, so a transfer goes through
+the kernel's page cache and read-ahead and through whatever the client behind
+the mount holds or asks ahead. Two rules keep the kernel's cache from
+answering for the filesystem: a timed write ends with the file's `close`,
+which sends what the kernel or the client still holds, and a timed read
+starts after `posix_fadvise(2)` has dropped the file's cached pages.
 
 `copy_file_range(2)` stands in for a server-side copy. An SMB3 server runs it
 as a server-side copy and an NFS 4.2 server as a `COPY`; a FUSE filesystem
@@ -117,7 +119,7 @@ vfs_lantest -c -n 20 -P /mnt/smb > lantest-smb.csv
 mount -t nfs server:/export /mnt/nfs
 vfs_speedtest -c -n 20 -f Read,Write -d 64 -P /mnt/nfs > speedtest-nfs.csv
 
-vfs_lantest -c -D -n 5 -P /tmp/scratch > lantest-local.csv
+vfs_lantest -c -n 5 -P /tmp/scratch > lantest-local.csv
 ```
 
 The tools create everything inside a directory of their own under `-P` and

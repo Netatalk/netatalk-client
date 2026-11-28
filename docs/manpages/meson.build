@@ -1,6 +1,7 @@
 manfiles = [
     'afpgetstatus.1',
     'afpsld.1',
+    'netatalk-client-diag.8',
 ]
 
 markdown_manfiles = [
@@ -10,6 +11,7 @@ markdown_manfiles = [
     'afpgetstatus.1',
     'afpsld.1',
     'mount_afpfs.1',
+    'netatalk-client-diag.8',
     'vfs_lantest.1',
     'vfs_speedtest.1',
 ]

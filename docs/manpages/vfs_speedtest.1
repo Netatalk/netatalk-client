@@ -1,4 +1,4 @@
-.Dd October 20, 2026
+.Dd December 4, 2026
 .Dt VFS_SPEEDTEST 1
 .Os Netatalk Client
 .Sh NAME
@@ -6,7 +6,7 @@
 .Nd File transfer throughput benchmark for a mounted filesystem
 .Sh SYNOPSIS
 .Nm
-.Op Fl cD
+.Op Fl c
 .Op Fl d Ar MiB
 .Op Fl f Ar operations
 .Op Fl n Ar runs
@@ -31,11 +31,15 @@ Runs, warmup, statistics and the CSV layout are those of
 .Xr afp_speedtest 1 ,
 so the same chart scripts read both.
 .Pp
-Every data file opens with
-.Dv O_DIRECT ;
-pass
-.Fl D
-on a plain local filesystem, which refuses it for small transfers.
+The operations open their files as any program does, so a transfer goes
+through the kernel's page cache and read-ahead and through whatever the
+client behind the mount holds or asks ahead.
+Write and Copy time the close of the file they write, and Read and Copy
+start after
+.Xr posix_fadvise 2
+has dropped the cached pages of the file they read, so the kernel's cache
+never answers for the filesystem behind the mount.
+.Pp
 Results go to standard output, diagnostics to standard error.
 Each operation works in a directory named
 .Pa <Operation>Test- Ns Aq Ar pid
@@ -49,9 +53,6 @@ Directory on the mounted filesystem to run in.
 .It Fl c
 CSV output: one row per measured run, five statistics rows per operation
 and size, and, for a sweep, one summary block per operation.
-.It Fl D
-Buffered I/O in place of
-.Dv O_DIRECT .
 .It Fl d Ar MiB
 File size in MiB (default: 64).
 .It Fl f Ar operations
@@ -69,8 +70,8 @@ Chunk size (default: 1024).
 .It Fl W Ar warmup
 Warmup runs left out of the statistics (default: 1).
 .It Fl z Ar sizes
-File size sweep, comma-separated sizes in MiB, each a multiple of 4 KiB;
-fractions name KiB sizes (4 KiB is 0.00390625).
+File size sweep, comma-separated sizes in MiB; fractions name KiB sizes
+(4 KiB is 0.00390625).
 .El
 .Sh EXIT STATUS
 .Ex -std
