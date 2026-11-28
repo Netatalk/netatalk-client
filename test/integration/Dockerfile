@@ -33,6 +33,7 @@ RUN apt-get update \
 WORKDIR /netatalk-client-code
 COPY cmdline/ ./cmdline/
 COPY common/ ./common/
+COPY contrib/ ./contrib/
 COPY control/ ./control/
 COPY daemon/ ./daemon/
 COPY discovery/ ./discovery/

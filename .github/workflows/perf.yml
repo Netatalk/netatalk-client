@@ -102,14 +102,11 @@ jobs:
       - name: Build and push the server base image
         if: ${{ steps.base.outputs.present == '0' }}
         run: |
-          # The netatalk testsuite image at NETATALK_REF, built as netatalk's
-          # perf image is (release, the newest SQLite release from source),
-          # then the packages every run needs on top, so the server, SQLite,
-          # Samba, libfuse and perf move only when the pin moves.
+          # Release, as netatalk's perf image; base.Dockerfile adds the newest
+          # SQLite and the packages every run needs.
           docker build \
-            --file netatalk/distrib/docker/testsuite_alp.Dockerfile \
-            --build-arg BUILDTYPE=release \
-            --build-arg SQLITE_FROM_SOURCE=true \
+            --file netatalk/distrib/docker/testsuite_deb.Dockerfile \
+            --build-arg EXTRA_MESON_ARGS=-Dbuildtype=release \
             --tag netatalk-testsuite-perf netatalk
           docker build \
             --file test/perf/base.Dockerfile \
@@ -367,7 +364,7 @@ jobs:
       - name: Run vfs_speedtest on both mounts (CSV output)
         run: |
           # ServerCopy copies with copy_file_range: on the AFP mount the FUSE
-          # client copies a whole data fork of 512 KiB and up on the server.
+          # client copies a whole data fork of 1 MiB and up on the server.
           # It copies other sizes itself, sixteen quanta per call, and on the
           # SMB mount Samba executes the call as a server-side copy.
           sudo modprobe cifs || true
@@ -403,14 +400,14 @@ jobs:
           COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
           SHORT_SHA="$(echo "$COMMIT_SHA" | cut -c1-7)"
           # $1 CSV, $2 output basename, $3 title, $4 what the mount is; the
-          # remaining arguments are the --meta pairs of that mount's server.
+          # rest are the chart script's options.
           render() {
             csv="$1"; out="$2"; title="$3"; what="$4"
             shift 4
             perl contrib/scripts/plot_speedtest.pl "$csv" \
               -o "$out" \
               --title "$title" \
-              --subtitle "commit ${SHORT_SHA} · $what · mean MB/s, shaded band = min–max" \
+              --subtitle "commit ${SHORT_SHA} · $what · loopback, no added delay · mean MB/s, shaded band = min–max" \
               --meta iterations=${{ env.AFP_TEST_ITERATIONS }} \
               --meta warmup=1 \
               --meta server_cpu=${{ env.AFP_SERVER_CPUS }} \
@@ -430,65 +427,20 @@ jobs:
           # shellcheck disable=SC2086
           render speedtest-afp.csv speedtest \
             "Netatalk (AFP) FUSE mount Speedtest — throughput vs file size" \
-            "vfs_speedtest on the Netatalk (AFP) FUSE mount" $AFP_META
+            "vfs_speedtest on the Netatalk (AFP) FUSE mount" $AFP_META \
+            --ratio-below speedtest-smb.csv \
+            --ratio-title "AFP/SMB throughput ratio vs file size" \
+            --ratio-subtitle "mean MB/s on the AFP mount over the SMB mount of the same run · above 1.00 the Netatalk client is faster" \
+            --ylabel "AFP/SMB throughput ratio"
           render speedtest-smb.csv speedtest-smb \
             "Samba (SMB) CIFS mount Speedtest — throughput vs file size" \
             "vfs_speedtest on the Samba (SMB) CIFS mount of the same directory"
-          # The AFP mount's mean throughput over the SMB mount's at each
-          # size, one line per operation over the parity line at 1.00.
-          # shellcheck disable=SC2086
-          perl contrib/scripts/plot_speedtest.pl speedtest-afp.csv \
-            --ratio speedtest-smb.csv \
-            -o speedtest-ratio \
-            --title "Netatalk (AFP) FUSE mount Speedtest — AFP/SMB throughput ratio vs file size" \
-            --subtitle "commit ${SHORT_SHA} · mean MB/s on the AFP mount over the SMB mount of the same run · above 1.00 the Netatalk client is faster" \
-            --ylabel "AFP/SMB throughput ratio — above 1.00 the Netatalk client is faster" \
-            --meta iterations=${{ env.AFP_TEST_ITERATIONS }} \
-            --meta warmup=1 \
-            --meta server_cpu=${{ env.AFP_SERVER_CPUS }} \
-            --meta client_cpu=${{ env.AFP_TEST_CPUS }} \
-            $AFP_META
-          echo "speedtest-ratio.png size: $(du -h speedtest-ratio.png | cut -f1)"
       - name: Extract metrics for PR comment
         id: speedtest-summary
         run: |
-          # Per operation, under the key prefix of the mount: peak mean = max
-          # of the mean column ($3) in its summary block; avg mean and avg max
-          # mirror the chart's horizontal reference lines, the averages of the
-          # per-size mean ($3) and max ($6) columns across the whole sweep.
           # $1 key prefix, $2 CSV, $3 metrics file
           extract() {
-            awk -F, -v prefix="$1" '
-              /# File Size Performance Summary for/ { op=$NF; sub(/.* for[[:space:]]*/, "", op); next }
-              /^file_size_bytes,/ { next }
-              op != "" && NF >= 6 && $3+0 == $3 {
-                if ($3+0 > peak[op]) peak[op]=$3+0
-                sum_mean[op] += $3+0
-                sum_max[op] += $6+0
-                n[op]++
-                next
-              }
-              { op="" }
-              END {
-                split("Read Write Copy ServerCopy", order, " ")
-                for (i=1; i<=4; i++) {
-                  o=order[i]
-                  if (!(o in peak)) continue
-                  slug=tolower(o)
-                  # Read/Write peaks double as inline headline stats above the
-                  # collapsed table (same key: the duplicate upsert is
-                  # idempotent, so the history stores one entry).
-                  if (o == "Read" || o == "Write")
-                    printf "inline|%s.%s.peak_mean_mbs|Peak %s|MB/s|%.0f\n",
-                      prefix, slug, o, peak[o]
-                  printf "table|%s.%s.peak_mean_mbs|%s peak mean|MB/s|%.0f\n",
-                    prefix, slug, o, peak[o]
-                  printf "table|%s.%s.avg_mean_mbs|%s avg mean|MB/s|%.0f\n",
-                    prefix, slug, o, sum_mean[o]/n[o]
-                  printf "table|%s.%s.avg_max_mbs|%s avg max|MB/s|%.0f\n",
-                    prefix, slug, o, sum_max[o]/n[o]
-                }
-              }' "$2" > "$3"
+            awk -F, -v prefix="$1" -f .github/scripts/speedtest_metrics.awk "$2" > "$3"
           }
           extract speedtest speedtest-afp.csv speedtest-metrics.txt
           extract smb_speedtest speedtest-smb.csv smb-speedtest-metrics.txt
@@ -507,7 +459,6 @@ jobs:
           path: |
             speedtest.png
             speedtest-smb.png
-            speedtest-ratio.png
           retention-days: 30
       - name: Publish FUSE chart to gh-pages branch
         uses: ./.github/actions/publish-gh-pages
@@ -527,14 +478,134 @@ jobs:
           dest-dir: speedtest-smb
           commit-prefix: speedtest-smb
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
-      - name: Publish ratio chart to gh-pages branch
+
+  perfgraph-speedtest-2ms:
+    name: Speedtest at a 2 ms round trip on the Netatalk (AFP) FUSE and Samba (SMB) CIFS mounts - PerfGraph
+    needs: build-perf-image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: read
+    env:
+      TESTSUITE: speed
+      MOUNTS: afp smb
+      # No ServerCopy: from 1 MiB it copies on the server, and its throughput,
+      # many times the others', would set the chart's scale.
+      AFP_SUBTESTS: Read,Write,Copy
+      TEST_FLAGS: "-c -z 0.00390625,0.0078125,0.015625,0.03125,0.0625,0.125,0.25,0.5,1,2,4,8,16,32,64,128,256"
+      # Each packet waits 1 ms on the container's loopback link: a request
+      # and its reply take 2 ms longer on both mounts.
+      AFP_TEST_DELAY_MS: "1"
+    outputs:
+      metrics: ${{ steps.speedtest-summary.outputs.METRICS }}
+      smb_metrics: ${{ steps.speedtest-summary.outputs.SMB_METRICS }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Login to container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run vfs_speedtest on both mounts with the link delayed (CSV output)
+        run: |
+          # netem, which delays the link, is a module of the runner's kernel:
+          # its extra modules package brings it where the image has not.
+          sudo modprobe cifs || true
+          if ! sudo modprobe sch_netem; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          lscpu -e=CPU,CORE,SOCKET,ONLINE
+          mkdir -p "$RUNNER_TEMP/results"
+          env | grep -E '^(AFP_|SHARE_NAME=|INSECURE_AUTH=|TESTSUITE=|MOUNTS=|TEST_FLAGS=)' > "$RUNNER_TEMP/perf.env"
+          docker run --privileged --rm --env-file "$RUNNER_TEMP/perf.env" \
+            -v "$RUNNER_TEMP/results:/results" \
+            "${REGISTRY}/${REPO,,}-perf:${{ github.sha }}" > speedtest.log 2>&1
+          cp "$RUNNER_TEMP/results/speedtest-afp.csv" "$RUNNER_TEMP/results/speedtest-smb.csv" .
+      - name: Show speedtest log
+        if: always()
+        run: cat speedtest.log
+      - name: Validate CSV output
+        run: |
+          grep -q '^\*\*\* loopback link: ' speedtest.log || {
+            echo "ERROR: the run did not delay the loopback link" >&2
+            exit 1
+          }
+          for csv in speedtest-afp.csv speedtest-smb.csv; do
+            if [ ! -s "$csv" ]; then
+              echo "ERROR: $csv is empty or missing" >&2
+              exit 1
+            fi
+            if ! grep -q '# File Size Performance Summary for' "$csv"; then
+              echo "ERROR: no speedtest summary blocks in $csv — was -c (CSV) active?" >&2
+              exit 1
+            fi
+            echo "$csv lines: $(wc -l < "$csv")"
+          done
+      - name: Render throughput chart (PNG)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gnuplot-nox fonts-dejavu-core
+          COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          SHORT_SHA="$(echo "$COMMIT_SHA" | cut -c1-7)"
+          perl contrib/scripts/plot_speedtest.pl speedtest-afp.csv \
+            -o speedtest-2ms \
+            --title "Netatalk (AFP) FUSE mount Speedtest, 2 ms round trip — throughput" \
+            --subtitle "commit ${SHORT_SHA} · vfs_speedtest on the Netatalk (AFP) FUSE mount · ${{ env.AFP_TEST_DELAY_MS }} ms added each way on loopback · mean MB/s, shaded band = min–max" \
+            --ratio-below speedtest-smb.csv \
+            --ratio-title "AFP/SMB throughput ratio, 2 ms round trip" \
+            --ratio-subtitle "mean MB/s on the AFP mount over the SMB mount of the same run · above 1.00 the Netatalk client is faster" \
+            --ylabel "AFP/SMB throughput ratio" \
+            --meta iterations=${{ env.AFP_TEST_ITERATIONS }} \
+            --meta warmup=1 \
+            --meta server_cpu=${{ env.AFP_SERVER_CPUS }} \
+            --meta client_cpu=${{ env.AFP_TEST_CPUS }} \
+            --meta afp=${{ env.AFP_VERSION_LABEL }} \
+            --meta cnid=${{ env.AFP_CNID_LABEL }} \
+            --meta quantum_kb=$(( ${{ env.AFP_SERVER_QUANTUM }} / 1024 )) \
+            --meta dircache_mode=${{ env.AFP_DIRCACHE_MODE }} \
+            --meta dircache_size=${{ env.AFP_DIRCACHESIZE }} \
+            --meta dircache_validation_freq=${{ env.AFP_DIRCACHE_VALIDATION_FREQ }} \
+            --meta recvfile=${{ env.AFP_RECVFILE }} \
+            --meta splice_kb=$(( ${{ env.AFP_SPLICE_SIZE }} / 1024 ))
+          echo "speedtest-2ms.png size: $(du -h speedtest-2ms.png | cut -f1)"
+      - name: Extract metrics for PR comment
+        id: speedtest-summary
+        run: |
+          # $1 key prefix, $2 CSV, $3 metrics file
+          extract() {
+            awk -F, -v prefix="$1" -f .github/scripts/speedtest_metrics.awk "$2" > "$3"
+          }
+          extract speedtest_2ms speedtest-afp.csv speedtest-metrics.txt
+          extract smb_speedtest_2ms speedtest-smb.csv smb-speedtest-metrics.txt
+          {
+            echo "METRICS<<EOFMETRICS"
+            cat speedtest-metrics.txt
+            echo "EOFMETRICS"
+            echo "SMB_METRICS<<EOFSMB"
+            cat smb-speedtest-metrics.txt
+            echo "EOFSMB"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload speedtest artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perfgraph-speedtest-2ms
+          path: speedtest-2ms.png
+          retention-days: 30
+      - name: Publish chart to gh-pages branch
         uses: ./.github/actions/publish-gh-pages
         with:
-          files: speedtest-ratio.png
-          dest-dir: speedtest-ratio
-          commit-prefix: speedtest-ratio
+          files: speedtest-2ms.png
+          dest-dir: speedtest-2ms
+          commit-prefix: speedtest-2ms
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
   flamegraph-lantest:
@@ -650,6 +721,7 @@ jobs:
     needs:
       - flamegraph-lantest
       - perfgraph-speedtest
+      - perfgraph-speedtest-2ms
       - latencygraph-lantest
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -676,6 +748,8 @@ jobs:
           SMB_LANTEST_METRICS: ${{ needs.latencygraph-lantest.outputs.smb_metrics }}
           SPEEDTEST_METRICS: ${{ needs.perfgraph-speedtest.outputs.metrics }}
           SMB_SPEEDTEST_METRICS: ${{ needs.perfgraph-speedtest.outputs.smb_metrics }}
+          SPEEDTEST_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.metrics }}
+          SMB_SPEEDTEST_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.smb_metrics }}
         run: |
           # Each graph job publishes self-describing "render|key|name|unit|
           # value" lines. Merge them into the YAML history on gh-pages
@@ -689,6 +763,8 @@ jobs:
           printf '%s\n' "$SMB_LANTEST_METRICS" > smb-lantest-metrics.txt
           printf '%s\n' "$SPEEDTEST_METRICS" > speedtest-metrics.txt
           printf '%s\n' "$SMB_SPEEDTEST_METRICS" > smb-speedtest-metrics.txt
+          printf '%s\n' "$SPEEDTEST_2MS_METRICS" > speedtest-2ms-metrics.txt
+          printf '%s\n' "$SMB_SPEEDTEST_2MS_METRICS" > smb-speedtest-2ms-metrics.txt
           git clone --depth 1 --branch gh-pages \
             "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" gh-pages
           perl .github/scripts/perf_history.pl \
@@ -699,10 +775,13 @@ jobs:
             --section smb_lantest=smb-lantest-metrics.txt \
             --section speedtest=speedtest-metrics.txt \
             --section smb_speedtest=smb-speedtest-metrics.txt \
+            --section speedtest_2ms=speedtest-2ms-metrics.txt \
+            --section smb_speedtest_2ms=smb-speedtest-2ms-metrics.txt \
             --adjust lantest \
             --adjust smb_lantest \
             --adjust-exclude one_large_file \
             --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
+            --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
             --ratio lantest=smb_lantest/lantest:SMB/AFP \
             --ratio-exclude avg_op_time
       - name: Publish updated history to gh-pages
@@ -745,10 +824,13 @@ jobs:
               --section smb_lantest=../smb-lantest-metrics.txt \
               --section speedtest=../speedtest-metrics.txt \
               --section smb_speedtest=../smb-speedtest-metrics.txt \
+              --section speedtest_2ms=../speedtest-2ms-metrics.txt \
+              --section smb_speedtest_2ms=../smb-speedtest-2ms-metrics.txt \
               --adjust lantest \
               --adjust smb_lantest \
               --adjust-exclude one_large_file \
               --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
+              --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
               --ratio lantest=smb_lantest/lantest:SMB/AFP \
               --ratio-exclude avg_op_time \
               --github-output "$GITHUB_OUTPUT"
@@ -876,6 +958,8 @@ jobs:
 
             Each test type runs with a Netatalk (AFP) FUSE mount and a Samba (SMB) CIFS mount in the same container.
             The AFP figures show the ratio to the same SMB run.
+            The speedtest runs twice: on loopback as it is, and with 1 ms added each way (a 2 ms round trip).
+            The delayed run leaves out ServerCopy, which from 1 MiB copies on the server.
 
             ## 🔥 Lantest on the Netatalk (AFP) FUSE mount - FlameGraph (afpfsd)
 
@@ -904,7 +988,7 @@ jobs:
 
             ${{ needs.perfgraph-speedtest.result != 'success' && '_No speedtest data: the speedtest job did not succeed in this run._' || '' }}
 
-            ${{ needs.perfgraph-speedtest.result == 'success' && format('[![Speedtest throughput, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)', github.event.pull_request.number) || '' }}
+            ${{ needs.perfgraph-speedtest.result == 'success' && format('[![Speedtest throughput and AFP/SMB ratio, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
             ${{ steps.history-publish.outputs.speedtest_inline || steps.history.outputs.speedtest_inline }}
 
@@ -913,7 +997,18 @@ jobs:
 
             ${{ steps.history-publish.outputs.speedtest_table || steps.history.outputs.speedtest_table }}
 
-            ${{ needs.perfgraph-speedtest.result == 'success' && format('[![Speedtest AFP/SMB throughput ratio](https://netatalk.github.io/netatalk-client/speedtest-ratio/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-ratio/pr-{0}.png)', github.event.pull_request.number) || '' }}
+            </details>
+
+            <details>
+            <summary>📈 At a 2 ms round trip: the sweep and its throughputs per operation (vs. historical average)</summary>
+
+            ${{ needs.perfgraph-speedtest-2ms.result != 'success' && '_No speedtest data at a 2 ms round trip: its job did not succeed in this run._' || '' }}
+
+            ${{ needs.perfgraph-speedtest-2ms.result == 'success' && format('[![Speedtest throughput and AFP/SMB ratio at a 2 ms round trip, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/speedtest-2ms/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-2ms/pr-{0}.png)', github.event.pull_request.number) || '' }}
+
+            ${{ steps.history-publish.outputs.speedtest_2ms_inline || steps.history.outputs.speedtest_2ms_inline }}
+
+            ${{ steps.history-publish.outputs.speedtest_2ms_table || steps.history.outputs.speedtest_2ms_table }}
 
             </details>
 
@@ -928,6 +1023,13 @@ jobs:
             <summary>🔝 Throughputs per operation (vs. historical average)</summary>
 
             ${{ steps.history-publish.outputs.smb_speedtest_table || steps.history.outputs.smb_speedtest_table }}
+
+            </details>
+
+            <details>
+            <summary>🔝 Throughputs per operation at a 2 ms round trip (vs. historical average)</summary>
+
+            ${{ steps.history-publish.outputs.smb_speedtest_2ms_table || steps.history.outputs.smb_speedtest_2ms_table }}
 
             </details>
 

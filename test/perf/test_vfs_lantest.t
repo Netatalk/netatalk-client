@@ -55,7 +55,7 @@ is($rc, 1, 'usage: test number out of range exits 1');
 # -----------------------------------------------------------------------
 # subset: tests 9 and 10 pull in the creation and deletion of the files
 # -----------------------------------------------------------------------
-($out, $rc) = run_tool('-c', '-D', '-n', '1', '-f', '9,10', '-P', $dir);
+($out, $rc) = run_tool('-c', '-n', '1', '-f', '9,10', '-P', $dir);
 is($rc, 0, 'subset: run exits 0');
 my @rows = grep {/$row_re/} @$out;
 is(scalar @rows, 4, 'subset: creation and deletion rows are implied');
@@ -64,11 +64,9 @@ like($rows[3], qr/^Deleting 2000 files/, 'subset: deletion runs last');
 is(leftovers(), 0, 'subset: the test directory is removed');
 
 # -----------------------------------------------------------------------
-# full: every test, six iterations so the outlier drop runs, a 4 MiB large
-# file; -D because a plain filesystem rejects O_DIRECT for the 1024-byte
-# transfers
+# full: every test, six iterations so the outlier drop runs, a 4 MiB large file
 # -----------------------------------------------------------------------
-($out, $rc) = run_tool('-c', '-D', '-n', '6', '-s', '4', '-P', $dir);
+($out, $rc) = run_tool('-c', '-n', '6', '-s', '4', '-P', $dir);
 is($rc, 0, 'full: run exits 0');
 is($out->[0], "Test,Time_ms,Time±,Min_ms,Max_ms,Median_ms,MB/s\n",
    'full: the CSV header is the first line');
@@ -115,7 +113,7 @@ is(leftovers(), 0, 'full: the test directory is removed');
 # -----------------------------------------------------------------------
 # text: the table lines up although "±" and "×" take two bytes each
 # -----------------------------------------------------------------------
-($out, $rc) = run_tool('-D', '-n', '1', '-s', '4', '-f', '1,4', '-P', $dir);
+($out, $rc) = run_tool('-n', '1', '-s', '4', '-f', '1,4', '-P', $dir);
 is($rc, 0, 'text: run exits 0');
 my @table  = grep {/^(?:Test |-{66} |Writing one large file|Create 2000 dirs tree)/} @$out;
 my %widths = map  { length(decode('UTF-8', s/\n\z//r)) => 1 } @table;

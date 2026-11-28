@@ -428,6 +428,7 @@ endif
 
 subdir('control')
 subdir('cmdline')
+subdir('contrib/bin_utils')
 subdir('test')
 
 subdir('include')

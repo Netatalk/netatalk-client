@@ -31,22 +31,23 @@
 #
 # Output: a single plot with X = file size (log2 scale) and Y = mean
 # throughput (MB/s), one line per operation, with a shaded min..max band;
-# or, with --ratio, the ratio chart described below.
+# with --ratio-below, the ratio chart under it in the same image.
 #
 # Usage:
 #     plot_speedtest.pl INPUT.csv [-o OUTPUT_BASENAME] [--title TITLE]
 #                       [--subtitle SUBTITLE] [--baseline BASELINE.csv]
 #                       [--meta KEY=VALUE ...]
-#                       [--ratio CONTROL.csv [--ylabel LABEL]]
+#                       [--ratio-below CONTROL.csv [--ratio-title TITLE]
+#                        [--ratio-subtitle SUBTITLE] [--ylabel LABEL]]
 #
 # Writes OUTPUT_BASENAME.png (default basename: "speedtest").
 #
-# With --ratio the chart compares two captures of the same sweep, such as
-# a mount under test and a control mount measured in the same CI run: Y is
-# INPUT's mean throughput over CONTROL's at each file size both swept, one
-# line per operation in the operation's color, over a thick parity line at
-# 1.00. Which side of the line is faster follows from the orientation,
-# which --ylabel should say.
+# The ratio chart compares two captures of the same sweep, such as a mount
+# under test and a control mount measured in the same CI run: Y is INPUT's
+# mean throughput over CONTROL's at each file size both swept, one line per
+# operation in the operation's color, over a thick parity line at 1.00.
+# Which side of the line is faster follows from the orientation, which
+# --ylabel should say; --ratio-title and --ratio-subtitle head the chart.
 
 use strict;
 use warnings;
@@ -73,6 +74,17 @@ my $BACKGROUND_COLOR = '#F6F8FA';
 # 11 x 5.2 inches at 130 dpi, matching the former matplotlib renderer.
 my $WIDTH_PX  = 1430;
 my $HEIGHT_PX = 676;
+
+# The height a ratio chart adds under a throughput chart in one image.
+my $BELOW_PX = 540;
+
+# A chart's place on its canvas: its lower edge and its height, as shares
+# of the canvas height. One chart fills the canvas.
+my %WHOLE = (y0 => 0, h => 1);
+
+# The left and right plot edges of two charts in one image, as shares of
+# the canvas width, so their size axes line up.
+my %SHARED_EDGES = (lmargin => 0.075, rmargin => 0.985);
 
 # Column header line that immediately precedes the data rows.
 my $COLUMN_HEADER_PREFIX = 'file_size_bytes,';
@@ -205,15 +217,50 @@ sub gp_quote {
     return $s;
 }
 
+# A height within a chart's frame as a height on the canvas.
+sub sy {
+    my ($frame, $y) = @_;
+    return $frame->{y0} + $y * $frame->{h};
+}
+
+# Draw one image: a canvas $height_px high and the gnuplot commands of its
+# chart or charts.
+sub render {
+    my ($png, $height_px, $commands) = @_;
+    my $gp_bin = $ENV{GNUPLOT_BIN} || 'gnuplot';
+    open my $gp, '|-', $gp_bin or die "cannot run $gp_bin: $!\n";
+    print $gp <<"EOF";
+# Scale 1.8 = 130/72 sizes fonts, lines and points for a 130 dpi canvas;
+# pangocairo falls back to system sans where DejaVu Sans is absent.
+set terminal pngcairo noenhanced size $WIDTH_PX,$height_px \\
+    fontscale 1.8 linewidth 1.8 pointscale 1.8 \\
+    background rgb "$BACKGROUND_COLOR" font "DejaVu Sans,7"
+set output "@{[ gp_quote($png) ]}"
+$commands
+EOF
+    close $gp or die "gnuplot failed (status $?)\n";
+    print STDERR "Wrote $png\n";
+    return 1;
+}
+
 # The throughput chart: per-operation mean curves over their min..max
 # bands, the sweep averages as reference lines with value labels, the
 # quantum mark on Read and an optional baseline capture.
 sub plot {
     my ($results, $out_base, $title, $subtitle, $baseline, $meta) = @_;
+    my $chart = throughput_chart($results, $title, $subtitle, $baseline, $meta, \%WHOLE)
+      or return 0;
+    return render("$out_base.png", $HEIGHT_PX, $chart);
+}
+
+# The gnuplot commands of the throughput chart in its frame, or nothing for
+# a capture without summary data.
+sub throughput_chart {
+    my ($results, $title, $subtitle, $baseline, $meta, $frame) = @_;
     my @ordered = ordered_ops($results);
     if (!@ordered) {
         print STDERR "ERROR: no speedtest summary data found in input — " . "was afp_speedtest run with -c (CSV)?\n";
-        return 0;
+        return;
     }
 
     # Collect plot commands into separate z-layers (see @plots below) so a
@@ -350,15 +397,12 @@ sub plot {
     my $header = gp_quote(join("\n", @header));
 
     my $suptitle = gp_quote($title || 'Netatalk AFP Speedtest — throughput vs file size');
-    my $png      = "$out_base.png";
     my $labels   = join("\n",          @labels);
     my $plots    = join(", \\\n     ", @plots);
 
-    my $preamble = gp_preamble($png, $suptitle, $header, \@all_sizes);
+    my $preamble = gp_preamble($suptitle, $header, \@all_sizes, $frame);
 
-    my $gp_bin = $ENV{GNUPLOT_BIN} || 'gnuplot';
-    open my $gp, '|-', $gp_bin or die "cannot run $gp_bin: $!\n";
-    print $gp <<"EOF";
+    return <<"EOF";
 $preamble
 set ylabel "Throughput (MB/s)"
 set style textbox opaque fillcolor rgb "#FFFFFF" noborder margins 0.6,0.6
@@ -372,9 +416,6 @@ $labels
 $blocks
 plot $plots
 EOF
-    close $gp or die "gnuplot failed (status $?)\n";
-    print STDERR "Wrote $png\n";
-    return 1;
 }
 
 # Every file size any operation swept, ascending.
@@ -384,33 +425,28 @@ sub swept_sizes {
     return sort { $a <=> $b } keys %sizes;
 }
 
-# The gnuplot preamble both charts share: terminal and canvas, the title
+# The gnuplot preamble both charts share, within a chart's frame: the title
 # block, the log2 size axis with one integer KiB/MiB tick per swept size,
 # grid and legend box.
 sub gp_preamble {
-    my ($png, $suptitle, $header, $sizes) = @_;
+    my ($suptitle, $header, $sizes, $frame) = @_;
     my $tics = join(', ', map { sprintf '"%s" %s', format_size($_), $_ } @$sizes);
     my $xmin = $sizes->[0];
     # 1.001 factor so the boundary tick label is not clipped.
     my $xmax = $sizes->[-1] * 1.001;
+    my ($top, $bottom, $title_y, $header_y, $key_y) = map { sy($frame, $_) } 0.84, 0.12, 0.95, 0.885, 0.995;
+    my $edges = join('', map {"set $_ at screen $frame->{$_}\n"} grep { defined $frame->{$_} } qw(lmargin rmargin));
     return <<"EOF";
-# fontscale/linewidth/pointscale 1.8 matches matplotlib's dpi=130 (130/72),
-# so the point sizes below mirror the old matplotlib values. DejaVu Sans is
-# matplotlib's default; pangocairo falls back to system sans if it is absent.
-set terminal pngcairo noenhanced size $WIDTH_PX,$HEIGHT_PX \\
-    fontscale 1.8 linewidth 1.8 pointscale 1.8 \\
-    background rgb "$BACKGROUND_COLOR" font "DejaVu Sans,7"
-set output "@{[ gp_quote($png) ]}"
-
 set border 15 linewidth 0.8 linecolor rgb "#333333"
 set tics nomirror out scale 0.6
 
 # Title block manually placed above the plot for a fixed title/subtitle gap.
-set tmargin at screen 0.84
-set bmargin at screen 0.12
-set label 1 "$suptitle" at screen 0.5, screen 0.95 center \\
+set tmargin at screen $top
+set bmargin at screen $bottom
+$edges
+set label 1 "$suptitle" at screen 0.5, screen $title_y center \\
     font "DejaVu Sans:Bold,11"
-set label 2 "$header" at screen 0.5, screen 0.885 center \\
+set label 2 "$header" at screen 0.5, screen $header_y center \\
     font "DejaVu Sans,5.5" textcolor rgb "#222222"
 
 set logscale x 2
@@ -422,16 +458,30 @@ set grid xtics ytics mxtics mytics linetype 1 dashtype (1,2) linewidth 1 \\
     linecolor rgb "#BBBBBB", linetype 1 dashtype (1,2) linewidth 1 \\
     linecolor rgb "#DDDDDD"
 # Legend in the free top-left outer canvas, outside the plot area.
-set key at screen 0.005, screen 0.995 top left Left reverse samplen 1.5 \\
+set key at screen 0.005, screen $key_y top left Left reverse samplen 1.5 \\
     width -1 spacing 1.1 font ",6" \\
     box linewidth 0.6 linecolor rgb "#CCCCCC" opaque fillcolor rgb "#F5F5F5"
 EOF
 }
 
-# The ratio chart: each operation's mean throughput over the control
-# capture's at every size both swept, over the parity line.
-sub plot_ratio {
-    my ($results, $control, $out_base, $title, $subtitle, $ylabel, $meta) = @_;
+# One image of two charts on one size axis: the throughput chart, with the
+# run's settings and $baseline, and the ratio chart under it.
+sub plot_stacked {
+    my ($results, $control, $out_base, $text, $meta, $baseline) = @_;
+    my $height = $HEIGHT_PX + $BELOW_PX;
+    my %above  = (y0 => $BELOW_PX / $height, h => $HEIGHT_PX / $height, %SHARED_EDGES);
+    my %below  = (y0 => 0, h => $BELOW_PX / $height, %SHARED_EDGES);
+    my $chart  = throughput_chart($results, $text->{title}, $text->{subtitle}, $baseline, $meta, \%above)
+      or return 0;
+    my $ratio = ratio_chart($results, $control, $text->{ratio_title}, $text->{ratio_subtitle}, $text->{ylabel}, \%below)
+      or return 0;
+    return render("$out_base.png", $height, "set multiplot\n${chart}reset\n${ratio}unset multiplot\n");
+}
+
+# The gnuplot commands of the ratio chart in its frame, or nothing where no
+# operation has a file size in both captures.
+sub ratio_chart {
+    my ($results, $control, $title, $subtitle, $ylabel, $frame) = @_;
     my $blocks = '';
     my (@curves, @keyentries);
     my ($lo, $hi) = (1, 1);
@@ -442,7 +492,8 @@ sub plot_ratio {
           grep { ($ctl{$_->{size_bytes}} // 0) > 0 } @{$results->{$op}};
         next unless @pts;
         my $color = $OP_COLORS{$op} || $DEFAULT_COLOR;
-        my $tag   = "OP$idx";
+        # A name of its own: the throughput chart of the same image keeps OP.
+        my $tag = "RATIO$idx";
         $blocks .= "\$$tag << EOD\n" . join('', map {"$_->[0] $_->[1]\n"} @pts) . "EOD\n";
         for my $p (@pts) {
             $lo = $p->[1] if $p->[1] < $lo;
@@ -460,21 +511,16 @@ sub plot_ratio {
     }
     if (!$idx) {
         print STDERR "ERROR: no operation has a file size in both captures\n";
-        return 0;
+        return;
     }
     # The parity line first, so the curves stay legible over it.
     my @plots =
       ("1 with lines linewidth 2.4 linecolor rgb \"$PARITY_COLOR\" " . 'title "1.00 = parity"', @curves, @keyentries);
 
     my @all_sizes = swept_sizes($results);
-    my @header;
-    push @header, $subtitle if defined $subtitle && $subtitle ne '';
-    my @info = build_info_lines($results, $meta);
-    push @header, join(' · ', @info) if @info;
-    my $header   = gp_quote(join("\n", @header));
-    my $suptitle = gp_quote($title || 'Speedtest — throughput ratio vs file size');
-    my $png      = "$out_base.png";
-    my $preamble = gp_preamble($png, $suptitle, $header, \@all_sizes);
+    my $header    = gp_quote($subtitle // '');
+    my $suptitle  = gp_quote($title || 'Speedtest — throughput ratio vs file size');
+    my $preamble  = gp_preamble($suptitle, $header, \@all_sizes, $frame);
     $ylabel = gp_quote($ylabel);
     # Linear y: the ratios of one run sit within a few tenths of parity.
     # The range holds 1.00 and a tenth of the span on either side.
@@ -482,15 +528,14 @@ sub plot_ratio {
     my $y_lo  = $lo - $pad;
     my $y_hi  = $hi + $pad;
     my $plots = join(", \\\n     ", @plots);
+    my ($top, $key_y) = map { sy($frame, $_) } 0.79, 0.835;
 
-    my $gp_bin = $ENV{GNUPLOT_BIN} || 'gnuplot';
-    open my $gp, '|-', $gp_bin or die "cannot run $gp_bin: $!\n";
-    print $gp <<"EOF";
+    return <<"EOF";
 $preamble
 # The legend as one row between the title block and the plot, clear of
 # the title, the info line and the curves.
-set tmargin at screen 0.79
-set key at screen 0.5, screen 0.835 center top horizontal Left reverse \\
+set tmargin at screen $top
+set key at screen 0.5, screen $key_y center top horizontal Left reverse \\
     samplen 1.5 width -1 spacing 1.1 font ",6" \\
     box linewidth 0.6 linecolor rgb "#CCCCCC" opaque fillcolor rgb "#F5F5F5"
 set yrange [$y_lo:$y_hi]
@@ -500,33 +545,35 @@ set ylabel "$ylabel"
 $blocks
 plot $plots
 EOF
-    close $gp or die "gnuplot failed (status $?)\n";
-    print STDERR "Wrote $png\n";
-    return 1;
 }
 
-# Parse the capture and --meta, then draw the throughput chart, or the
-# ratio chart with --ratio.
+# Parse the capture and --meta, then draw the throughput chart, alone or
+# with the ratio chart under it (--ratio-below).
 sub main {
     my $output   = 'speedtest';
     my $title    = undef;
     my $subtitle = undef;
     my $baseline_path;
-    my $ratio_path;
+    my $below_path;
+    my $ratio_title;
+    my $ratio_subtitle;
     my $ylabel = 'Throughput ratio';
     my @meta_args;
     GetOptions(
-               'o|output=s' => \$output,
-               'title=s'    => \$title,
-               'subtitle=s' => \$subtitle,
-               'baseline=s' => \$baseline_path,
-               'meta=s'     => \@meta_args,
-               'ratio=s'    => \$ratio_path,
-               'ylabel=s'   => \$ylabel,
+               'o|output=s'       => \$output,
+               'title=s'          => \$title,
+               'subtitle=s'       => \$subtitle,
+               'baseline=s'       => \$baseline_path,
+               'meta=s'           => \@meta_args,
+               'ratio-below=s'    => \$below_path,
+               'ratio-title=s'    => \$ratio_title,
+               'ratio-subtitle=s' => \$ratio_subtitle,
+               'ylabel=s'         => \$ylabel,
       )
       or die "usage: plot_speedtest.pl INPUT.csv [-o BASENAME] "
       . "[--title T] [--subtitle S] [--baseline B.csv] "
-      . "[--meta KEY=VALUE ...] [--ratio CONTROL.csv [--ylabel L]]\n";
+      . "[--meta KEY=VALUE ...] "
+      . "[--ratio-below CONTROL.csv [--ratio-title T] [--ratio-subtitle S] [--ylabel L]]\n";
     my $input = shift @ARGV
       or die "missing input CSV (afp_speedtest -c capture)\n";
 
@@ -539,11 +586,6 @@ sub main {
         $meta->{$k} = $v;
     }
 
-    if ($ratio_path) {
-        my ($control) = parse_csv($ratio_path);
-        return plot_ratio($results, $control, $output, $title, $subtitle, $ylabel, $meta) ? 0 : 1;
-    }
-
     my $baseline;
     if ($baseline_path) {
         if (-r $baseline_path) {
@@ -551,6 +593,18 @@ sub main {
         } else {
             print STDERR "WARNING: could not read baseline: $baseline_path\n";
         }
+    }
+
+    if ($below_path) {
+        my ($control) = parse_csv($below_path);
+        my %text = (
+                    title          => $title,
+                    subtitle       => $subtitle,
+                    ratio_title    => $ratio_title,
+                    ratio_subtitle => $ratio_subtitle,
+                    ylabel         => $ylabel,
+        );
+        return plot_stacked($results, $control, $output, \%text, $meta, $baseline) ? 0 : 1;
     }
 
     return plot($results, $output, $title, $subtitle, $baseline, $meta)

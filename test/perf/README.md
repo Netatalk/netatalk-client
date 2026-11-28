@@ -15,32 +15,34 @@ and then against the Samba (SMB) CIFS mount of the same directory.
   microsecond, so the chart and history scripts read its output.
 - `vfs_speedtest.c`: the `afp_speedtest` Read, Write, Copy and ServerCopy
   sweeps as POSIX calls, same runs, warmup, statistics and CSV layout.
-- `vfs_common.[ch]`: checked file operations, aligned buffers, the timer
+- `vfs_common.[ch]`: checked file operations, zeroed buffers, the timer
   and fatal-error cleanup, shared by both.
 - `test_vfs_lantest.t`, `test_vfs_speedtest.t`: the `meson test` checks of
-  the CSV layouts and of the cleanup, on a temporary directory with
-  buffered I/O (`-D`).
-- `base.Dockerfile`: the Netatalk testsuite image (server, entrypoint) plus
-  Samba, the CIFS mount helper, libfuse and the flamegraph tools, built once
-  per pinned netatalk commit and content of this file.
+  the CSV layouts and of the cleanup, on a temporary directory.
+- `base.Dockerfile`: the Netatalk Debian testsuite image (server, entrypoint)
+  plus the newest SQLite release, Samba, the CIFS mount helper, libfuse and
+  the flamegraph tools, built once per pinned netatalk commit and content of
+  this file.
 - `Dockerfile`: that base plus this tree's client and tools, built per PR.
-- `entrypoint.sh`: starts the server, mounts over AFP and, when asked, over
-  SMB, runs one tool per mount into `/results`, profiles `afpfsd` when
-  asked.
-- `.github/workflows/perf.yml`: the dashboard. One build job, three
-  benchmark jobs (latency charts, throughput chart, flamegraph), one job
-  that merges the metrics into `perf-history/history.yml` on `gh-pages` and
-  posts the comment. The comment shows the AFP mount with its ratio to the
-  SMB run of the same container, AFP/SMB for throughput and SMB/AFP for
-  runtime, so above 1.00 the Netatalk client was the faster mount, and a
-  chart of that ratio per lantest test across PRs; the SMB figures fold
-  away under their own heading. `NETATALK_REF` in that file names the
-  netatalk commit that supplies the server and the entrypoint.
+- `entrypoint.sh`: starts the server, delays the loopback link when asked,
+  mounts over AFP and, when asked, over SMB, runs one tool per mount into
+  `/results`, profiles `afpfsd` when asked.
+- `.github/workflows/perf.yml`: the dashboard. One build job, four
+  benchmark jobs (latency charts, the throughput charts on loopback as it
+  is and at a 2 ms round trip, flamegraph), one job that merges the metrics
+  into `perf-history/history.yml` on `gh-pages` and posts the comment. The
+  comment shows the AFP mount with its ratio to the SMB run of the same
+  container, AFP/SMB for throughput and SMB/AFP for runtime, so above 1.00
+  the Netatalk client was the faster mount, and a chart of that ratio per
+  lantest test across PRs; the SMB figures fold away under their own
+  heading. `NETATALK_REF` in that file names the netatalk commit that
+  supplies the server and the entrypoint.
 - `contrib/scripts/plot_lantest.pl`, `plot_speedtest.pl`: the per-run
-  charts from the CSVs, the latter with `--ratio` the AFP/SMB throughput
-  ratio per file size; `plot_perf_history.pl`: the per-test trend across
-  PRs from the history, and with `--ratio-prefix` the ratio of two mounts'
-  series. Both ratio charts draw a parity line at 1.00.
+  charts from the CSVs, the latter with `--ratio-below` the AFP/SMB
+  throughput ratio per file size under the throughput chart in one image;
+  `plot_perf_history.pl`: the per-test trend across PRs from the history,
+  and with `--ratio-prefix` the ratio of two mounts' series. The ratio
+  charts draw a parity line at 1.00.
 - `.github/scripts/perf_history.pl`: merges a run's metrics into the
   history and writes the comment's tables and stats, with `--ratio` the
   ratio columns and figures; `.github/actions/publish-gh-pages`: publishes
@@ -54,9 +56,14 @@ netatalk-client programs, with the manual pages `vfs_lantest(1)` and
 
 ## Data I/O
 
-Every data read and write opens with `O_DIRECT`, so the kernel page cache
-never answers for the filesystem behind the mount. `-D` keeps buffered I/O
-for plain filesystems, which reject `O_DIRECT` for unaligned transfers.
+The tools open their files as a program does, so a transfer takes the path
+a copy or an editor takes: the kernel's page
+cache and read-ahead, and whatever the client behind the mount holds or
+asks ahead. Two rules keep the kernel's cache from answering for the
+filesystem. A timed write ends with the file's `close`, which sends what
+the kernel or the client still holds. A timed read starts after
+`posix_fadvise(POSIX_FADV_DONTNEED)` has dropped the file's cached pages.
+
 `copy_file_range()` stands in for the server-side copies: an SMB3 server
 runs it as a server-side copy, an NFS 4.2 server as a COPY, a FUSE daemon
 through its `copy_file_range` operation when it has one; without an offload
@@ -71,11 +78,11 @@ and once per pass otherwise.
 | afp_lantest test | POSIX calls in the timed region | Count | Netatalk FUSE client path |
 | --- | --- | --- | --- |
 | Writing one large file | `pwrite` per 1 MiB chunk, `close` | 101 | one `FPWriteExt` per chunk (`max_write` is the server quantum), and `FPCloseFork` at close |
-| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per chunk (a read carries up to the server quantum) |
+| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per request of the kernel's read-ahead, 128 KiB each |
 | Creating 2000 files | `mknod`, `stat` | 4,000 | `FPCreateFile`, `FPOpenFork`, `FPSetFileDirParms` for the mode, `FPCloseFork` and about three `FPGetFileDirParms`: libfuse turns `mknod` into create plus release; the `stat` is served by the kernel |
 | Create 2000 dirs tree | `mkdir` | 2,000 | `FPCreateDir` and `FPSetFileDirParms` for the mode, plus a lookup |
 | Open, write 1024 bytes, close | `open`, `pwrite`, `close` | 6,000 | `FPOpenFork`, `FPWriteExt`, `FPCloseFork` |
-| Open, read 1024 bytes, close | `open`, `pread`, `close` | 6,000 | `FPOpenFork`, `FPReadExt`, `FPCloseFork` |
+| Open, read 1024 bytes, close | `open`, `posix_fadvise`, `pread`, `close` | 6,000 | `FPOpenFork`, `FPReadExt`, `FPCloseFork` |
 | Copying 1000 files client-side | read a file, create and write another | 6,000 | both fork lifecycles and `FPSetFileDirParms` for the copy's mode; the kernel's capability probe before each write is answered locally |
 | Copying 2000 files server-side | `open` x2, `copy_file_range`, `close` x2 | 10,000 | thirteen requests per file: about five `FPGetFileDirParms`, two `FPOpenFork`, `FPCreateFile`, `FPSetFileDirParms` for the mode, `FPReadExt`, `FPWriteExt`, two `FPCloseFork`; the files are below 1 MiB, so the FUSE `copy_file_range` operation copies them through the client, and a whole file of 1 MiB and up, before Netatalk 4.5 with at most 1 GiB in its two forks, goes to a Netatalk server on AFP 3.4 as one `FPCopyFile` |
 | Stat 2000 files | `stat` | 2,000 | one `FPGetFileDirParms` per file whose record's parameters have lapsed in the client's cache |
@@ -90,10 +97,10 @@ and once per pass otherwise.
 
 ```sh
 vfs_lantest -c -n 20 -P /mnt/afpfs > lantest.csv
-vfs_lantest -c -D -n 2 -s 4 -P /tmp/scratch
+vfs_lantest -c -n 2 -s 4 -P /tmp/scratch
 ```
 
-Options: `-c` CSV, `-D` buffered, `-f 1,3,9` test numbers, `-K` the cache
+Options: `-c` CSV, `-f 1,3,9` test numbers, `-K` the cache
 tests, `-n` iterations (above five the fastest and slowest sample of every
 test are dropped), `-q` chunk KiB, `-s` large-file MiB.
 
@@ -101,9 +108,9 @@ test are dropped), `-q` chunk KiB, `-s` large-file MiB.
 
 | afp_speedtest operation | POSIX calls in the timed region |
 | --- | --- |
-| Read | `pread` per chunk of one file, filled during the first run |
-| Write | `pwrite` per chunk, the same file rewritten every run |
-| Copy | `pread` from Source then `pwrite` to Destination per chunk |
+| Read | `pread` per chunk of one file, filled before the first run |
+| Write | `pwrite` per chunk, the same file rewritten every run, and its `close` |
+| Copy | `pread` from Source then `pwrite` to Destination per chunk, and Destination's `close` |
 | ServerCopy | `copy_file_range` of Source into a fresh Destination until all of it is copied |
 
 ```sh
@@ -112,7 +119,7 @@ vfs_speedtest -c -n 20 -f Read,Write,Copy,ServerCopy \
     -P /mnt/afpfs > speedtest.csv
 ```
 
-Options: `-c` CSV, `-D` buffered, `-d` one size in MiB (default 64) or `-z` a
+Options: `-c` CSV, `-d` one size in MiB (default 64) or `-z` a
 sweep in MiB, `-f` operations, `-n` measured runs per size and operation,
 `-q` chunk KiB, `-W` warmup runs.
 
@@ -126,8 +133,8 @@ the pinned commit:
 NETATALK_REF=$(sed -n 's/^  NETATALK_REF: //p' .github/workflows/perf.yml)
 mkdir -p /tmp/netatalk-perf-base
 git -C /path/to/netatalk archive "$NETATALK_REF" | tar -x -C /tmp/netatalk-perf-base
-docker build -f /tmp/netatalk-perf-base/distrib/docker/testsuite_alp.Dockerfile \
-    --build-arg BUILDTYPE=release --build-arg SQLITE_FROM_SOURCE=true \
+docker build -f /tmp/netatalk-perf-base/distrib/docker/testsuite_deb.Dockerfile \
+    --build-arg EXTRA_MESON_ARGS=-Dbuildtype=release \
     -t netatalk-testsuite-perf /tmp/netatalk-perf-base
 docker build -f test/perf/base.Dockerfile --build-arg BASE_IMAGE=netatalk-testsuite-perf \
     -t netatalk-client-perf-base .
@@ -146,7 +153,10 @@ perl contrib/scripts/plot_lantest.pl results/lantest-smb.csv -o lantest-smb
 `TESTSUITE=speed` with `TEST_FLAGS="-c -z 0.00390625,1,16"` runs the
 throughput sweep into `results/speedtest-afp.csv` and
 `results/speedtest-smb.csv`; `plot_speedtest.pl` draws one chart per CSV,
-each with the min–max band of its mount. `FLAMEGRAPH=1` writes
+each with the min–max band of its mount, and with
+`--ratio-below results/speedtest-smb.csv` the AFP chart with its ratio to
+the SMB run under it. `AFP_TEST_DELAY_MS=1` runs either suite on a link
+with a 2 ms round trip. `FLAMEGRAPH=1` writes
 `results/flamegraph.svg`. The CIFS mount needs
 the host kernel's `cifs` module (`modprobe cifs` on a Linux host). The
 password is on the `afpc fs mount` command line inside the container, so use
@@ -175,6 +185,23 @@ mount -t cifs //server/share /mnt/smb -o user=someone,pass=secret,vers=3.1.1
 vfs_lantest -c -n 20 -P /mnt/smb > lantest-smb.csv
 ```
 
+## A link with a round trip
+
+On loopback a reply is back within tens of microseconds, so a run there
+shows what the client and the server cost in CPU and little of how many
+round trips an operation takes. With `AFP_TEST_DELAY_MS=1` every packet
+on the container's loopback interface waits 1 ms (`tc` with `netem`),
+which adds 2 ms to each request and its reply on both mounts, about the
+round trip of a wireless local network. The dashboard runs the speedtest
+sweep both ways and keeps the two as separate series; the delayed run's
+chart and figures fold away below the loopback chart. That run leaves
+ServerCopy out (`AFP_SUBTESTS=Read,Write,Copy`): from 1 MiB it copies on the
+server, and its throughput would set the scale of the chart. The CNID store
+runs inside `afpd` (`sqlite`), so the two
+mounts' traffic is all that crosses the interface. The host
+kernel needs the `sch_netem` module, which the workflow loads on the
+runner.
+
 ## Repository settings the dashboard needs
 
 - A `gh-pages` branch and GitHub Pages serving it from `/`; the charts are
@@ -189,7 +216,7 @@ vfs_lantest -c -n 20 -P /mnt/smb > lantest-smb.csv
 Change `NETATALK_REF` in `.github/workflows/perf.yml` to the new netatalk
 commit, any commit on `main`; the next run builds and pushes the base image
 for it, with the server at that commit, the newest SQLite release and the
-Alpine packages of that day.
+Debian packages of that day.
 Every other PR reuses the base, so the server side of both protocols stays
 identical across PRs and the PR that moves the pin is the one whose
 dashboard shows the server's effect. The base image tag carries the pin and
