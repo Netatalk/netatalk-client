@@ -1,5 +1,18 @@
 # AFP File Sharing Client for Netatalk and Macs
 
+Continuous Integration:
+[![Build Status](https://github.com/Netatalk/netatalk-client/actions/workflows/ci.yml/badge.svg)](https://github.com/Netatalk/netatalk-client/actions/workflows/ci.yml)
+[![Test Status](https://github.com/Netatalk/netatalk-client/actions/workflows/test.yml/badge.svg)](https://github.com/Netatalk/netatalk-client/actions/workflows/test.yml)
+
+Code Quality:
+[![Security](https://sonarcloud.io/api/project_badges/measure?project=Netatalk_client&metric=security_rating)](https://sonarcloud.io/project/overview?id=Netatalk_client)
+[![Reliability](https://sonarcloud.io/api/project_badges/measure?project=Netatalk_client&metric=reliability_rating)](https://sonarcloud.io/project/overview?id=Netatalk_client)
+[![Maintainability](https://sonarcloud.io/api/project_badges/measure?project=Netatalk_client&metric=sqale_rating)](https://sonarcloud.io/project/overview?id=Netatalk_client)
+
+Supply Chain Security:
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/Netatalk/netatalk-client?label=openssf+scorecard&style=flat)](https://scorecard.dev/viewer/?uri=github.com/Netatalk/netatalk-client)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17287/badge)](https://www.bestpractices.dev/projects/17287)
+
 ## Description
 
 **Netatalk Client** is a suite of file sharing clients and libraries for AFP
