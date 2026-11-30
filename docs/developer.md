@@ -156,6 +156,25 @@ These are implemented in lib/proto_* files and exposed in afp.h.
 
 You should almost never use this set of functions.
 
+### DSI
+
+`afpc_dsi_send_async()` sends a request into its caller's storage, `afpc_dsi_wait()` waits for its
+reply and `afpc_dsi_abandon()` gives it up. `afpc_dsi_wait_all()` waits for requests sent together,
+in order, and gives up those after one that goes unanswered.
+
+A connection's requests that await a reply share one deadline (`afpc_dsi_set_deadline()` and
+`restart_waits()` in lib/dsi.c). A request written while none runs starts it, one written while it
+runs joins it, every reply the server sends starts it again, and a wait that finds it passed ends
+with a timeout. A request still queued past the deadline, which its sender has yet to collect,
+keeps a reply that lands before it leaves the queue and takes the next reply's deadline. A start
+by a request lasts `DSI_REPLY_WAIT`, 120 seconds, or the request's own wait where that is longer,
+as a large copy's is. A start by a reply lasts 120 seconds, or the longest wait among the requests
+still awaited where that is longer. A request that joins does not lengthen it. A request sent with
+no limit has no deadline and takes no part in this. Once connected, a session of the public
+transport (lib/transport.c) has no 120 seconds: the same rule runs on its commands' own timeouts.
+A session's 16-bit request IDs repeat: a queued request of the connection that is still unanswered
+when a request that awaits a reply takes its ID again is dropped as one timed out, and logged.
+
 Other topics
 
 - startup
@@ -180,6 +199,15 @@ network interruptions and reconnections.
 3. **Dynamic Behavior**:
    - If server advertises replay cache support → persistent request IDs enabled
    - If server doesn't support replay cache → legacy behavior (reset to 0 on reconnect)
+
+4. **Requests Within the Cache**: While the session's queued requests without a reply, every
+   thread's, fill the server's replay cache, a request a thread sends apart (`afpc_dsi_send_async()`)
+   while one of its own has no reply answers `-EAGAIN`, and nothing is sent or queued. The caller
+   sends it after a reply to one of its own, and may get `-EAGAIN` again. A request given up
+   (`afpc_dsi_abandon()`) leaves the queue and the count at once. A thread's only request is
+   written at once, and a session whose server names no replay cache has no bound. A walk's first
+   lookup or a listing's first page that finds no place has no request of its own to wait for: it
+   is sent and waited for in one call (`afpc_dsi_send()`), which the bound never keeps back.
 
 ----
 

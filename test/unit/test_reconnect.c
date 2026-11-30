@@ -194,6 +194,8 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
     request.uam_mask = UAM_NOUSERAUTHENT;
     server = afp_server_full_connect(NULL, &request);
     CHECK(server != NULL);
+    /* The cases' requests wait by their own waits. */
+    server->reply_wait = 0;
     *volume = find_volume_by_name(server, "vol");
     CHECK(*volume != NULL);
     CHECK(afp_connect_volume(*volume, server, mesg, &len, sizeof(mesg))
@@ -317,6 +319,24 @@ int main(int argc, char **argv)
 
         close_session(&fake, server, volume, fp);
         CHECK(fake.repeated_ids == 0);
+    }
+    {
+        /* A session whose open names no replay cache has none, whatever
+         * the session before it had. */
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.replay_cache = 1;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        CHECK(server->supports_replay_cache
+              && server->replay_cache_size == 128);
+        fake.replay_cache = 0;
+        drop_session(&fake, server);
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
+        CHECK(!server->supports_replay_cache
+              && server->replay_cache_size == 0);
+        close_session(&fake, server, volume, fp);
     }
     {
         /* A reconnect cut off before its continue is answered fails, keeping

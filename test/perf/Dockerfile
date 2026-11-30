@@ -53,15 +53,20 @@ RUN meson setup build \
 &&  meson compile -C build
 
 RUN meson install --destdir=/staging/ -C build \
+&&  install -m 0755 build/test/perf/afp_pipeline /staging/usr/local/bin/ \
 &&  test -x /staging/usr/local/bin/afpfsd \
 &&  test -x /staging/usr/local/bin/vfs_lantest
 
 FROM ${BASE_IMAGE} AS deploy
 
-# tc delays the loopback link for a run that asks for it.
+# tc delays the loopback link for a run that asks for it; ethtool, ip and
+# tc make and shape the pipeline suite's link, and ping measures it.
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
-&&  apt-get install --yes --no-install-recommends iproute2 \
+&&  apt-get install --yes --no-install-recommends \
+    ethtool \
+    iproute2 \
+    iputils-ping \
 &&  rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /staging/ /
