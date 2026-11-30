@@ -147,6 +147,112 @@ int afp_listing_append(struct afp_listing *l, const struct afp_dirent *e,
 }
 
 /*!
+ * @brief Move a page's entries to the end of a listing
+ *
+ * @param[in,out] l     the listing
+ * @param[in,out] page  the page, empty once this returns
+ * @returns 0, or -ENOMEM with the listing as it was and the page freed
+ */
+int afp_listing_take(struct afp_listing *l, struct afp_listing *page)
+{
+    uint32_t base = l->pool_used;
+    int ret = afp_listing_reserve(l, page->count, page->pool_used);
+
+    if (ret == 0) {
+        for (uint32_t i = 0; i < page->count; i++) {
+            struct afp_dirent e = page->entries[i];
+            e.name_off += base;
+            l->entries[l->count++] = e;
+        }
+
+        if (page->pool_used) {
+            memcpy(l->pool + base, page->pool, page->pool_used);
+        }
+
+        l->pool_used = base + page->pool_used;
+    }
+
+    afp_listing_free(page);
+    return ret;
+}
+
+/*! The listing whose entries compare_entries() orders */
+static _Thread_local const struct afp_listing *ordered;
+
+/*!
+ * @brief Order two entries of a listing by name, then by node ID
+ *
+ * @param[in] a  an entry's index in the listing
+ * @param[in] b  another's
+ * @returns negative, zero or positive, as qsort() and bsearch() expect
+ */
+static int compare_entries(const void *a, const void *b)
+{
+    const struct afp_dirent *first = &ordered->entries[*(const uint32_t *) a];
+    const struct afp_dirent *second = &ordered->entries[*(const uint32_t *) b];
+    int order = strcmp(afp_dirent_name(ordered, first),
+                       afp_dirent_name(ordered, second));
+
+    if (order == 0 && first->cnid != second->cnid) {
+        order = first->cnid < second->cnid ? -1 : 1;
+    }
+
+    return order;
+}
+
+/*!
+ * @brief Give the indexes of a listing's first entries, by name and node ID
+ *
+ * @param[in] l      the listing
+ * @param[in] count  how many of its entries, from the first
+ * @returns the entries' indexes, which the caller frees, or NULL without
+ *          memory
+ */
+uint32_t *afp_listing_by_name(const struct afp_listing *l, uint32_t count)
+{
+    uint32_t *named = malloc(((size_t) count + 1U) * sizeof(*named));
+
+    if (named == NULL) {
+        return NULL;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        named[i] = i;
+    }
+
+    ordered = l;
+    qsort(named, count, sizeof(*named), compare_entries);
+    return named;
+}
+
+/*!
+ * @brief Drop a listing's entries, from one on, that earlier entries repeat
+ *
+ * A repeat carries an earlier entry's name and node ID.
+ *
+ * @param[in,out] l      the listing
+ * @param[in]     from   the first entry that may go
+ * @param[in]     named  entries before from, as afp_listing_by_name() gave
+ *                       them
+ * @param[in]     count  how many
+ */
+void afp_listing_drop_repeats(struct afp_listing *l, uint32_t from,
+                              const uint32_t *named, uint32_t count)
+{
+    uint32_t kept = from;
+    ordered = l;
+
+    for (uint32_t i = from; i < l->count; i++) {
+        if (bsearch(&i, named, count, sizeof(*named),
+                    compare_entries) == NULL) {
+            l->entries[kept++] = l->entries[i];
+        }
+    }
+
+    l->count = kept;
+}
+
+/*!
  * @brief Commit the record at the listing's end, named at its pool's end
  *
  * The producer wrote the record at entries[count] and the name, terminated,

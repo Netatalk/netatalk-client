@@ -221,6 +221,10 @@ int afpc_transport_connect(const struct afpc_transport_options *options,
         return -ENOMEM;
     }
 
+    /* A raw command waits its caller's timeout, not a reply wait. */
+    pthread_mutex_lock(&server->request_queue_mutex);
+    server->reply_wait = 0;
+    pthread_mutex_unlock(&server->request_queue_mutex);
     result->server = server;
     *transport = result;
     return 0;
@@ -391,12 +395,14 @@ static int raw_wait(int timeout)
  * when that is larger. Any other reply's payload fills reply up to
  * reply_capacity.
  *
+ * A command with a limit joins a running wait, and any reply restarts it.
+ *
  * @param[in]  transport       the transport
  * @param[in]  payload         the AFP request, command byte first
  * @param[in]  payload_len     bytes of payload
  * @param[in]  dsi_command     DSI command to frame it in
  * @param[in]  data_offset     the DSI header's data offset, for a write
- * @param[in]  timeout         seconds to wait, 0 for
+ * @param[in]  timeout         seconds without a reply, 0 for
  *                             AFPC_DEFAULT_RAW_TIMEOUT, below 0 for no limit
  * @param[out] afp_result      the server's AFP result, or NULL
  * @param[out] reply           receives the reply's payload

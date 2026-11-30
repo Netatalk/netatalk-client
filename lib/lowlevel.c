@@ -857,6 +857,202 @@ int ll_fetch_entry(struct afp_volume *volume, unsigned int parent_did,
 }
 
 /*!
+ * @brief Read the records of several names, each in its own directory
+ *
+ * The lookups go together, and stop before a later name the volume refuses.
+ *
+ * @param[in]  volume   volume of the objects
+ * @param[in]  dids     the directory each name is in
+ * @param[in]  names    the names, in the UNIX form
+ * @param[in]  count    how many names, 1 to AFP_LOOKUPS_TOGETHER
+ * @param[out] entries  receives each record asked for
+ * @param[out] results  receives each lookup's result, as ll_fetch_entry()
+ *                      gives it
+ * @returns how many names were asked for, from the first on, or
+ *          ll_wire_name()'s error for the first
+ */
+int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
+                     const char *const *names, unsigned int count,
+                     struct afp_dirent *entries, int *results)
+{
+    char afp_names[AFP_LOOKUPS_TOGETHER][AFPC_MAX_NAME_BYTES];
+    const char *pathnames[AFP_LOOKUPS_TOGETHER];
+    unsigned int filebitmap, dirbitmap;
+    unsigned int n;
+
+    for (n = 0; n < count; n++) {
+        int rc = ll_wire_name(volume, names[n], afp_names[n]);
+
+        if (rc && n == 0) {
+            return rc;
+        }
+
+        if (rc) {
+            break;
+        }
+
+        pathnames[n] = afp_names[n];
+    }
+
+    ll_entry_bitmaps(volume, &filebitmap, &dirbitmap);
+    n = afp_getfiledirparms_all(volume, dids, filebitmap, dirbitmap,
+                                pathnames, n, entries, results);
+
+    for (unsigned int i = 0; i < n; i++) {
+        results[i] = results[i] == kFPDirNotFound
+                     ? -ENOENT : -ll_answer_errno(results[i]);
+    }
+
+    return (int) n;
+}
+
+/*!
+ * @brief Give the errno of a listing's refused page
+ *
+ * @param[in] rc  the page's result
+ * @returns EACCES, ENOENT, ENOTDIR or ENOMEM for the results that name
+ *          them, or EIO for any other, a request not answered among them
+ */
+static int listing_errno(int rc)
+{
+    switch (rc) {
+    case kFPAccessDenied:
+        return EACCES;
+
+    case kFPDirNotFound:
+        return ENOENT;
+
+    case kFPObjectTypeErr:
+        return ENOTDIR;
+
+    case -ENOMEM:
+        return ENOMEM;
+
+    default:
+        return EIO;
+    }
+}
+
+/*! The most bytes of a listing's reply one entry takes: its name, with the
+ * parameters, the other names and the padding around it */
+#define LISTING_ENTRY_MAX (AFPC_MAX_NAME_BYTES + 256U)
+
+/*! The pages a large listing asks for ahead at first */
+#define LISTING_PAGES_FIRST 2U
+
+/*! How a listing goes on after the pages asked for ahead */
+enum listing_after {
+    LISTING_ON,       /*!< from the entry after the last full page */
+    LISTING_REPEATS,  /*!< after a short page, whose next may repeat entries */
+    LISTING_ENDED     /*!< not at all: the directory's end */
+};
+
+/*!
+ * @brief List a large directory on, its pages asked for ahead
+ *
+ * Pages of stride entries wait in a queue, and one goes out as a reply
+ * leaves it a place: LISTING_PAGES_FIRST at first, one more per full page.
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     dirid       the directory's parent
+ * @param[in]     afp_name    the directory's AFP name in dirid
+ * @param[in]     filebitmap  parameters of each file
+ * @param[in]     dirbitmap   parameters of each directory
+ * @param[in,out] startindex  the first entry not yet listed, 1 when the
+ *                            listing starts again
+ * @param[in]     stride      the entries each page asks for
+ * @param[in]     budget      the bytes of the largest reply so far
+ * @param[in]     entries     the entries the directory's record counts,
+ *                            at or past startindex
+ * @param[in,out] l           the listing the entries join
+ * @param[in]     serial      the listing's serial in the cache
+ * @param[out]    after       receives how the listing goes on
+ * @returns 0, or a positive errno
+ */
+static int listing_ahead(struct afp_volume *volume, unsigned int dirid,
+                         const char *afp_name, unsigned int filebitmap,
+                         unsigned int dirbitmap, unsigned long *startindex,
+                         unsigned short stride, uint32_t budget,
+                         unsigned int entries, struct afp_listing *l,
+                         uint64_t serial, enum listing_after *after)
+{
+    unsigned long pages = (entries - *startindex + stride) / stride;
+    unsigned long asked = 0, taken = 0;
+    uint64_t sent[AFP_LISTING_PAGES];
+    unsigned int places = LISTING_PAGES_FIRST;
+    int more = 1, stop = 0, cut = 0, lost = 0;
+    int ret = 0;
+    struct afp_listing_queue *q;
+    *after = LISTING_ON;
+    q = afp_enumerateext2_queue(volume, dirid, filebitmap, dirbitmap, stride,
+                                *startindex, afp_name);
+
+    if (q == NULL) {
+        return ENOMEM;
+    }
+
+    for (;;) {
+        struct afp_listing page;
+        uint32_t before = l->count;
+        uint32_t got, size;
+        int rc = 0;
+
+        while (more && rc == 0 && asked < pages && asked - taken < places) {
+            sent[asked % AFP_LISTING_PAGES] = dir_cache_changes(volume);
+            rc = afp_enumerateext2_ask(q);
+            asked += rc == 0;
+        }
+
+        if (rc == -EAGAIN) {
+            /* The page waits for a reply to leave it a place; one page
+             * at a time saves no round trip. */
+            more = asked - taken > 1;
+        } else if (rc != 0) {
+            more = 0;
+            ret = listing_errno(rc);
+        }
+
+        if (asked == taken || ret) {
+            break;
+        }
+
+        rc = afp_enumerateext2_take(q, &page);
+        got = page.count;
+        size = page.reply_size;
+
+        if (stop) {
+            lost = lost || got == 0;
+            afp_listing_free(&page);
+        } else if (rc != 0 && rc != kFPObjectNotFound) {
+            afp_listing_free(&page);
+            ret = listing_errno(rc);
+        } else if (afp_listing_take(l, &page) != 0) {
+            ret = ENOMEM;
+        } else {
+            dir_cache_insert_listing(volume, l, before,
+                                     sent[taken % AFP_LISTING_PAGES], serial);
+            *startindex += got;
+            stop = got != stride;
+            *after = !stop ? LISTING_ON : got ? LISTING_REPEATS
+                     : LISTING_ENDED;
+            cut = stop && got > 0 && size + LISTING_ENTRY_MAX > budget;
+            places = min(places + 1U, AFP_LISTING_PAGES);
+        }
+
+        taken++;
+        more = more && !stop && ret == 0;
+    }
+
+    afp_enumerateext2_end(q);
+
+    if (cut && lost) {
+        *startindex = 1;
+    }
+
+    return ret;
+}
+
+/*!
  * @brief List a directory, a page per request
  *
  * From AFP 3.1 the reply budget sizes a page, as FPEnumerateExt2 asks more
@@ -865,21 +1061,33 @@ int ll_fetch_entry(struct afp_volume *volume, unsigned int parent_did,
  * @param[in]     volume    volume of the directory
  * @param[in]     dirid     the directory's parent
  * @param[in]     afp_name  the directory's AFP name in dirid
+ * @param[in]     held      the entries the cache counts for the directory
+ *                          while it holds the directory's parameters, or -1
  * @param[in,out] l         the listing the entries join, with a lookup's
  *                          parameters and UNIX names, zeroed by the caller;
  *                          empty when the listing fails
  * @returns 0, or a negative errno: -ENOENT when dirid and afp_name name no
  *          directory the server finds, -EOVERFLOW for an AFP 2 or 3.0
  *          folder of 65 535 entries or more, whose next page's index does
- *          not fit 16 bits, -ENOTDIR for a name that holds a file
+ *          not fit 16 bits, -ENOTDIR for a name that holds a file, -ENOMEM
  */
 int ll_readdir(struct afp_volume * volume, unsigned int dirid,
-               const char *afp_name, struct afp_listing *l)
+               const char *afp_name, int held, struct afp_listing *l)
 {
     unsigned short reqcount = 256;
     unsigned long startindex = 1;
     uint64_t serial = dir_cache_listing(volume);
-    int rc = 0, ret = 0, exit = 0;
+    int rc = 0, ret = 0, exit = 0, repeats = 0;
+    uint32_t first_pages[2] = { 0, 0 };
+    uint32_t budget = 0;
+    unsigned int counted = 0;
+    unsigned int entries = held > 0 ? (unsigned int) held : 0;
+    /* A root may hold an entry of the server's own, which afpd places by
+     * the index a page at a time gives. */
+    const int ahead = volume->server->using_version->av_number > 30
+                      && (dirid != AFP_ROOT_DID || afp_name[0] != '\0');
+    uint32_t *named = NULL;
+    uint32_t nnamed = 0;
     unsigned int filebitmap, dirbitmap;
     ll_entry_bitmaps(volume, &filebitmap, &dirbitmap);
 
@@ -894,6 +1102,30 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
     while (!exit) {
         uint32_t before = l->count;
         uint64_t sent = dir_cache_changes(volume);
+        uint32_t got;
+
+        if (counted == 2) {
+            counted++;
+
+            if (ahead && first_pages[1] * 4U >= first_pages[0] * 3U
+                    && entries >= startindex) {
+                enum listing_after after;
+                ret = listing_ahead(volume, dirid, afp_name, filebitmap,
+                                    dirbitmap, &startindex,
+                                    (unsigned short) max(min(first_pages[0],
+                                                             first_pages[1])
+                                                         * 3U / 4U, 1U),
+                                    budget, entries, l, serial, &after);
+                exit = after == LISTING_ENDED;
+                repeats = after == LISTING_REPEATS;
+
+                if (ret) {
+                    goto error;
+                }
+
+                continue;
+            }
+        }
 
         /* Select appropriate enumerate command based on AFP version:
          * AFP < 3.0: afp_enumerate (16-bit fields, 4GB volume limit)
@@ -909,6 +1141,9 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
                                   filebitmap, dirbitmap, reqcount,
                                   (unsigned short) startindex,
                                   afp_name, l);
+        } else if (ahead && held < 0 && counted == 0) {
+            rc = afp_enumerateext2_counted(volume, dirid, filebitmap,
+                                           dirbitmap, afp_name, l, &entries);
         } else {
             /* The count asks for more entries than any reply holds, within
              * the signed range Apple servers read, so the reply budget sizes
@@ -921,12 +1156,34 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
         switch (rc) {
         case 0:
         case kFPObjectNotFound:
+            got = l->count - before;
+
+            /* A page after a short one may repeat entries listed. */
+            if (repeats && got > 0 && named == NULL) {
+                nnamed = before;
+                named = afp_listing_by_name(l, nnamed);
+
+                if (named == NULL) {
+                    ret = ENOMEM;
+                    goto error;
+                }
+            }
+
+            if (named) {
+                afp_listing_drop_repeats(l, before, named, nnamed);
+            }
+
             dir_cache_insert_listing(volume, l, before, sent, serial);
-            startindex += l->count - before;
+            startindex += got;
+
+            if (counted < 2) {
+                first_pages[counted++] = got;
+                budget = max(budget, l->reply_size);
+            }
 
             /* Some Apple AFP servers report end-of-directory as a successful
              * enumeration with zero entries instead of kFPObjectNotFound. */
-            if (l->count == before || rc == kFPObjectNotFound) {
+            if (got == 0 || rc == kFPObjectNotFound) {
                 exit = 1;
             } else if (startindex > UINT16_MAX
                        && volume->server->using_version->av_number <= 30) {
@@ -938,29 +1195,13 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
 
             break;
 
-        case kFPAccessDenied:
-            ret = EACCES;
-            goto error;
-
-        case kFPDirNotFound:
-            ret = ENOENT;
-            goto error;
-
-        case kFPObjectTypeErr:
-            ret = ENOTDIR;
-            goto error;
-
-        case kFPBitmapErr:
-        case kFPMiscErr:
-        case kFPParamErr:
-        case kFPCallNotSupported:
         default:
-            /* A request not sent or not answered is never a page. */
-            ret = EIO;
+            ret = listing_errno(rc);
             goto error;
         }
     }
 
+    free(named);
     afp_listing_drop_unnamed(l);
 
     if (l->count > 0 && (l->entries[0].valid & kFPParentDirIDBit)) {
@@ -969,6 +1210,7 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
 
     return 0;
 error:
+    free(named);
     afp_listing_free(l);
     return -ret;
 }

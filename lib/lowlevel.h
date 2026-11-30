@@ -17,8 +17,11 @@ int ll_wire_name(const struct afp_volume *volume, const char *name,
                  char *afp_name);
 int ll_fetch_entry(struct afp_volume *volume, unsigned int parent_did,
                    const char *name, struct afp_dirent *e);
+int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
+                     const char *const *names, unsigned int count,
+                     struct afp_dirent *entries, int *results);
 int ll_readdir(struct afp_volume * volume, unsigned int dirid,
-               const char *afp_name, struct afp_listing *l);
+               const char *afp_name, int held, struct afp_listing *l);
 
 int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
                     uint64_t size);
