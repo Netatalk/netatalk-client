@@ -27,6 +27,7 @@
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "behind.h"
 #include "codepage.h"
 #include "compat.h"
 #include "did.h"
@@ -505,8 +506,24 @@ int appledouble_write(struct afp_volume * volume, struct afp_file_info *fp,
             towrite = 32 - offset;
         }
 
-        /* The Finder info so far, and the time, which afpd stamps its clock
-         * over in a set without one. */
+        /* No write behind may land between the read of the time and its set:
+         * the name's node ID finds the file's forks under any spelling. */
+        if (dir_cache_lookup(volume, fp->did, fp->name, &fp2)
+                & DIR_CACHE_DID) {
+            fp->cnid = fp2.cnid;
+        } else if (__atomic_load_n(&volume->writable_forks,
+                                   __ATOMIC_RELAXED) == 0) {
+            fp->cnid = 0;
+        } else {
+            fp->cnid = afp_getfiledirparms(volume, fp->did, kFPNodeIDBit, 0,
+                                           fp->basename, &fp2) == kFPNoErr
+                       ? fp2.cnid : 0;
+        }
+
+        if (write_behind_drain_file(volume, fp)) {
+            return -EIO;
+        }
+
         bitmap = kFPFinderInfoBit | kFPModDateBit
                  | ((volume->extra_flags & VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX)
                     ? kFPUnixPrivsBit : 0);

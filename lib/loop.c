@@ -346,6 +346,10 @@ static void disconnect_generation(struct afp_server *s,
     }
 
     afp_unlock_server_list();
+    /* A wait for the connection's end looks at the state again. */
+    pthread_mutex_lock(&s->request_queue_mutex);
+    pthread_cond_broadcast(&s->request_queue_cond);
+    pthread_mutex_unlock(&s->request_queue_mutex);
     errno = saved_errno;
 }
 

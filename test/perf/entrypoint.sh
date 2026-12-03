@@ -16,16 +16,19 @@
 #   TESTSUITE=lan     vfs_lantest    -> /results/lantest-<mount>.csv
 #   TESTSUITE=speed   vfs_speedtest  -> /results/speedtest-<mount>.csv
 #   TESTSUITE=pipeline afp_pipeline  -> /results/pipeline-<rate>-<delay>.csv, -net.csv
+#   TESTSUITE=window   dd            -> /results/window-<rate>-<delay>.csv
 # The pipeline suite mounts nothing: afp_pipeline looks up the share's files
 # from a client network namespace over a veth pair that tc netem shapes; it
-# needs --privileged and the host kernel's sch_netem.
+# needs --privileged and the host kernel's sch_netem. The window suite mounts
+# the share from that namespace once per window, times dd's buffered writes
+# and reads of a file through the mount, and compares the bytes read.
 # With FLAMEGRAPH set, perf samples the afpfsd processes during the AFP run
 # and writes /results/flamegraph.svg.
 #
 # Environment, beyond the server variables the testsuite entrypoint takes
 # (AFP_USER, AFP_PASS, AFP_GROUP, SHARE_NAME, the afp.conf knobs and
 # AFP_SERVER_CPUS, which pins smbd as well):
-#   TESTSUITE            lan | speed | pipeline (required)
+#   TESTSUITE            lan | speed | pipeline | window (required)
 #   MOUNTS               lan, speed: afp, smb, or both in run order (default afp)
 #   AFP_TEST_ITERATIONS  iterations, or measured runs per size (default 10);
 #                        pipeline: lookups per window (default 1024)
@@ -37,14 +40,22 @@
 #   TEST_FLAGS           lan, speed: flags placed before the benchmark's own
 #   FLAMEGRAPH           lan, speed: profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             lan, speed: smbd port (default 445)
-#   RATE                 pipeline: the link's rates, comma-separated (default 10gbit)
-#   DELAY                pipeline: the one-way delays asked of netem, comma-separated (default 1ms)
-#   MTU                  pipeline: the veth MTU (default 1500)
-#   AFP_TEST_WINDOWS     pipeline: the windows run (default 1,2,4,8,16,32)
+#   RATE                 pipeline, window: the link's rates, comma-separated
+#                        (default 10gbit; window: 1gbit)
+#   DELAY                pipeline, window: the one-way delays asked of netem,
+#                        comma-separated (default 1ms; window: 1ms,5ms)
+#   MTU                  pipeline, window: the veth MTU (default 1500)
+#   AFP_TEST_WINDOWS     pipeline, window: the windows run
+#                        (default 1,2,4,8,16,32; window: 1,2,4,8,16)
+#   AFP_TEST_CHUNKS      window: dd's block sizes in KiB (default 32,256,1024)
+#   AFP_TEST_SIZE        window: the file's MiB (default 64)
 
 set -eu
 
 RESULTS=/results
+# The window suite's file as it is written, and as it is read back.
+WINDOW_SRC=/tmp/window-written.bin
+WINDOW_BACK=/tmp/window-read.bin
 AFP_MNT=/mnt/afpfs
 SMB_MNT=/mnt/smb
 SMB_PORT="${SMB_PORT:-445}"
@@ -369,11 +380,97 @@ run_pipeline() {
     done
 }
 
+# The microseconds a command takes, which fails with it.
+elapsed_us() {
+    perl -MTime::HiRes=time -e '$t = time; exit 1 if system(@ARGV); printf "%d\n", (time - $t) * 1e6' -- "$@"
+}
+
+# One mount per window at one rate and delay.
+run_window_at() {
+    rate="$1"
+    delay="$2"
+    out="$RESULTS/window-$rate-$delay.csv"
+    shape_link "$rate" "$delay"
+    echo "window,chunk_kib,operation,mib,microseconds,throughput_mbs" > "$out"
+
+    for w in $(echo "${AFP_TEST_WINDOWS:-1,2,4,8,16}" | tr ',' ' '); do
+        afpc fs mount -u "$AFP_USER" -p "$AFP_PASS" -a dhx2 \
+            -f "${AFP_VERSION_LABEL:-3.4}" --readahead "$w" --writebehind "$w" \
+            "$SRV_IP:$SHARE_NAME" "$AFP_MNT" >&2 \
+            || fatal "AFP mount with window $w failed"
+
+        for k in $(echo "${AFP_TEST_CHUNKS:-32,256,1024}" | tr ',' ' '); do
+            case "$k" in
+                '' | *[!0-9]* | 0) fatal "AFP_TEST_CHUNKS must be counts of KiB above 0" ;;
+                *) ;;
+            esac
+
+            file="$AFP_MNT/window.bin"
+            blocks=$((mib * 1024 / k))
+            [ "$blocks" -gt 0 ] || fatal "AFP_TEST_CHUNKS has a block of $k KiB, above the file's $mib MiB"
+            rc=0
+            wrote=$(elapsed_us dd if="$WINDOW_SRC" of="$file" bs="${k}k" count="$blocks" 2> /dev/null) \
+                && read=$(elapsed_us dd if="$file" of="$WINDOW_BACK" bs="${k}k" 2> /dev/null) \
+                && head -c "$((blocks * k * 1024))" "$WINDOW_SRC" | cmp -s - "$WINDOW_BACK" \
+                || rc=$?
+            rm -f "$file" "$WINDOW_BACK"
+            echo "==== window $w, $k KiB at $rate, $delay one way completed (exit code: $rc) ====" >&2
+
+            if [ "$rc" -ne 0 ]; then
+                echo "window $w, $k KiB: dd failed, or the bytes read are not those written" >&2
+                RC=$rc
+                continue
+            fi
+
+            # dd moves whole blocks: fewer bytes than the file's size where
+            # the block size does not divide it.
+            echo "$w $k $blocks $wrote $read" | awk '{
+                b = $2 * 1024 * $3
+                printf "%s,%s,Write,%g,%s,%.2f\n", $1, $2, b / 1048576, $4, b / $4
+                printf "%s,%s,Read,%g,%s,%.2f\n", $1, $2, b / 1048576, $5, b / $5
+            }' >> "$out"
+        done
+
+        afpc fs unmount "$AFP_MNT" >&2 || fatal "unmount of the window $w mount failed"
+    done
+}
+
+# The window suite. The manager's daemons join the client namespace for the
+# network alone, so their mounts are the container's.
+run_window() {
+    mib="${AFP_TEST_SIZE:-64}"
+
+    case "$mib" in
+        '' | *[!0-9]* | 0) fatal "AFP_TEST_SIZE must be a count of MiB above 0" ;;
+        *) ;;
+    esac
+
+    head -c "$((mib * 1048576))" /dev/urandom > "$WINDOW_SRC" \
+        || fatal "the window suite cannot make the file it writes"
+    make_link
+    trap unshape_link EXIT
+    trap 'exit 130' INT TERM
+    mkdir -p "$AFP_MNT"
+    # shellcheck disable=SC2086
+    nsenter --net="/run/netns/$NS" $PIN afpfsd --foreground --manager --logmethod stdout 2>&1 \
+        | tee /tmp/afpfsd.log >&2 &
+    wait_for 10 grep -q "Starting manager daemon on" /tmp/afpfsd.log \
+        || fatal "afpfsd did not start"
+
+    for rate in $(echo "${RATE:-1gbit}" | tr ',' ' '); do
+        for delay in $(echo "${DELAY:-1ms,5ms}" | tr ',' ' '); do
+            run_window_at "$rate" "$delay"
+        done
+    done
+
+    afpc fs exit >&2 || true
+}
+
 case "${TESTSUITE:-}" in
     lan) STEM=lantest ;;
     speed) STEM=speedtest ;;
-    pipeline) ;;
-    *) fatal "TESTSUITE must be lan, speed or pipeline" ;;
+    pipeline | window) ;;
+    *) fatal "TESTSUITE must be lan, speed, pipeline or window" ;;
 esac
 
 [ -n "${AFP_USER:-}" ] && [ -n "${AFP_PASS:-}" ] && [ -n "${SHARE_NAME:-}" ] \
@@ -398,6 +495,11 @@ wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
 
 if [ "$TESTSUITE" = pipeline ]; then
     run_pipeline
+    exit "$RC"
+fi
+
+if [ "$TESTSUITE" = window ]; then
+    run_window
     exit "$RC"
 fi
 

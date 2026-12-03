@@ -59,6 +59,8 @@ int afp_get_auto_shutdown_on_unmount(void);
 
 void sanitize_text(const char *text, char *sanitized, size_t size);
 
+int64_t monotonic_ms(void);
+
 /* Parse an AFP version such as "3.1" or "31" into its numeric form. */
 int afp_parse_version(const char *text, int *version_out);
 

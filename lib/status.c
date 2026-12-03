@@ -28,6 +28,10 @@
 #include "did.h"
 #include "dsi.h"
 #include "mapping.h"
+#include "utils.h"
+
+/* The queued requests a server's status names, before it counts the rest */
+#define STATUS_REQUESTS_LISTED 16
 
 /*!
  * @brief Write the status text's first lines, the client's version and UAMs
@@ -122,6 +126,22 @@ static void print_volume_status(struct afp_volume *v, struct afp_server *s,
                      (v->extra_flags & VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX) ?
                      "Yes\n" : "No\n");
         status_advance(pos_p, *len, n);
+
+        /* A front end sets the counts, and AFP 2 uses none. */
+        if (v->readahead && s->using_version->av_number >= 30) {
+            n = snprintf(text + *pos_p, (size_t)(*len - *pos_p),
+                         "    readahead: %u requests\n"
+                         "    prefetch: files to %" PRIu64 " KiB\n",
+                         v->readahead,
+                         (uint64_t) max(v->prefetch, 1U) * s->quantum / 1024);
+            status_advance(pos_p, *len, n);
+        }
+
+        if (v->writebehind && s->using_version->av_number >= 30) {
+            n = snprintf(text + *pos_p, (size_t)(*len - *pos_p),
+                         "    writebehind: %u requests\n", v->writebehind);
+            status_advance(pos_p, *len, n);
+        }
     }
 }
 
@@ -259,16 +279,27 @@ int afp_status_server(struct afp_server * s, char *text, int *len)
                  s->lastrequestid, s->stats.requests_pending);
     status_advance(&pos, *len, n);
     pthread_mutex_lock(&s->request_queue_mutex);
+    j = 0;
 
+    /* Queued reads ahead, listed whole, would crowd out the counters below. */
     for (request = s->command_requests; request; request = request->next) {
-        n = snprintf(text + pos, (size_t)(*len - pos),
-                     "         request %d, %s\n",
-                     request->requestid,
-                     afp_get_command_name(request->subcommand));
-        status_advance(&pos, *len, n);
+        if (j++ < STATUS_REQUESTS_LISTED) {
+            n = snprintf(text + pos, (size_t)(*len - pos),
+                         "         request %d, %s\n",
+                         request->requestid,
+                         afp_get_command_name(request->subcommand));
+            status_advance(&pos, *len, n);
+        }
     }
 
     pthread_mutex_unlock(&s->request_queue_mutex);
+
+    if (j > STATUS_REQUESTS_LISTED) {
+        n = snprintf(text + pos, (size_t)(*len - pos),
+                     "         and %u more\n", j - STATUS_REQUESTS_LISTED);
+        status_advance(&pos, *len, n);
+    }
+
     n = snprintf(text + pos, (size_t)(*len - pos),
                  "    transfer: %" PRIu64 "(rx) %" PRIu64 "(tx)\n"
                  "    runt packets: %" PRIu64 "\n",

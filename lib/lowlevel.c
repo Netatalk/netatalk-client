@@ -30,9 +30,12 @@
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "ahead.h"
+#include "behind.h"
 #include "codepage.h"
 #include "compat.h"
 #include "did.h"
+#include "dsi.h"
 #include "forklist.h"
 #include "lowlevel.h"
 #include "resource.h"
@@ -169,7 +172,7 @@ int ll_handle_locking(struct afp_volume * volume,
 
 
 /*!
- * @brief Forget the cached attributes of an open fork's file
+ * @brief Tell the cache and the windows that an open fork's file changed
  *
  * The file's node ID finds it under names another session's rename gave it;
  * without one, only the name its record holds is forgotten.
@@ -183,6 +186,7 @@ void ll_fork_changed(struct afp_volume *volume,
     struct ml_target t;
     unsigned int cnid = fork_names(volume, fp, &t);
     dir_cache_invalidate(volume, t.did, t.name, cnid);
+    read_ahead_changed(volume, t.did, t.name, cnid);
 }
 
 /*!
@@ -191,10 +195,7 @@ void ll_fork_changed(struct afp_volume *volume,
  * @param[in] volume  volume of the fork
  * @param[in] fp      the open fork
  * @param[in] size    the new length
- * @returns 0, or a positive errno: EFBIG for an AFP 2 length past
- *          AFP_MAX_AFP2_FILESIZE, EROFS for a read-only filesystem, EIO for
- *          an unexpected answer or a request without one, or the server's
- *          EACCES, EBUSY or ENOSPC
+ * @returns 0, or a positive errno
  */
 int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
                     uint64_t size)
@@ -208,11 +209,22 @@ int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
         return EFBIG;
     }
 
+    /* Bytes the file's forks hold would land after the change of length. */
+    if (write_behind_drain_file(volume, fp)) {
+        return EIO;
+    }
+
     bitmap = fork_length_bit(volume, resource);
     ret = afp_setforkparms(volume, fork_number(volume, fp),
                            (unsigned short) bitmap, size);
     /* Forget whatever the answer, as afpd may refuse after cutting the fork. */
     ll_fork_changed(volume, fp);
+
+    /* How far the data fork landed holds through a cut of the resource fork
+     * or one the server refused. */
+    if (!resource && (ret == kFPNoErr || afpc_dsi_unanswered(ret))) {
+        write_behind_cut(volume, fp);
+    }
 
     switch (ret) {
     case kFPNoErr:
@@ -351,6 +363,32 @@ int ll_answer_errno(int rc)
 }
 
 /*!
+ * @brief Map the answer to a write to an errno
+ *
+ * @param[in] rc  the answer, or the request's failure
+ * @returns 0 for kFPNoErr, else a positive errno
+ */
+int ll_write_errno(int rc)
+{
+    switch (rc) {
+    case kFPNoErr:
+        return 0;
+
+    case kFPAccessDenied:
+        return EACCES;
+
+    case kFPDiskFull:
+        return ENOSPC;
+
+    case kFPLockErr:
+        return EBUSY;
+
+    default:
+        return EIO;
+    }
+}
+
+/*!
  * @brief Make the calling thread's opens for writing deny other writers
  *
  * afpsld's command threads take their client's mode, as the volumes of a
@@ -482,13 +520,14 @@ int ll_open(struct afp_volume * volume,
     fp->fork_access = aflags;
     fp->dirty = 0;
 
-    /* The open reports the node ID a server copy checks the name against,
-     * and the data fork's length, which bounds a flush's wait. */
+    /* The open reports the data fork's length, which bounds a flush's wait,
+     * and the node ID that server copies, windows and writes behind go by. */
     if (!resource && afp_server_reports_fork_length(volume->server)) {
         bitmap = kFPExtDataForkLenBit;
     }
 
-    if (!resource && afp_server_copies_files(volume->server)) {
+    if (!resource && (afp_server_copies_files(volume->server)
+                      || volume->readahead >= 1 || volume->writebehind >= 1)) {
         bitmap |= kFPNodeIDBit;
     }
 
@@ -1318,27 +1357,12 @@ int ll_write(struct afp_volume * volume,
             ret = afp_writeext(volume, fork_number(volume, fp),
                                append ? AFP_WRITE_FROM_END : 0,
                                write_offset, sizetowrite,
-                               (char *) data + o, &reply_offset);
+                               data + o, &reply_offset);
         }
 
-        switch (ret) {
-        case kFPNoErr:
-            break;
+        err = ll_write_errno(ret);
 
-        case kFPAccessDenied:
-            err = EACCES;
-            goto error;
-
-        case kFPDiskFull:
-            err = ENOSPC;
-            goto error;
-
-        case kFPLockErr:
-            err = EBUSY;
-            goto error;
-
-        default:
-            err = EIO;
+        if (err) {
             goto error;
         }
 

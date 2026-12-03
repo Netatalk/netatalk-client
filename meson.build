@@ -409,6 +409,16 @@ if with_fuse
     )
         cflags += '-DHAVE_FUSE_INVALIDATE_PATH=1'
     endif
+
+    # libfuse 3.11 lets an open say that its close(2) needs no FLUSH.
+    if cc.has_member(
+        'struct fuse_file_info',
+        'noflush',
+        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse.h>',
+        dependencies: fuse_dep,
+    )
+        cflags += '-DHAVE_FUSE_NOFLUSH=1'
+    endif
 endif
 
 incdir = include_directories(['.', 'include', include_dirs])

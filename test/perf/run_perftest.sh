@@ -8,9 +8,10 @@
 # of the License, or (at your option) any later version.
 #
 # Builds the netatalk testsuite image at the commit .github/workflows/perf.yml
-# pins and the client's two performance images, runs the pipeline suite in
-# one privileged container and charts its runs. Needs Docker with a Linux
-# backend, and perl and gnuplot on the host for the chart.
+# pins and the client's two performance images, and runs a suite in one
+# privileged container: the pipeline suite, which it charts, or the window
+# suite, whose rates it prints. Needs Docker with a Linux backend, and perl
+# and gnuplot on the host for the chart.
 #
 # Usage:
 #   sh test/perf/run_perftest.sh [KEY=value ...]
@@ -18,22 +19,28 @@
 # Every option may be given as a KEY=value argument or an environment
 # variable; a command-line argument overrides the environment. Options:
 #
+#   TESTSUITE     pipeline or window         (default: pipeline)
 #   RATE          tc rate, comma-separated to sweep rates
-#                 (default: 10gbit; e.g. RATE=100mbit,1gbit,10gbit)
+#                 (default: 10gbit, window: 1gbit; e.g. RATE=100mbit,1gbit)
 #   DELAY         one-way delay asked of netem, comma-separated to sweep
-#                 latencies (default: 1ms; each run's measured round trip
-#                 is printed and written to its -net.csv)
+#                 latencies (default: 1ms, window: 1ms,5ms; pipeline
+#                 prints each run's measured round trip and writes it to
+#                 its -net.csv)
 #   MTU           veth MTU                    (default: 1500)
 #   ITER          lookups per window          (default: 1024)
-#   WINDOWS       windows to run              (default: 1,2,4,8,16,32)
+#   WINDOWS       windows to run              (default: 1,2,4,8,16,32,
+#                 window: 1,2,4,8,16)
+#   CHUNKS        window: dd's block sizes in KiB (default: 32,256,1024)
+#   SIZE          window: the file's MiB      (default: 64)
 #   OUTDIR        host output directory       (default: perftest-results)
 #   NETATALK_DIR  a netatalk checkout holding the pinned commit (default: ../netatalk)
 #
 # Example:
 #   sh test/perf/run_perftest.sh DELAY=0ms,1ms,5ms RATE=1gbit
 #
-# Results land in OUTDIR: one CSV, one network
-# statistics CSV and one log per run, and pipeline.png over this run's.
+# Results land in OUTDIR: for pipeline one CSV, one network statistics CSV
+# and one log per run, and pipeline.png over this run's; for window one CSV
+# per run, whose throughputs the runner prints.
 
 set -eu
 
@@ -46,12 +53,14 @@ usage() {
     exit "${1:-0}"
 }
 
-TESTSUITE=pipeline
-RATE="${RATE:-10gbit}"
-DELAY="${DELAY:-1ms}"
+TESTSUITE="${TESTSUITE:-pipeline}"
+RATE="${RATE:-}"
+DELAY="${DELAY:-}"
 MTU="${MTU:-1500}"
 ITER="${ITER:-1024}"
-WINDOWS="${WINDOWS:-1,2,4,8,16,32}"
+WINDOWS="${WINDOWS:-}"
+CHUNKS="${CHUNKS:-32,256,1024}"
+SIZE="${SIZE:-64}"
 OUTDIR="${OUTDIR:-perftest-results}"
 NETATALK_DIR="${NETATALK_DIR:-../netatalk}"
 
@@ -62,7 +71,9 @@ for arg in "$@"; do
             key=${arg%%=*}
             value=${arg#*=}
             case "$key" in
-                RATE | DELAY | MTU | ITER | WINDOWS | OUTDIR | NETATALK_DIR) eval "$key=\$value" ;;
+                TESTSUITE | RATE | DELAY | MTU | ITER | WINDOWS | CHUNKS | SIZE | OUTDIR | NETATALK_DIR)
+                    eval "$key=\$value"
+                    ;;
                 *)
                     echo "unknown option: $key" >&2
                     usage 2
@@ -76,6 +87,23 @@ for arg in "$@"; do
     esac
 done
 
+case "$TESTSUITE" in
+    pipeline)
+        RATE="${RATE:-10gbit}"
+        DELAY="${DELAY:-1ms}"
+        WINDOWS="${WINDOWS:-1,2,4,8,16,32}"
+        ;;
+    window)
+        RATE="${RATE:-1gbit}"
+        DELAY="${DELAY:-1ms,5ms}"
+        WINDOWS="${WINDOWS:-1,2,4,8,16}"
+        ;;
+    *)
+        echo "TESTSUITE must be pipeline or window; lan and speed run as test/perf/README.md shows" >&2
+        exit 2
+        ;;
+esac
+
 case "$ITER" in
     '' | *[!0-9]*) COUNT=0 ;;
     *) COUNT=$ITER ;;
@@ -83,11 +111,6 @@ esac
 
 [ "$COUNT" -gt 0 ] || {
     echo "ITER must be a count above 0: $ITER" >&2
-    exit 2
-}
-
-[ -n "$RATE" ] && [ -n "$DELAY" ] || {
-    echo "RATE and DELAY each name at least one value" >&2
     exit 2
 }
 
@@ -142,6 +165,7 @@ docker create --privileged --rm --name "$CONTAINER" -v "$OUTDIR:/results" \
     -e SHARE_NAME=test1 -e INSECURE_AUTH=1 -e AFP_CNID_TMPFS=1 \
     -e TESTSUITE="$TESTSUITE" -e RATE="$RATE" -e DELAY="$DELAY" -e MTU="$MTU" \
     -e AFP_TEST_ITERATIONS="$ITER" -e AFP_TEST_WINDOWS="$WINDOWS" \
+    -e AFP_TEST_CHUNKS="$CHUNKS" -e AFP_TEST_SIZE="$SIZE" \
     "$PERF_TAG" > /dev/null
 docker start -a "$CONTAINER" &
 wait $! || RC=$?
@@ -156,6 +180,13 @@ done
 if [ $# -eq 0 ]; then
     echo "no run wrote a capture to $OUTDIR" >&2
     RC=1
+elif [ "$TESTSUITE" = window ]; then
+    echo "=== MB/s per window, block size and operation ===" >&2
+    for f in "$@"; do
+        echo "--- $(basename "$f" .csv)" >&2
+        awk -F, 'NR == 1 { next } { printf "  window %d, %5d KiB: %-5s %9.2f MB/s\n", $1, $2, $3, $6 }' "$f" >&2
+    done
+    exit "$RC"
 elif ! command -v gnuplot > /dev/null 2>&1; then
     echo "no gnuplot on the host; the CSVs are in $OUTDIR" >&2
 elif perl "$REPO/contrib/scripts/plot_pipeline.pl" "$@" -o "$OUTDIR/$TESTSUITE"; then

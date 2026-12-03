@@ -42,11 +42,57 @@ and
 communicates with
 .Xr afpfsd 1
 and is present only when FUSE support was built. It provides structured
-mounting and FUSE mount lifecycle commands. The mount options are the same as
-the former AFP client mount command.
+mounting and FUSE mount lifecycle commands, whose options
+.Sx FS MOUNT OPTIONS
+lists.
 On Linux,
 .Cm unmount
 also releases a mount whose daemon ended.
+.Cm suspend ,
+.Cm unmount
+and
+.Cm exit
+first send the server the bytes written to the mount's open files that it
+does not have yet, and answer once the server has acknowledged them or a
+request for them has failed.
+A suspend and an unmount wait a minute for a daemon to do so.
+An exit asks the mounts' daemons one after another, and gives each 10
+seconds to answer and a minute to send.
+A daemon that takes longer goes on sending, and the command fails without
+stopping it.
+An unmount asked for again meanwhile says that the mount is still
+unmounting.
+A suspend that cannot send them fails, and its mount stays awake.
+Bytes lost to a write the server refused or left unanswered, or to a
+session the server ended while the connection was down, do not stop a
+suspend: the daemon's log names their files, and the next write or close
+of each fails.
+An unmount whose bytes the server did not all acknowledge says so and
+fails, with the mount gone all the same.
+An exit says so and fails too, as does one that a mount's daemon does not
+answer.
+An exit answers before its mounts are gone: they go in the moments after,
+or within about 12 seconds where a daemon gave no answer.
+A mount with
+.Fl -foreground
+whose daemon gave no answer stays.
+Where the daemon cannot unmount its mount, as on macOS, an exit ends only
+the daemon, and the mount stays for
+.Xr umount 8 .
+An unmount with
+.Xr umount 8
+sends them too, and tells of bytes the server did not acknowledge in the
+daemon's log alone.
+Where the daemon cannot unmount its mount, as on macOS,
+.Cm unmount
+fails and the mount stays for
+.Xr umount 8 .
+A
+.Dv SIGTERM
+or
+.Dv SIGINT ,
+as a shutdown sends, ends a mount's daemon without sending them: unmount
+first.
 .Pp
 Unqualified controller commands such as
 .Dq afpc status
@@ -179,6 +225,79 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Fl -readahead Ar count
+How many requests a file's reads keep on their way to the server, from 1 to
+64 (default: 16).
+A request carries a quantum, the most bytes the server takes in one
+request, or what is left of the file.
+Each request waits a round trip for its reply, so a link with a longer
+round trip needs more of them on their way to stay busy.
+The count serves a mount that speaks AFP 3, where
+.Nm afpc fs status Ar mountpoint
+shows it; a mount that speaks AFP 2 reads as without it.
+Once a program reads 64 KiB of a file, in one read or in a row, the mount
+reads ahead of it: four times the quanta of
+.Fl -prefetch
+at first, then two quanta more for each quantum the program starts to read,
+up to the count of requests, and none past the file's end.
+Smaller reads here and there are asked for as they are.
+A file read ahead holds up to that many quanta in memory.
+Before it gives a program bytes it read ahead more than a second ago, it
+asks the server, once a second at most, whether the file has changed.
+.It Fl -writebehind Ar count
+How many requests a file's writes keep on their way to the server, from 1
+to 64 (default: 4), each of up to a quantum.
+The count serves a mount that speaks AFP 3, where
+.Nm afpc fs status Ar mountpoint
+shows it; a mount that speaks AFP 2 writes as without it.
+A write through the mount returns once its bytes have left the caller.
+Bytes the mount still holds go to the server when the file is closed,
+synced, read or looked at with
+.Xr stat 2 ,
+and before the mount is suspended or unmounted.
+Bytes the mount cannot send, as while the server is out of reach, stay with
+it and count in the size
+.Xr stat 2
+shows;
+.Xr fsync 2
+tells whether the server has them.
+The mount holds up to a quantum of them.
+While they cannot be sent, a read, a rename or a change of the file, a
+write that cannot join them and
+.Xr close 2
+fail with
+.Er EIO ;
+bytes still held when the file is released are lost, and the daemon's log
+names the file.
+A write the server refuses or leaves unanswered fails the later writes,
+.Xr fsync 2
+and
+.Xr close 2
+of the open file that made it.
+While a file is open for writing more than once through the mount, and for
+a file opened with
+.Dv O_SYNC ,
+.Dv O_DSYNC ,
+.Dv O_DIRECT
+or, on Linux,
+.Dv O_APPEND ,
+each write waits for the server.
+.Fx
+and macOS do not pass these flags on to the mount: there
+.Xr fsync 2
+is the way to wait for the server.
+.It Fl -prefetch Ar quanta
+The length of the longest file that a read at its beginning reads whole, in
+quanta, from 1 to 128 (default: 1, about 1 MiB with Netatalk): the mount
+reads ahead to the file's end, as far as the requests of
+.Fl -readahead
+reach, and the rest is ready when the program reads on.
+A longer file's read-ahead starts with four times as many quanta.
+For a program that reads only the start of many files, the mount fetches up
+to four times that much of each and two quanta more, which a slow link makes
+it wait for.
+.Nm afpc fs status Ar mountpoint
+shows the length.
 .It Fl -foreground
 Run the mount's
 .Xr afpfsd 1
@@ -202,6 +321,8 @@ Elsewhere the daemon cannot unmount its mount, and the mount waits for
 A second signal ends the daemon at once, except
 .Dv SIGHUP ,
 which a hangup sends twice.
+A daemon ended at once does not first send the bytes written to open files
+that the server does not have yet.
 A signal ignored when
 .Nm
 starts, as under
