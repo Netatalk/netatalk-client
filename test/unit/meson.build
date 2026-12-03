@@ -701,6 +701,7 @@ test(
     metadata_requests_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 

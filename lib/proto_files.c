@@ -14,7 +14,8 @@
  * @brief AFP file and parameter requests, reads, writes and copies, and the
  *        parsers of the replies that carry data
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): one call per AFP command, or per two
+ * sent together.
  * Lanes: data, metadata.
  * Northbound: the low and mid levels.
  * Southbound: the DSI layer.
@@ -46,25 +47,68 @@ static char *put_word(char *p, uint32_t value)
 }
 
 /*!
- * @brief Set parameters of a file or a directory with one AFP command
+ * @brief Send the first of two requests that go together
+ *
+ * Beside its thread's other requests it may find no place: it then goes
+ * waited for, which takes none, and the second stays with the caller.
+ *
+ * @param[in]     server   the server
+ * @param[in,out] request  its place on the queue
+ * @param[in]     msg      the request, which this call frees, or NULL for one
+ *                         that could not be built
+ * @param[in]     len      its length
+ * @param[in]     command  its AFP command
+ * @param[out]    results  receive its result, and -EAGAIN for the second
+ * @returns 1 when the second may follow, 0 when results[0] is final
+ */
+static int send_first(struct afp_server *server, struct dsi_request *request,
+                      char *msg, unsigned int len, unsigned char command,
+                      int *results)
+{
+    int queued;
+    results[1] = -EAGAIN;
+
+    if (msg == NULL) {
+        results[0] = -ENOMEM;
+        return 0;
+    }
+
+    results[0] = afpc_dsi_send_async(server, request, msg, (int) len,
+                                     DSI_DEFAULT_TIMEOUT, command, NULL, NULL);
+    queued = results[0] == 0;
+
+    if (results[0] == -EAGAIN) {
+        results[0] = afpc_dsi_send(server, msg, (int) len, DSI_DEFAULT_TIMEOUT,
+                                   command, NULL);
+    }
+
+    free(msg);
+    return queued;
+}
+
+/*!
+ * @brief Build a request that sets parameters of a file or a directory
  *
  * The parameters follow the path in the order of their bits.
  *
- * @param[in] volume    volume of the object
- * @param[in] command   afpSetFileDirParms or afpSetDirParms
- * @param[in] dirid     its directory
- * @param[in] pathname  its AFP name in dirid
- * @param[in] bitmap    the parameters to set: kFPAttributeBit, the creation
- *                      and modification dates, kFPFinderInfoBit, the owner,
- *                      the group and kFPUnixPrivsBit
- * @param[in] e         their values; kFPOwnerIDBit and kFPGroupIDBit, which a
- *                      directory alone has, take unixprivs' uid and gid
- * @returns the server's answer, ETIMEDOUT for a request without one, or a
- *          negative errno for one that failed otherwise, sent or not
+ * @param[in]  volume    volume of the object
+ * @param[in]  command   afpSetFileDirParms or afpSetDirParms
+ * @param[in]  dirid     its directory
+ * @param[in]  pathname  its AFP name in dirid
+ * @param[in]  bitmap    the parameters to set: kFPAttributeBit, the
+ *                       creation and modification dates, kFPFinderInfoBit,
+ *                       the owner, the group and kFPUnixPrivsBit
+ * @param[in]  e         their values; kFPOwnerIDBit and kFPGroupIDBit,
+ *                       which a directory alone has, take unixprivs' uid
+ *                       and gid
+ * @param[out] len       receives the request's length
+ * @returns the request, which the caller frees, or NULL when it cannot be
+ *          allocated
  */
-static int set_params(struct afp_volume * volume, uint8_t command,
-                      unsigned int dirid, const char *pathname,
-                      unsigned short bitmap, const struct afp_dirent *e)
+static char *set_params_request(struct afp_volume *volume, uint8_t command,
+                                unsigned int dirid, const char *pathname,
+                                unsigned short bitmap,
+                                const struct afp_dirent *e, unsigned int *len)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -76,13 +120,12 @@ static int set_params(struct afp_volume * volume, uint8_t command,
     }  __attribute__((__packed__)) *request_packet;
     struct afp_server * server = volume->server;
     /* Room for every parameter the bitmap can carry, and a byte of pad. */
-    unsigned int len = sizeof(*request_packet) +
-                       sizeof_path_header(volume) + strlen(pathname) + 200 + 1;
+    size_t room = sizeof(*request_packet) + sizeof_path_header(volume)
+                  + strlen(pathname) + 200 + 1;
     char *msg, *pathptr, *p;
-    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -ENOMEM;
+    if ((msg = malloc(room)) == NULL) {
+        return NULL;
     }
 
     pathptr = msg + sizeof(*request_packet);
@@ -93,7 +136,7 @@ static int set_params(struct afp_volume * volume, uint8_t command,
         p++;
     }
 
-    memset(msg, 0, len);
+    memset(msg, 0, room);
     request_packet = (void *) msg;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
@@ -142,7 +185,37 @@ static int set_params(struct afp_volume * volume, uint8_t command,
         p = put_word(p, htonl(e->unixprivs.ua_permissions));
     }
 
-    ret = afpc_dsi_send(server, (char *) msg, p - msg, DSI_DEFAULT_TIMEOUT,
+    *len = (unsigned int)(p - msg);
+    return msg;
+}
+
+/*!
+ * @brief Set parameters of a file or a directory with one AFP command
+ *
+ * @param[in] volume    volume of the object
+ * @param[in] command   afpSetFileDirParms or afpSetDirParms
+ * @param[in] dirid     its directory
+ * @param[in] pathname  its AFP name in dirid
+ * @param[in] bitmap    the parameters to set, as set_params_request() takes
+ *                      them
+ * @param[in] e         their values
+ * @returns the server's answer, ETIMEDOUT for a request without one, or a
+ *          negative errno for one that failed otherwise, sent or not
+ */
+static int set_params(struct afp_volume * volume, uint8_t command,
+                      unsigned int dirid, const char *pathname,
+                      unsigned short bitmap, const struct afp_dirent *e)
+{
+    unsigned int len;
+    char *msg = set_params_request(volume, command, dirid, pathname, bitmap,
+                                   e, &len);
+    int ret;
+
+    if (msg == NULL) {
+        return -ENOMEM;
+    }
+
+    ret = afpc_dsi_send(volume->server, msg, (int) len, DSI_DEFAULT_TIMEOUT,
                         command, NULL);
     free(msg);
     return ret;
@@ -164,6 +237,44 @@ int afp_setfiledirparms(struct afp_volume * volume, unsigned int dirid,
                         const struct afp_dirent *e)
 {
     return set_params(volume, afpSetFileDirParms, dirid, pathname, bitmap, e);
+}
+
+/*!
+ * @brief Set an object's parameters with FPSetFileDirParms and read them
+ *        back with FPGetFileDirParms, the read sent before the set's answer
+ *
+ * @param[in]  volume      volume of the object
+ * @param[in]  dirid       its directory
+ * @param[in]  pathname    its AFP name in dirid
+ * @param[in]  bitmap      the parameters to set
+ * @param[in]  set         their values
+ * @param[in]  filebitmap  the parameters to read for a file
+ * @param[in]  dirbitmap   the parameters to read for a directory
+ * @param[out] e           receives the parameters read
+ * @param[out] results     receives the set's result and the read's, -EAGAIN
+ *                         for a read not sent
+ */
+void afp_setfiledirparms_read(struct afp_volume *volume, unsigned int dirid,
+                              const char *pathname, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              struct afp_dirent *e, int *results)
+{
+    struct dsi_request requests[2];
+    unsigned int sent = 1;
+    unsigned int len = 0;
+    char *msg = set_params_request(volume, afpSetFileDirParms, dirid,
+                                   pathname, bitmap, set, &len);
+
+    if (!send_first(volume->server, &requests[0], msg, len,
+                    afpSetFileDirParms, results)) {
+        return;
+    }
+
+    results[1] = afp_getfiledirparms_ask(volume, dirid, filebitmap, dirbitmap,
+                                         pathname, &requests[1], e);
+    sent += results[1] == 0;
+    afpc_dsi_wait_all(volume->server, requests, sent, results);
 }
 
 /*!
@@ -743,6 +854,51 @@ unsigned int afp_getfiledirparms_all(struct afp_volume *volume,
 }
 
 /*!
+ * @brief Build an FPCreateFile request
+ *
+ * @param[in]  volume    volume of the file
+ * @param[in]  flag      kFPSoftCreate, or kFPHardCreate to replace a file
+ *                       there
+ * @param[in]  did       its directory
+ * @param[in]  pathname  AFP name of the file in did
+ * @param[out] len       receives the request's length
+ * @returns the request, which the caller frees, or NULL when it cannot be
+ *          allocated
+ */
+static char *createfile_request(struct afp_volume *volume, unsigned char flag,
+                                unsigned int did, const char *pathname,
+                                unsigned int *len)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t flag;
+        uint16_t volid;
+        uint32_t did;
+    }  __attribute__((__packed__)) * request_packet;
+    char *path, *msg;
+    struct dsi_header hdr;
+    *len = (unsigned int)(sizeof(*request_packet) + sizeof_path_header(volume)
+                          + strlen(pathname));
+
+    if ((msg = malloc(*len)) == NULL) {
+        return NULL;
+    }
+
+    path = msg + (sizeof(*request_packet));
+    request_packet = (void *) msg;
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
+    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
+    request_packet->command = afpCreateFile;
+    request_packet->flag = flag;
+    request_packet->volid = htons(volume->volid);
+    request_packet->did = htonl(did);
+    copy_path(volume, path, pathname, strlen(pathname));
+    unixpath_to_afppath(volume, path);
+    return msg;
+}
+
+/*!
  * @brief Create a file with FPCreateFile
  *
  * @param[in] volume    volume of the file
@@ -756,38 +912,53 @@ int afp_createfile(struct afp_volume * volume, unsigned char flag,
                    unsigned int did,
                    char *pathname)
 {
-    struct {
-        struct dsi_header dsi_header __attribute__((__packed__));
-        uint8_t command;
-        uint8_t flag;
-        uint16_t volid;
-        uint32_t did;
-    }  __attribute__((__packed__)) * request_packet;
-    char *path, *msg;
-    struct afp_server * server = volume->server;
-    unsigned int len = sizeof(*request_packet) +
-                       sizeof_path_header(volume) + strlen(pathname);
-    int ret = 0;
+    unsigned int len;
+    char *msg = createfile_request(volume, flag, did, pathname, &len);
+    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
+    if (msg == NULL) {
         return -1;
     }
 
-    path = msg + (sizeof(*request_packet));
-    request_packet = (void *) msg;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
-    request_packet->command = afpCreateFile;
-    request_packet->flag = flag;
-    request_packet->volid = htons(volume->volid);
-    request_packet->did = htonl(did);
-    copy_path(volume, path, pathname, strlen(pathname));
-    unixpath_to_afppath(volume, path);
-    ret = afpc_dsi_send(server, (char *) request_packet, len, DSI_DEFAULT_TIMEOUT,
+    ret = afpc_dsi_send(volume->server, msg, (int) len, DSI_DEFAULT_TIMEOUT,
                         afpCreateFile, NULL);
     free(msg);
     return ret;
+}
+
+/*!
+ * @brief Send a soft create of a file and the open of its data fork, the
+ *        open before the create's answer
+ *
+ * @param[in]     volume      volume of the file
+ * @param[in]     did         its directory
+ * @param[in]     pathname    AFP name of the file in did
+ * @param[in]     accessmode  the open's AFP_OPENFORK_* bits
+ * @param[in]     forkbitmap  the parameters the open's reply carries into fp
+ * @param[in,out] fp          receives the fork number with the open's reply
+ * @param[out]    results     receives the create's result and the open's,
+ *                            -EAGAIN for an open not sent
+ */
+void afp_createfile_open(struct afp_volume *volume, unsigned int did,
+                         const char *pathname, unsigned short accessmode,
+                         unsigned short forkbitmap, struct afp_file_info *fp,
+                         int *results)
+{
+    struct dsi_request requests[2];
+    unsigned int sent = 1;
+    unsigned int len = 0;
+    char *msg = createfile_request(volume, kFPSoftCreate, did, pathname,
+                                   &len);
+
+    if (!send_first(volume->server, &requests[0], msg, len, afpCreateFile,
+                    results)) {
+        return;
+    }
+
+    results[1] = afp_openfork_ask(volume, 0, did, accessmode, forkbitmap,
+                                  pathname, &requests[1], fp);
+    sent += results[1] == 0;
+    afpc_dsi_wait_all(volume->server, requests, sent, results);
 }
 
 /*!

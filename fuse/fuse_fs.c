@@ -734,10 +734,8 @@ static void flush_at_close(struct fuse_file_info *fi _U_,
 /*!
  * @brief Create and open a file for open(2) with O_CREAT
  *
- * A refused open removes the file this create made, but for an unanswered
- * one and one that a deny conflict refuses, as the server or another client
- * may hold the file open: it then stays with its mode. The record notes the
- * create for ml_copy_range().
+ * Another client can take the name after the kernel's lookup: O_EXCL then
+ * fails the create, and XNU retries osxfuse's O_EXCL creates as opens.
  *
  * @param[in]     path  UTF-8 path of the file
  * @param[in]     mode  its mode
@@ -747,51 +745,19 @@ static void flush_at_close(struct fuse_file_info *fi _U_,
 static int fuse_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
     struct afp_file_info * fp;
-    unsigned char created = 0;
     int ret;
     struct afp_volume * volume = fuse_get_context()->private_data;
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** create of %s with mode 0%o, flags 0x%x", path, mode, fi->flags);
-    ret = ml_creat(volume, path, mode, &created);
-
-    /* Another client can take the name after the kernel's lookup: O_EXCL
-     * fails the create, and XNU retries osxfuse's O_EXCL creates as opens. */
-    if (ret != 0 && (ret != -EEXIST || (fi->flags & O_EXCL))) {
-        return ret;
-    }
-
-    if (ret == -EEXIST) {
-        log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "*** create: file exists, opening it");
-    }
-
-    /* The file exists, so the open sends no create of its own. A file
-     * ml_creat made is empty, and one it found takes O_TRUNC. */
-    ret = ml_open(volume, path,
-                  fi->flags & ~(O_CREAT | O_EXCL | (created ? O_TRUNC : 0)),
-                  &fp);
+    ret = ml_create(volume, path, mode, fi->flags, &fp);
 
     if (ret != 0) {
-        /* An open without an answer may still open the file, and one that a
-         * deny conflict refuses leaves it to the client that holds it open. */
-        if (created && (ret == -ETIMEDOUT || ret == -EBUSY)) {
-            ml_set_created_mode(volume, path, mode);
-        } else if (created) {
-            ml_unlink(volume, path);
-        }
-
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "*** create open failed with ret=%d", ret);
+                       "*** create failed with ret=%d", ret);
         return ret;
-    }
-
-    /* An open fork writes whatever mode the file then takes. */
-    if (created) {
-        ml_set_created_mode(volume, path, mode);
     }
 
     fi->fh = (unsigned long) fp;
-    fp->created = created;
     flush_at_close(fi, fp);
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache create \"%s\" flags=0x%x fh=%" PRIu64

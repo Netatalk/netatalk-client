@@ -42,6 +42,9 @@ int ml_creat(struct afp_volume * volume, const char *path, mode_t mode,
 void ml_set_created_mode(struct afp_volume * volume, const char *path,
                          mode_t mode);
 
+int ml_create(struct afp_volume *volume, const char *path, mode_t mode,
+              int flags, struct afp_file_info **newfp);
+
 int ml_readdir(struct afp_volume * volume,
                const char *path,
                struct afp_listing *l);

@@ -332,7 +332,7 @@ jobs:
       - name: Test on one CPU
         run: >-
           taskset -c 0 meson test -C build 'directory cache' 'directory cache requests' 'writes on a volume with a window'
-          'reads on a volume with a window'
+          'reads on a volume with a window' 'create, truncate and metadata requests'
       - name: Upload meson logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
