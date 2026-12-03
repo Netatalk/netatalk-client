@@ -418,6 +418,22 @@ sub manager_ends {
     return $ended;
 }
 
+# Return a file's bytes, read with no cache of the kernel's where it can be.
+sub file_text {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_RDONLY | $O_DIRECT) or BAIL_OUT("Cannot read $path: $!");
+    my $text = '';
+
+    while (1) {
+        my $n = sysread($fh, $text, 1 << 20, length $text);
+        BAIL_OUT("Cannot read $path: $!") unless defined $n;
+        last                              unless $n;
+    }
+
+    close $fh;
+    return $text;
+}
+
 # Return the pids of the running mount daemons.
 sub mount_daemons {
     open(my $fh, '-|', 'pgrep', '-f', 'afpfsd --socket-id')
@@ -1939,6 +1955,134 @@ mount_or_bail('fuse_create_mode: authenticated mount succeeds', 'mount_afpfs', $
 }
 
 unmount_or_bail('fuse_create_mode: unmount succeeds');
+
+# -----------------------------------------------------------------------
+# fuse_create_flight: a file created as cp, tar and the shell make one is one
+# FPCreateFile, FPOpenFork and FPSetFileDirParms, keeps its mode and bytes,
+# and leaves libfuse's stat nothing to ask. A name the kernel holds reaches no
+# create, and an exclusive create of one another client took leaves no fork.
+# entry_timeout keeps lookups of the folder out of the counts.
+# -----------------------------------------------------------------------
+mount_or_bail(
+              'fuse_create_flight: authenticated mount succeeds',
+              'mount_afpfs', '-o', 'entry_timeout=30', $AFP_AUTH_URL, $mnt_dir
+);
+
+{
+    my $dir = "$mnt_dir/flight";
+    mkdir $dir or BAIL_OUT("Cannot create $dir: $!");
+    my $old    = umask 0;
+    my $before = settled_counts();
+    my $cached = cache_counts();
+    my (@made, @shown);
+
+    for my $i (0 .. 29) {
+        my $path  = sprintf('%s/f%02d', $dir, $i);
+        my $mode  = (0600, 0644, 0444)[$i % 3];
+        my $flags = O_WRONLY | O_CREAT | ($i % 2 ? O_EXCL : O_TRUNC);
+        sysopen(my $fh, $path, $flags, $mode) or BAIL_OUT("Cannot create $path: $!");
+        push @shown, (stat $fh)[2] & 07777;
+        syswrite($fh, $path) == length $path or BAIL_OUT("Cannot write $path: $!");
+        close $fh                            or BAIL_OUT("Cannot close $path: $!");
+        push @made, [$path, $mode];
+    }
+
+    my $after   = counts_after_release($before, 30);
+    my $fetches = cache_delta($cached, cache_counts(), 'fetches');
+    umask $old;
+    is(request_delta($before, $after, 'afpCreateFile'), 30, 'fuse_create_flight: thirty files are thirty FPCreateFile');
+    is(request_delta($before, $after, 'afpOpenFork'), 30, 'fuse_create_flight: and thirty FPOpenFork, none sent again');
+    is(request_delta($before, $after, 'afpSetFileDirParms'), 30,
+       'fuse_create_flight: and thirty FPSetFileDirParms for the modes');
+    is(request_delta($before, $after, 'afpSetForkParms'), 0,
+       'fuse_create_flight: and no FPSetForkParms, as a file a create made is not truncated');
+    is_deeply(\@shown, [map { $_->[1] } @made], 'fuse_create_flight: each new descriptor shows the mode asked for');
+  SKIP: {
+        skip 'these counts follow the Linux kernel caches', 2 unless $^O eq 'linux';
+        is(request_delta($before, $after, 'afpGetFileDirParms'), 60,
+           'fuse_create_flight: thirty lookups, and a read with each mode');
+        is($fetches, 30, "fuse_create_flight: and libfuse's stat at each create fetches nothing: the lookups alone do");
+    }
+    is_deeply([map { (stat $_->[0])[2] & 07777 } @made], [map { $_->[1] } @made],
+              'fuse_create_flight: each file has the mode it was created with');
+    is_deeply([map { file_text($_->[0]) } @made], [map { $_->[0] } @made],
+              'fuse_create_flight: each file holds the bytes written');
+
+    my $taken   = settled_counts();
+    my $refused = grep { !sysopen(my $fh, $_->[0], O_WRONLY | O_CREAT | O_EXCL, 0600) && $! == Errno::EEXIST() } @made;
+    my @plain   = grep { $_->[1] == 0644 } @made;
+    my @kept    = grep { $_->[1] != 0644 } @made;
+
+    for my $made (@plain) {
+        sysopen(my $fh, $made->[0], O_WRONLY | O_CREAT | O_TRUNC, 0600) or BAIL_OUT("Cannot open $made->[0]: $!");
+        close $fh                                                       or BAIL_OUT("Cannot close $made->[0]: $!");
+    }
+
+    my $again = counts_after_release($taken, scalar @plain);
+    is($refused, 30, 'fuse_create_flight: an exclusive create of a name the kernel holds fails with EEXIST');
+    is_deeply([map { file_text($_->[0]) } @kept], [map { $_->[0] } @kept],
+              'fuse_create_flight: and leaves the bytes of the file there');
+    is_deeply([map { (stat $_->[0])[2] & 07777 } @plain], [(0644) x @plain],
+              'fuse_create_flight: an open with O_CREAT and O_TRUNC of a file there keeps its mode');
+    is(request_delta($taken, $again, 'afpSetFileDirParms'), 0, 'fuse_create_flight: and sets none');
+    is(request_delta($taken, $again, 'afpCreateFile'),      0, 'fuse_create_flight: as none of them reaches a create');
+
+    # A name another client takes while the daemon holds its absence reaches
+    # the server's create: the kernel's lookup before it finds no file.
+  SKIP: {
+        my $served = '/mnt/afpfs/flight';
+        skip "the server's folder is not at $served, or not this user's to write", 7
+          unless -d $served && -w _;
+        my @late;
+        my $late_create = sub {
+            my ($flags) = @_;
+            my %got;
+
+            for my $try (1 .. 5) {
+                my $name   = sprintf('late%d-%d', $flags ? 1 : 0, $try);
+                my $counts = settled_counts();
+                push @late, $name;
+                BAIL_OUT("$dir/$name is there") if -e "$dir/$name";
+                open(my $there, '>', "$served/$name") or BAIL_OUT("Cannot create $served/$name: $!");
+                print {$there} 'there';
+                close $there or BAIL_OUT("Cannot write $served/$name: $!");
+                # Any AFP login may write it, whoever runs the suite.
+                chmod 0666, "$served/$name" or BAIL_OUT("Cannot chmod $served/$name: $!");
+                my $opened = sysopen(my $fh, "$dir/$name", O_RDWR | O_CREAT | $flags, 0600);
+                %got = (errno => $opened ? 0 : $! + 0, name => $name);
+                @got{qw(mode length)} = ((stat $fh)[2] & 07777, (stat _)[7]) if $opened;
+                close $fh if $opened;
+                my $after = settled_counts();
+                $got{$_} = request_delta($counts, $after, $_)
+                  for qw(afpCreateFile afpOpenFork afpCloseFork afpSetFileDirParms);
+                last if $got{afpCreateFile} == 1;
+            }
+
+            return \%got;
+        };
+        my $lost = $late_create->(O_EXCL);
+        is($lost->{afpCreateFile}, 1,
+           'fuse_create_flight: an exclusive create of a name another client took reaches the server');
+        is($lost->{errno}, Errno::EEXIST(), 'fuse_create_flight: and fails with EEXIST');
+        is_deeply([@{$lost}{qw(afpOpenFork afpCloseFork)}], [1, 1],
+                  'fuse_create_flight: its open, sent with it, opened the file there, and that fork is closed');
+        open(my $kept, '<', "$served/$lost->{name}") or BAIL_OUT("Cannot read $served/$lost->{name}: $!");
+        is(do { local $/; <$kept> }, 'there', 'fuse_create_flight: and its bytes as they were');
+        close $kept;
+        my $found = $late_create->(0);
+        is($found->{afpCreateFile}, 1, 'fuse_create_flight: a create of a name another client took reaches the server');
+        is_deeply([@{$found}{qw(errno mode length)}], [0, 0666, 5],
+                  'fuse_create_flight: and opens the file there, with its mode and length');
+        is($found->{afpSetFileDirParms}, 0, 'fuse_create_flight: and sets no mode');
+        unlink map {"$dir/$_"} @late;
+    }
+
+    chmod 0644, map { $_->[0] } @made;
+    unlink map { $_->[0] } @made;
+    rmdir $dir;
+}
+
+unmount_or_bail('fuse_create_flight: unmount succeeds');
 
 # -----------------------------------------------------------------------
 # fuse_readdirplus: a fresh mount's first listing page fills the kernel's

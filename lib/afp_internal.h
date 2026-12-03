@@ -124,7 +124,7 @@ struct afp_file_info {
     /*! The AFP access mode its fork opened with, deny modes included */
     unsigned char fork_access;
     unsigned char dirty;
-    /*! This record's open created the file */
+    /*! A file the open created stands at the name, after a failure too */
     unsigned char created;
     /*! The open found the directory cache's record of the file stale */
     unsigned char stale;
@@ -906,6 +906,10 @@ int afp_openfork(struct afp_volume * volume,
                  unsigned short bitmap,
                  char *filename,
                  struct afp_file_info *fp);
+int afp_openfork_ask(struct afp_volume *volume, unsigned char forktype,
+                     unsigned int dirid, unsigned short accessmode,
+                     unsigned short bitmap, const char *filename,
+                     struct dsi_request *request, struct afp_file_info *fp);
 
 int afp_read(struct afp_volume * volume, unsigned short forkid,
              uint32_t offset,
@@ -930,10 +934,19 @@ int afp_delete(struct afp_volume * volume,
 int afp_copyfile(struct afp_volume * volume,
                  unsigned int srcdid, char *srcname,
                  unsigned int dstdid, char *dstname, int wait);
+void afp_copyfile_open(struct afp_volume *volume, unsigned int srcdid,
+                       char *srcname, unsigned int dstdid, char *dstname,
+                       int wait, unsigned short accessmode,
+                       unsigned short forkbitmap, struct afp_file_info *fp,
+                       int *results);
 
 
 int afp_createfile(struct afp_volume * volume, unsigned char flag,
                    unsigned int did, char *pathname);
+void afp_createfile_open(struct afp_volume *volume, unsigned int did,
+                         const char *pathname, unsigned short accessmode,
+                         unsigned short forkbitmap, struct afp_file_info *fp,
+                         int *results);
 
 int afp_write(struct afp_volume * volume, unsigned short forkid,
               unsigned char flag, uint32_t offset, uint32_t reqcount,
@@ -958,6 +971,11 @@ int afp_closefork(struct afp_server *server, unsigned short forkid);
 int afp_setfiledirparms(struct afp_volume * volume,
                         unsigned int dirid, const char *pathname, unsigned short bitmap,
                         const struct afp_dirent *e);
+void afp_setfiledirparms_read(struct afp_volume *volume, unsigned int dirid,
+                              const char *pathname, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              struct afp_dirent *e, int *results);
 int afp_setdirparms(struct afp_volume * volume, unsigned int dirid,
                     const char *pathname, unsigned short bitmap,
                     const struct afp_dirent *e);

@@ -586,6 +586,37 @@ static void invalidate_cnid(struct dir_cache *c, unsigned int did)
 }
 
 /*!
+ * @brief Forget an object's parameters at its name and under its node ID,
+ *        under the write lock
+ *
+ * A reply numbered before the forget stores no parameters after it.
+ *
+ * @param[in,out] c           the cache
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name
+ * @param[in]     cnid        the object's node ID, or 0 for the entry's
+ */
+static void forget_params(struct dir_cache *c, unsigned int parent_did,
+                          const char *name, unsigned int cnid)
+{
+    struct dir_cache_entry *entry = stamp_name(c, parent_did, name);
+
+    if (entry) {
+        entry->stat_expires = 0;
+
+        if (cnid == 0 && !entry->negative) {
+            cnid = entry->e.cnid;
+        }
+    }
+
+    if (cnid) {
+        invalidate_cnid(c, cnid);
+    }
+
+    c->stats.invalidations++;
+}
+
+/*!
  * @brief Whether no change hit the reply's name or node ID after its request
  *
  * @param[in] c      the cache
@@ -1241,6 +1272,43 @@ void dir_cache_made_dir(struct afp_volume *volume, unsigned int parent_did,
 }
 
 /*!
+ * @brief Forget an object as dir_cache_invalidate() does, and keep in its
+ *        place the read sent with the change
+ *
+ * The read is kept unless a removal or a change counted since the two were
+ * sent, or a later request's reply, may have outdated it.
+ *
+ * @param[in,out] volume      volume of the object
+ * @param[in]     parent_did  its directory's ID
+ * @param[in]     name        its name, as dir_cache_resolve() gives it
+ * @param[in]     e           the read's record
+ * @param[in]     sent        dir_cache_changes() before the change was sent
+ */
+void dir_cache_refresh(struct afp_volume *volume, unsigned int parent_did,
+                       const char *name, const struct afp_dirent *e,
+                       uint64_t sent)
+{
+    struct dir_cache *c = &volume->cache;
+    struct dir_cache_entry *entry;
+    time_t now = c->clock();
+    time_t wall = c->wall();
+    int stands;
+    pthread_rwlock_wrlock(&c->lock);
+    entry = find_or_make(c, parent_did, name);
+    stands = entry && !removed_since(c, parent_did, e->cnid, sent)
+             && params_hold(c, entry, e, sent);
+    forget_params(c, parent_did, name, e->cnid);
+
+    /* The read went after the change, so the change's forget does not
+     * outdate it. */
+    if (stands) {
+        store(c, entry, e, sent, now, wall, 1);
+    }
+
+    pthread_rwlock_unlock(&c->lock);
+}
+
+/*!
  * @brief Forget a directory's parameters: a request dated it
  *
  * @param[in,out] volume  volume of the directory
@@ -1322,23 +1390,8 @@ void dir_cache_invalidate(struct afp_volume *volume, unsigned int parent_did,
                           const char *name, unsigned int cnid)
 {
     struct dir_cache *c = &volume->cache;
-    struct dir_cache_entry *entry;
     pthread_rwlock_wrlock(&c->lock);
-    entry = stamp_name(c, parent_did, name);
-
-    if (entry) {
-        entry->stat_expires = 0;
-
-        if (cnid == 0 && !entry->negative) {
-            cnid = entry->e.cnid;
-        }
-    }
-
-    if (cnid) {
-        invalidate_cnid(c, cnid);
-    }
-
-    c->stats.invalidations++;
+    forget_params(c, parent_did, name, cnid);
     pthread_rwlock_unlock(&c->lock);
 }
 

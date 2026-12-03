@@ -66,6 +66,8 @@ static struct libafpclient quiet_client = {
 /*!
  * @brief An exclusive open of a name taken fails at its soft create
  *
+ * The open that went with the create closes the file it found.
+ *
  * @returns 0, or the number of the step that failed
  */
 static int utest_exclusive_open_of_a_name_taken_fails(void)
@@ -75,6 +77,7 @@ static int utest_exclusive_open_of_a_name_taken_fails(void)
     int rc;
     memset(&fake, 0, sizeof(fake));
     fake.name_taken = 1;
+    fake.inspect = afpCloseFork;
 
     if (afp_fake_server_start(&fake) != 0) {
         return 1;
@@ -87,7 +90,8 @@ static int utest_exclusive_open_of_a_name_taken_fails(void)
         return 2;
     }
 
-    return fake.ncommands == 1 ? 0 : 3;
+    return fake.ncommands == 3 && fake.commands[2] == afpCloseFork
+           && fake.forks_open == 0 && !fake.inspected ? 0 : 3;
 }
 
 /*!
@@ -179,6 +183,8 @@ static int utest_read_only_create_fails_with_erofs(void)
 
 /*!
  * @brief An open the server refuses removes the file its create made
+ *
+ * The open sent with the create does not go again.
  *
  * @returns 0, or the number of the step that failed
  */
@@ -948,7 +954,7 @@ static int utest_answer_without_a_node_id_fails_the_walk(void)
     return ret;
 }
 
-/*! An FPZzzzz another thread sends apart, for the caller to collect. */
+/*! An FPZzzzz sent apart, for the caller to collect. */
 struct other_apart {
     struct afp_server *server;
     struct dsi_request request;
@@ -962,7 +968,7 @@ struct other_apart {
 };
 
 /*!
- * @brief Send an FPZzzzz apart, as another thread does
+ * @brief Send an FPZzzzz apart, on the calling thread
  *
  * @param[in,out] arg  the request, whose result receives the send's
  * @returns NULL
@@ -1703,6 +1709,9 @@ static int utest_read_only_volume_refuses_changes(void)
     } else if (ml_setfinderinfo(&fake.volume, "/file", finderinfo,
                                 sizeof(finderinfo)) != -EROFS) {
         ret = 11;
+    } else if (ml_create(&fake.volume, "/file", 0644, O_RDONLY | O_CREAT,
+                         &fp) != -EROFS) {
+        ret = 13;
     }
 
     afp_fake_server_stop(&fake);
@@ -3166,6 +3175,8 @@ static int utest_directory_owner_and_group_change_in_one_request(void)
 /*!
  * @brief A created mode on another server carries the ids read first
  *
+ * A read of the file goes with the set.
+ *
  * @returns 0, or the number of the step that failed
  */
 static int utest_created_mode_on_another_server_reads_the_ids(void)
@@ -3188,7 +3199,8 @@ static int utest_created_mode_on_another_server_reads_the_ids(void)
         reads += fake.commands[i] == afpGetFileDirParms;
     }
 
-    return reads == 1 && fake.set_bitmap == kFPUnixPrivsBit
+    return reads == 2 && fake.commands[1] == afpSetFileDirParms
+           && fake.set_bitmap == kFPUnixPrivsBit
            && fake.set_uid == 1000 && fake.set_gid == 1000 ? 0 : 2;
 }
 
@@ -3284,6 +3296,1911 @@ static int utest_attribute_past_the_quantum_fails_with_e2big(void)
 }
 
 /*!
+ * @brief Close a file's record and free it
+ *
+ * @param[in,out] volume  the record's volume
+ * @param[in,out] fp      the record, or NULL
+ */
+static void close_record(struct afp_volume *volume, struct afp_file_info *fp)
+{
+    if (fp != NULL) {
+        ml_close(volume, fp);
+        free(fp);
+    }
+}
+
+/*!
+ * @brief Store the absence of /file that the kernel's lookup before a create
+ *        leaves, on a cache whose stopped clock lets only the create end it
+ *
+ * @param[in,out] fake  the started fake server
+ */
+static void lookup_found_no_file(struct afp_fake_server *fake)
+{
+    walk_now = 1000;
+    fake->volume.cache.clock = walk_clock;
+    dir_cache_insert_negative(&fake->volume, AFP_ROOT_DID, "file",
+                              dir_cache_changes(&fake->volume));
+}
+
+/*! A create of /file on a thread of its own, and its result. */
+struct create_call {
+    struct afp_volume *volume;
+    mode_t mode;
+    int flags;
+    struct afp_file_info *fp;
+    int result;
+};
+
+/*!
+ * @brief Create and open /file, as a create's thread does
+ *
+ * @param[in,out] arg  the create, whose fp and result receive the call's
+ * @returns NULL
+ */
+static void *create_file(void *arg)
+{
+    struct create_call *c = arg;
+    c->result = ml_create(c->volume, "/file", c->mode, c->flags, &c->fp);
+    return NULL;
+}
+
+/*!
+ * @brief Run a create on its thread while the server sets a request aside,
+ *        until a request of the command named arrives
+ *
+ * @param[in,out] fake     the started fake server, with its hold set
+ * @param[in,out] create   the create
+ * @param[in]     command  the command whose request is to arrive meanwhile
+ * @returns 0, or -1 when the thread, the hold or the request fails
+ */
+static int create_beside_held(struct afp_fake_server *fake,
+                              struct create_call *create, uint8_t command)
+{
+    pthread_t thread;
+    int ret = 0;
+
+    if (pthread_create(&thread, NULL, create_file, create) != 0) {
+        return -1;
+    }
+
+    if (afp_fake_server_wait_held(fake) != 0
+            || !afp_fake_server_count_becomes(fake, command, 1)) {
+        ret = -1;
+    }
+
+    afp_fake_server_release(fake);
+    pthread_join(thread, NULL);
+    return ret;
+}
+
+/*!
+ * @brief A create's open goes out before the create is answered, from AFP
+ *        3.0 on, and nothing else with them
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_sends_its_open_with_it(void)
+{
+    static struct afp_versions afp30 = { "AFP3.0", 30 };
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpCreateFile;
+    fake.hold_aside = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->using_version = &afp30;
+
+    if (create_beside_held(&fake, &create, afpOpenFork) != 0) {
+        ret = 2;
+    } else if (create.result != 0 || !create.fp->created) {
+        ret = 3;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && (fake.ncommands != 3 || fake.commands[1] != afpOpenFork
+                     || fake.commands[2] != afpCloseFork)) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A file the create made is not truncated
+ *
+ * An open with O_CREAT and O_TRUNC of a free name sends no FPSetForkParms,
+ * as the new file is empty.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_file_is_not_truncated(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    memset(&fake, 0, sizeof(fake));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create(&fake.volume, "/file", 0644, O_WRONLY | O_CREAT | O_TRUNC,
+                  &fp) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+    return afp_fake_server_received(&fake, afpSetForkParms) == 0 ? 0 : 3;
+}
+
+/*!
+ * @brief The open sent with a create asks the server for what an open sent
+ *        alone asks
+ *
+ * Both open the data fork; Netatalk is asked for its length, and a server
+ * that copies files for the node ID.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_flight_open_asks_as_any_open(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    unsigned char asked[2][3] = { { 0, 0, 0 }, { 0, 0, 0 } };
+    const uint16_t both = htons(kFPExtDataForkLenBit | kFPNodeIDBit);
+    unsigned int opens = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    fake.server->flags |= kSupportsCopyfile;
+
+    if (ml_create(&fake.volume, "/made", 0644, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    } else {
+        close_record(&fake.volume, fp);
+        fp = NULL;
+
+        if (ml_open(&fake.volume, "/there", O_RDWR, &fp) != 0) {
+            ret = 3;
+        }
+
+        close_record(&fake.volume, fp);
+    }
+
+    afp_fake_server_stop(&fake);
+
+    /* The bitmap follows the command, the fork's type and the two IDs. */
+    for (unsigned int i = 0; i < fake.ncommands && opens < 2; i++) {
+        if (fake.commands[i] == afpOpenFork) {
+            asked[opens][0] = fake.requests[i][1];
+            memcpy(asked[opens++] + 1, fake.requests[i] + 8, 2);
+        }
+    }
+
+    /* Both name the data fork and ask for its length and its node ID. */
+    if (ret == 0 && (opens != 2 || memcmp(asked[0], asked[1], 3) != 0
+                     || asked[0][0] != AFP_FORKTYPE_DATA
+                     || memcmp(asked[0] + 1, &both, sizeof(both)) != 0)) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A create of an AppleDouble pseudo-file opens it and creates nothing
+ *
+ * The pseudo-file comes with its file: an exclusive create of a resource
+ * fork's name sends the open of that fork and no FPCreateFile.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_pseudo_file_create_opens_it(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    unsigned int i;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_create(&fake.volume, "/.AppleDouble/file", 0644,
+                   O_RDWR | O_CREAT | O_EXCL, &fp);
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0) {
+        return 2;
+    }
+
+    for (i = 0; i < fake.ncommands && fake.commands[i] != afpOpenFork; i++);
+
+    return afp_fake_server_received(&fake, afpCreateFile) == 0
+           && i < fake.ncommands
+           && fake.requests[i][1] == AFP_FORKTYPE_RESOURCE ? 0 : 3;
+}
+
+/*!
+ * @brief A create of the server icon is refused before any open
+ *
+ * The icon opens for reading, so the refusal is the create's own.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_of_the_server_icon_is_refused(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_create(&fake.volume, "/.servericon", 0644, O_RDONLY | O_CREAT,
+                   &fp);
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EPERM) {
+        return 2;
+    }
+
+    return afp_fake_server_received(&fake, afpOpenFork) == 0 ? 0 : 3;
+}
+
+/*!
+ * @brief The stat after a create takes the record of the read sent with the
+ *        mode's set
+ *
+ * The read asks for what a lookup asks for. A read without a node ID or cut
+ * behind it, and a volume without UNIX privileges, leave the stat to ask.
+ *
+ * @param[in] privileges  whether the volume has UNIX privileges
+ * @param[in] lacking     1 for a read without a node ID, 2 for one that ends
+ *                        behind its node ID, 0 for a whole one
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_stat_after_a_create(int privileges, int lacking)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    /* A mount's mode carries the type; a cut read would seem to show 0000. */
+    const mode_t mode = S_IFREG | (lacking == 2 ? 0 : 0600);
+    unsigned int reads;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = privileges
+                              ? VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX : 0;
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.params_no_id = lacking == 1;
+    fake.params_cut = lacking == 2;
+    fake.echo_ids = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    lookup_found_no_file(&fake);
+
+    if (ml_create(&fake.volume, "/file", mode, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    } else {
+        reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+        if (ml_getattr(&fake.volume, "/file", &st) != 0
+                || !S_ISREG(st.st_mode)) {
+            ret = 3;
+        } else if (afp_fake_server_count(&fake, afpGetFileDirParms)
+                   != reads + (privileges && !lacking ? 0U : 1U)) {
+            ret = 4;
+        } else if (privileges && (st.st_mode & 07777) != (mode & 07777)) {
+            ret = 5;
+        } else if (ml_getattr(&fake.volume, "/other", &st) != 0) {
+            ret = 6;
+        }
+
+        close_record(&fake.volume, fp);
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && privileges
+            && (fake.ncommands < 4 || fake.commands[2] != afpSetFileDirParms
+                || fake.commands[3] != afpGetFileDirParms)) {
+        ret = 7;
+    } else if (ret == 0 && privileges) {
+        unsigned int last = fake.ncommands;
+
+        while (last > 4 && fake.commands[last - 1] != afpGetFileDirParms) {
+            last--;
+        }
+
+        /* The two bitmaps follow the command, a pad and the two IDs. */
+        if (last <= 4 || memcmp(fake.requests[3] + 8,
+                                fake.requests[last - 1] + 8, 4) != 0) {
+            ret = 8;
+        }
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A created mode the server refuses is sent once, and the file
+ *        opens with the server's mode
+ *
+ * The read sent with the set shows the server's mode, not the one asked
+ * for, and keeps no record: the stat after asks the server.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_created_mode_keeps_no_record(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    unsigned int reads;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.refuse_privs = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+
+    if (ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    } else {
+        reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+        if (afp_fake_server_count(&fake, afpSetFileDirParms) != 1) {
+            ret = 3;
+        } else if (ml_getattr(&fake.volume, "/file", &st) != 0
+                   || (st.st_mode & 07777) != 0644
+                   || afp_fake_server_count(&fake, afpGetFileDirParms)
+                   != reads + 1) {
+            ret = 4;
+        }
+
+        close_record(&fake.volume, fp);
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A created mode whose read the server refuses sends the set and the
+ *        read once
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_mode_read_goes_once(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.refuse = afpGetFileDirParms;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+
+    if (ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    } else if (afp_fake_server_count(&fake, afpSetFileDirParms) != 1) {
+        ret = 3;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && afp_fake_server_received(&fake, afpGetFileDirParms) != 1) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A read the server answers before the mode's set keeps no record
+ *
+ * The server sets the set aside and answers the read behind it with the
+ * create's mode, not the one asked for: the stat after asks the server.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_read_before_the_set_keeps_no_record(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0600, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    struct stat st;
+    unsigned int reads;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.hold = afpSetFileDirParms;
+    fake.hold_aside = 1;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.echo_ids = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+
+    if (create_beside_held(&fake, &create, afpGetFileDirParms) != 0) {
+        ret = 2;
+    } else if (create.result != 0) {
+        ret = 3;
+    } else {
+        reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+        if (ml_getattr(&fake.volume, "/file", &st) != 0
+                || afp_fake_server_count(&fake, afpGetFileDirParms)
+                != reads + 1 || (st.st_mode & 07777) != 0600) {
+            ret = 4;
+        }
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A created mode's read that a removal, a change or another reply
+ *        overtook is not stored, and the file's other name is forgotten
+ *
+ * The server holds the set and its read while the change comes; the stat
+ * after asks the server.
+ *
+ * @param[in] how  0 a removal in the folder, 4 one in another, 1 a change at
+ *                 the name, 2 or 3 a reply stored before or after the read
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_overtaken_mode_read_is_not_stored(int how)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0600, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    struct afp_dirent before;
+    struct stat st;
+    pthread_t thread;
+    unsigned int reads;
+    uint64_t later = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.hold = afpSetFileDirParms;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.echo_ids = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    /* The cache's clock stands still, so no record lapses with time. */
+    walk_now = 1000;
+    fake.volume.cache.clock = walk_clock;
+    /* The file as the server shows it before the set, by its node ID. */
+    memset(&before, 0, sizeof(before));
+    before.cnid = 1;
+    before.valid = kFPNodeIDBit | kFPUnixPrivsBit;
+    before.unixprivs.permissions = S_IFREG | 0644;
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "FILE", &before,
+                     dir_cache_changes(&fake.volume));
+
+    if (!(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "FILE", &before)
+            & DIR_CACHE_STAT)) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (how == 4) {
+        /* The same node ID under a name of another folder. */
+        dir_cache_upsert(&fake.volume, AFP_ROOT_DID + 15, "link", &before,
+                         dir_cache_changes(&fake.volume));
+    }
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 4;
+    }
+
+    /* A lookup numbered after the set's read, answered before the set. */
+    later = dir_cache_changes(&fake.volume);
+
+    if (how == 0) {
+        dir_cache_remove(&fake.volume, AFP_ROOT_DID, "elsewhere");
+    } else if (how == 4) {
+        dir_cache_remove(&fake.volume, AFP_ROOT_DID + 15, "link");
+    } else if (how == 1) {
+        dir_cache_invalidate(&fake.volume, AFP_ROOT_DID, "file", 0);
+    } else if (how == 2) {
+        dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "file", &before, later);
+
+        if (ret == 0 && !(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file",
+                                           &before) & DIR_CACHE_STAT)) {
+            ret = 5;
+        }
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (how == 3) {
+        dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "file", &before, later);
+    }
+
+    if (ret == 0 && create.result != 0) {
+        ret = 6;
+    } else if (ret == 0) {
+        reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+        if (ml_getattr(&fake.volume, "/file", &st) != 0
+                || afp_fake_server_count(&fake, afpGetFileDirParms)
+                != reads + 1 || (st.st_mode & 07777) != 0600) {
+            ret = 7;
+        } else if (dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "FILE",
+                                    &before) & DIR_CACHE_STAT) {
+            ret = 8;
+        }
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A created mode's set forgets the parameters the cache holds for
+ *        the file under another name
+ *
+ * The read's node ID finds the other name, whether the read is kept or not.
+ *
+ * @param[in] kept  whether the set's read shows the mode asked for
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_mode_forgets_the_other_names(int kept)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent other;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&other, 0, sizeof(other));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.echo_ids = kept ? 1 : 0;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    /* The cache's clock stands still, so no record lapses with time. */
+    walk_now = 1000;
+    fake.volume.cache.clock = walk_clock;
+    /* The node ID the server gives the file, under a name of another case. */
+    other.cnid = 1;
+    other.valid = kFPNodeIDBit | kFPUnixPrivsBit;
+    other.unixprivs.permissions = S_IFREG | 0644;
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "FILE", &other,
+                     dir_cache_changes(&fake.volume));
+
+    if (!(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "FILE", &other)
+            & DIR_CACHE_STAT)) {
+        ret = 2;
+    } else if (ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp)
+               != 0) {
+        ret = 3;
+    } else if (dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "FILE", &other)
+               & DIR_CACHE_STAT) {
+        ret = 4;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief An open sent with its create that finds no file goes again
+ *
+ * The first open finds no file, as one carried out before its create does;
+ * the second opens the file made or found.
+ *
+ * @param[in] found  whether the create finds a file at the name
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_open_finding_no_file_goes_again(int found)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.opens_missing = 1;
+    fake.name_taken = found ? 1 : 0;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create(&fake.volume, "/a", 0644, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && (afp_fake_server_received(&fake, afpCreateFile) != 1
+                     || afp_fake_server_received(&fake, afpOpenFork) != 2
+                     || afp_fake_server_received(&fake, afpDelete) != 0)) {
+        ret = 3;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A create on a mount that denies a second writer sends its open
+ *        only behind the create's answer
+ *
+ * An exclusive create of a name taken, or a create the server refuses,
+ * opens nothing and ends the name's cached absence.
+ *
+ * @param[in] exclusive  whether the create is exclusive
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_deny_write_create_keeps_its_requests(int exclusive)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent e;
+    int absent;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    fake.name_taken = exclusive ? 1 : 0;
+    fake.refuse = exclusive ? 0 : afpCreateFile;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    lookup_found_no_file(&fake);
+    rc = ml_create(&fake.volume, "/file", 0644,
+                   O_RDWR | O_CREAT | (exclusive ? O_EXCL : 0), &fp);
+    absent = dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+             & DIR_CACHE_NEGATIVE;
+    afp_fake_server_stop(&fake);
+
+    if (rc != (exclusive ? -EEXIST : -EACCES)) {
+        return 2;
+    }
+
+    if (fake.ncommands != 1) {
+        return 3;
+    }
+
+    return absent ? 4 : 0;
+}
+
+/*!
+ * @brief A create the server refuses closes the fork its open opened before
+ *        it lets go of the volume's open lock
+ *
+ * The server holds the close's answer: the lock is still read-held. Once the
+ * create is back the lock is free.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_create_closes_under_the_open_lock(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    pthread_t thread;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.refuse = afpCreateFile;
+    fake.hold = afpCloseFork;
+    fake.inspect = afpCloseFork;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else if (pthread_rwlock_trywrlock(&fake.volume.open_lock) == 0) {
+        pthread_rwlock_unlock(&fake.volume.open_lock);
+        ret = 4;
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    /* The create has let the lock go: a rename can take it. */
+    if (ret == 0) {
+        if (pthread_rwlock_trywrlock(&fake.volume.open_lock) != 0) {
+            ret = 5;
+        } else {
+            pthread_rwlock_unlock(&fake.volume.open_lock);
+        }
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && create.result != -EACCES) {
+        ret = 6;
+    } else if (ret == 0 && (fake.ncommands != 3
+                            || fake.commands[2] != afpCloseFork
+                            || fake.forks_open != 0 || fake.inspected)) {
+        ret = 7;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief The open behind a create on a mount that denies a second writer
+ *        opens the file, and the create ends the name's absence
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_deny_write_create_opens_its_file(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent e;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_DENY_WRITE;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    lookup_found_no_file(&fake);
+
+    if (ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT | O_EXCL,
+                  &fp) != 0) {
+        ret = 2;
+    } else if (dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+               & DIR_CACHE_NEGATIVE) {
+        ret = 3;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && (fake.ncommands != 3 || fake.commands[0] != afpCreateFile
+                     || fake.commands[1] != afpOpenFork)) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Whether a request of a command names a folder and a file
+ *
+ * @param[in] fake     the fake server, stopped
+ * @param[in] command  FPCreateFile, FPOpenFork, FPSetFileDirParms or
+ *                     FPGetFileDirParms
+ * @param[in] nth      which of the command's requests, from 0
+ * @param[in] did      the folder's directory ID
+ * @param[in] name     the file's name
+ * @returns 1 when that request carries did in bytes 4 to 7 and name as its
+ *          path, by its length; 0 otherwise, and for a request not received
+ */
+static int request_names(const struct afp_fake_server *fake, uint8_t command,
+                         unsigned int nth, uint32_t did, const char *name)
+{
+    /* The path follows the IDs, behind one word more in a set and two in
+     * an open and a read. */
+    const size_t at = command == afpCreateFile ? 8
+                      : command == afpSetFileDirParms ? 10 : 12;
+    const uint32_t wire = htonl(did);
+    const uint16_t length = htons((uint16_t) strlen(name));
+    unsigned int seen = 0;
+
+    for (unsigned int i = 0; i < fake->ncommands && i < 64; i++) {
+        const unsigned char *request = fake->requests[i];
+
+        if (fake->commands[i] != command) {
+            continue;
+        }
+
+        if (seen < nth) {
+            seen++;
+            continue;
+        }
+
+        /* A UTF-8 path: its type, a hint of four bytes, a length of two. */
+        return memcmp(request + 4, &wire, sizeof(wire)) == 0
+               && request[at] == kFPUTF8Name
+               && memcmp(request + at + 5, &length, sizeof(length)) == 0
+               && memcmp(request + at + 7, name, strlen(name)) == 0;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief A create forgets the parameters of its folder, whose date and
+ *        entries change, unless it finds a file there
+ *
+ * The create, its open, and the mode's set and its read each name the file
+ * by that folder's ID.
+ *
+ * @param[in] how  1 for a name taken, 2 for a mount that denies a second
+ *                 writer, 3 for a volume with UNIX privileges, 0 for none
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_forgets_its_folder(int how)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    unsigned int reads;
+    uint32_t folder = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = how == 2 ? VOLUME_EXTRA_FLAGS_DENY_WRITE
+                              : how == 3 ? VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX
+                              : 0;
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.cnid_by_name = 1;
+    fake.params_dirs = 1;
+    fake.name_taken = how == 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    /* Netatalk keeps ids of -1, so its set goes without a read before it. */
+    if (how == 3) {
+        identify_as(&fake, "Netatalk4.2.3");
+    }
+
+    if (ml_getattr(&fake.volume, "/dir", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        ret = 2;
+    } else if (ml_create(&fake.volume, "/dir/file", 0644, O_RDWR | O_CREAT,
+                         &fp) != 0) {
+        ret = 3;
+    } else {
+        folder = (uint32_t) st.st_ino;
+        reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+        if (ml_getattr(&fake.volume, "/dir", &st) != 0
+                || afp_fake_server_count(&fake, afpGetFileDirParms)
+                != reads + (how != 1)) {
+            ret = 4;
+        }
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && (afp_fake_server_received(&fake, afpCreateFile) != 1
+                     || afp_fake_server_received(&fake, afpOpenFork) != 1
+                     || !request_names(&fake, afpCreateFile, 0, folder, "file")
+                     || !request_names(&fake, afpOpenFork, 0, folder,
+                                       "file"))) {
+        ret = 5;
+    }
+
+    /* The first FPGetFileDirParms is the folder's stat, the second the read
+     * sent with the set. */
+    if (ret == 0 && how == 3
+            && (!request_names(&fake, afpSetFileDirParms, 0, folder, "file")
+                || !request_names(&fake, afpGetFileDirParms, 1, folder,
+                                  "file"))) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A created file's fork is on the volume's list, counted as a writer
+ *        while it is open
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_fork_is_listed(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    unsigned int writers;
+    int listed;
+    memset(&fake, 0, sizeof(fake));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT, &fp) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    pthread_mutex_lock(&fake.volume.open_forks_mutex);
+    listed = fake.volume.open_forks == fp;
+    pthread_mutex_unlock(&fake.volume.open_forks_mutex);
+    writers = __atomic_load_n(&fake.volume.writable_forks, __ATOMIC_RELAXED);
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (!listed) {
+        return 3;
+    } else if (writers != 1) {
+        return 4;
+    }
+
+    return __atomic_load_n(&fake.volume.writable_forks, __ATOMIC_RELAXED) == 0
+           ? 0 : 5;
+}
+
+/*!
+ * @brief An open a deny conflict refuses, or one left unanswered, leaves the
+ *        file, with the mode asked for where its create made it
+ *
+ * Another client holds the file open, or the server may still open the fork;
+ * either way the open goes once.
+ *
+ * @param[in] taken       whether the create finds a file at the name
+ * @param[in] unanswered  1 for an open left unanswered, 0 for a deny conflict
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_failed_open_keeps_the_file(int taken, int unanswered)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.name_taken = taken ? 1 : 0;
+
+    if (unanswered) {
+        fake.hold = afpOpenFork;
+        fake.hold_aside = 1;
+    } else {
+        fake.refuse = afpOpenFork;
+        fake.refusal = kFPDenyConflict;
+    }
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    fake.server->dsi_default_timeout = 1;
+    rc = ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp);
+    afp_fake_server_release(&fake);
+    afp_fake_server_stop(&fake);
+
+    if (rc != (unanswered ? -ETIMEDOUT : -EBUSY)) {
+        return 2;
+    }
+
+    if (afp_fake_server_received(&fake, afpDelete) != 0) {
+        return 3;
+    }
+
+    if (afp_fake_server_received(&fake, afpOpenFork) != 1) {
+        return 4;
+    }
+
+    if (taken) {
+        return afp_fake_server_received(&fake, afpSetFileDirParms) == 0
+               ? 0 : 5;
+    }
+
+    return afp_fake_server_received(&fake, afpSetFileDirParms) == 1
+           && fake.set_mode == 0600 ? 0 : 6;
+}
+
+/*!
+ * @brief An open the replay cache has no place for beside its create goes
+ *        once, behind the create's answer
+ *
+ * The thread's own FPZzzzz and the create fill the cache. Such an open that
+ * finds no file does not go again.
+ *
+ * @param[in] missing  whether the open finds no file
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_full_replay_cache_keeps_the_open_out(int missing)
+{
+    struct afp_fake_server fake;
+    struct other_apart own;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&own, 0, sizeof(own));
+    fake.opens_missing = (uint8_t) missing;
+    fake.hold = afpZzzzz;
+    fake.hold_full = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->supports_replay_cache = 1;
+    fake.server->replay_cache_size = 2;
+    own.server = fake.server;
+    own.result = 1;
+    send_zzzzz_apart(&own);
+
+    if (own.result != 0) {
+        ret = 2;
+    } else if (ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT, &fp)
+               != (missing ? -ENOENT : 0)) {
+        ret = 3;
+    } else if (fake.server->stats.replay_cache_full != 1
+               || afp_fake_server_count(&fake, afpOpenFork) != 1) {
+        ret = 4;
+    } else if (!missing && !fp->created) {
+        ret = 5;
+    }
+
+    close_record(&fake.volume, fp);
+
+    if (own.result == 0 && afpc_dsi_wait(fake.server, &own.request) != 0
+            && ret == 0) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create or a created mode the replay cache has no place for is
+ *        sent waited for
+ *
+ * The thread's own FPZzzzz fills the cache. A create sent so is a soft one,
+ * its open behind its answer; a set sent so goes without its read.
+ *
+ * @param[in] mode  0 for a create, 1 for a file's mode, 2 for a create while
+ *                  the FPZzzzz stays unanswered, 3 for room for the set alone
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_full_replay_cache_sends_waited_for(int mode)
+{
+    struct afp_fake_server fake;
+    struct other_apart own;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&own, 0, sizeof(own));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.hold = afpZzzzz;
+    fake.hold_full = mode != 2;
+    fake.hold_aside = mode == 2;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    fake.server->supports_replay_cache = 1;
+    fake.server->replay_cache_size = mode == 3 ? 2 : 1;
+    own.server = fake.server;
+    own.result = 1;
+    send_zzzzz_apart(&own);
+
+    if (own.result != 0) {
+        ret = 2;
+    } else if (mode == 1 || mode == 3) {
+        ml_set_created_mode(&fake.volume, "/file", 0600);
+    } else if (ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp)
+               != 0) {
+        ret = 3;
+    }
+
+    close_record(&fake.volume, fp);
+
+    /* After a create the set's read finds the cache full while the set, the
+     * one request it holds, has no answer yet. */
+    if (ret == 0 && (mode == 0 ? fake.server->stats.replay_cache_full < 1
+                     : fake.server->stats.replay_cache_full
+                     != (mode == 2 ? 2U : 1U))) {
+        ret = 4;
+    }
+
+    afp_fake_server_release(&fake);
+
+    if (own.result == 0 && afpc_dsi_wait(fake.server, &own.request) != 0
+            && ret == 0) {
+        ret = 5;
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0
+            && (afp_fake_server_received(&fake, afpCreateFile)
+                != (mode == 0 || mode == 2)
+                || afp_fake_server_received(&fake, afpSetFileDirParms) != 1
+                || fake.set_mode != 0600)) {
+        ret = 6;
+    }
+
+    if (ret == 0 && mode >= 1
+            && (afp_fake_server_received(&fake, afpOpenFork) != (mode == 2)
+                || afp_fake_server_received(&fake, afpGetFileDirParms) != 0)) {
+        ret = 7;
+    }
+
+    /* The create sent waited for is a soft one, as the flight's is. */
+    for (unsigned int i = 0; ret == 0 && i < fake.ncommands; i++) {
+        if (fake.commands[i] == afpCreateFile
+                && (fake.requests[i][1] & kFPHardCreate)) {
+            ret = 8;
+        }
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief An open that finds no file its create made fails, and neither a
+ *        mode nor a removal follows it
+ *
+ * An open sent with its create goes again once; one behind the create's
+ * answer, as on a thread that denies a second writer, does not.
+ *
+ * @param[in] behind  whether the open goes behind the create's answer
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_open_finding_no_file_fails(int behind)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.opens_missing = 2;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    ll_set_thread_deny_write(behind);
+    rc = ml_create(&fake.volume, "/a", 0644, O_RDWR | O_CREAT, &fp);
+    ll_set_thread_deny_write(0);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -ENOENT) {
+        return 2;
+    }
+
+    /* Nothing of this create's holds the name: no FPDelete goes. */
+    if (afp_fake_server_received(&fake, afpOpenFork) != (behind ? 1U : 2U)
+            || afp_fake_server_received(&fake, afpDelete) != 0) {
+        return 3;
+    }
+
+    /* Nor does the mode, to whatever holds the name by then. */
+    return afp_fake_server_received(&fake, afpSetFileDirParms) == 0 ? 0 : 4;
+}
+
+/*!
+ * @brief A create that finds a file at the name opens it once, and gives it
+ *        no mode
+ *
+ * The fork the flight's open opened is the descriptor's: no second open
+ * goes, and one close.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_of_a_file_there_sets_no_mode(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.name_taken = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+
+    if (ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp) != 0) {
+        ret = 2;
+    }
+
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    /* The create, its open, and the close of that one fork: no set. */
+    if (ret == 0 && (fake.ncommands != 3 || fake.commands[0] != afpCreateFile
+                     || fake.commands[1] != afpOpenFork
+                     || fake.commands[2] != afpCloseFork)) {
+        ret = 3;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A created directory's mode goes without a read
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_directory_mode_has_no_read(void)
+{
+    struct afp_fake_server fake;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    rc = ml_mkdir(&fake.volume, "/dir", 0750);
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0) {
+        return 2;
+    }
+
+    return fake.ncommands == 2 && fake.commands[0] == afpCreateDir
+           && fake.commands[1] == afpSetFileDirParms
+           && fake.set_mode == 0750 ? 0 : 3;
+}
+
+/*!
+ * @brief A create on an AFP 2 session sends its open only behind the
+ *        create's answer
+ *
+ * Nothing follows a create the server refuses; the read of the fork's
+ * length and the open follow one it answers.
+ *
+ * @param[in] refused  whether the server refuses the create
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_afp2_create_keeps_its_requests(int refused)
+{
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.refuse = refused ? afpCreateFile : 0;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->using_version = &afp22;
+    rc = ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT, &fp);
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != (refused ? -EACCES : 0)) {
+        return 2;
+    }
+
+    if (refused) {
+        return fake.ncommands == 1 ? 0 : 3;
+    }
+
+    return fake.ncommands >= 3 && fake.commands[0] == afpCreateFile
+           && fake.commands[1] == afpGetFileDirParms
+           && fake.commands[2] == afpOpenFork ? 0 : 4;
+}
+
+/*!
+ * @brief A create of a file's resource fork sends the open of that fork
+ *        only behind the create's answer
+ *
+ * Nothing follows a create the server refuses, and the open of the
+ * resource fork follows one it answers.
+ *
+ * @param[in] refused  whether the server refuses the create
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_resource_create_keeps_its_requests(int refused)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    unsigned int i;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+    fake.refuse = refused ? afpCreateFile : 0;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_open(&fake.volume, "/.AppleDouble/file", O_RDWR | O_CREAT, &fp);
+    close_record(&fake.volume, fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != (refused ? -EACCES : 0)) {
+        return 2;
+    }
+
+    for (i = 0; i < fake.ncommands && fake.commands[i] != afpCreateFile; i++);
+
+    if (refused) {
+        return i + 1 == fake.ncommands ? 0 : 3;
+    }
+
+    return i + 1 < fake.ncommands && fake.commands[i + 1] == afpOpenFork
+           && fake.requests[i + 1][1] == AFP_FORKTYPE_RESOURCE ? 0 : 4;
+}
+
+/*!
+ * @brief An exclusive create of a name taken ends the absence the cache
+ *        holds of it
+ *
+ * The stat after asks the server, and finds the file.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_failed_create_ends_a_cached_absence(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.name_taken = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    lookup_found_no_file(&fake);
+
+    if (ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT | O_EXCL,
+                  &fp) != -EEXIST) {
+        ret = 2;
+    } else if (ml_getattr(&fake.volume, "/file", &st) != 0
+               || afp_fake_server_count(&fake, afpGetFileDirParms) != 1) {
+        ret = 3;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create whose open the server refuses fails, and closes and
+ *        removes nothing
+ *
+ * The name holds a file and the open is refused, or the server refuses the
+ * create and the open finds no file: the two requests are all it sends.
+ *
+ * @param[in] taken  1 for a name taken, 0 for a create refused
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_open_of_a_create_sends_no_more(int taken)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.name_taken = taken ? 1 : 0;
+    fake.refuse = taken ? afpOpenFork : afpCreateFile;
+    fake.opens_missing = !taken;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT, &fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EACCES) {
+        return 2;
+    }
+
+    return fake.ncommands == 2
+           && afp_fake_server_received(&fake, afpDelete) == 0 ? 0 : 3;
+}
+
+/*!
+ * @brief An open that finds a folder where its create made a file sets no
+ *        mode and removes nothing
+ *
+ * Another client put the folder there, which FPDelete would remove.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_open_of_a_folder_changes_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.refuse = afpOpenFork;
+    fake.refusal = kFPObjectTypeErr;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    rc = ml_create(&fake.volume, "/file", 0644, O_RDWR | O_CREAT, &fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EISDIR) {
+        return 2;
+    }
+
+    if (afp_fake_server_received(&fake, afpDelete) != 0) {
+        return 3;
+    }
+
+    /* The folder keeps its mode. */
+    return afp_fake_server_received(&fake, afpSetFileDirParms) == 0 ? 0 : 4;
+}
+
+/*!
+ * @brief A create left unanswered closes the fork its open opened, and
+ *        forgets the name
+ *
+ * The server answers the open and not the create: the fork closes unlisted,
+ * and the name's absence goes, as the server may yet make the file.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_unanswered_create_closes_its_open(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent e;
+    unsigned int absent;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.hold = afpCreateFile;
+    fake.hold_aside = 1;
+    fake.inspect = afpCloseFork;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Netatalk4.2.3");
+    fake.server->dsi_default_timeout = 1;
+    lookup_found_no_file(&fake);
+    rc = ml_create(&fake.volume, "/file", 0600, O_RDWR | O_CREAT, &fp);
+    absent = dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+             & DIR_CACHE_NEGATIVE;
+    afp_fake_server_release(&fake);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EIO) {
+        return 2;
+    }
+
+    if (absent) {
+        return 3;
+    }
+
+    return fake.ncommands == 3 && fake.commands[2] == afpCloseFork
+           && fake.forks_open == 0 && !fake.inspected
+           && afp_fake_server_received(&fake, afpDelete) == 0
+           && afp_fake_server_received(&fake, afpSetFileDirParms) == 0
+           ? 0 : 4;
+}
+
+/*!
+ * @brief A create holds the volume's open lock while its answers are out,
+ *        and until its fork is listed
+ *
+ * Held to read, the lock keeps renames out and lets other opens through; the
+ * create ends the name's absence before its fork waits for the list.
+ *
+ * @param[in] taken  whether a file holds the name
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_holds_the_open_lock(int taken)
+{
+    const struct timespec step = { 0, 5 * 1000 * 1000 };
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    struct afp_dirent e;
+    pthread_t thread;
+    int absent = 1;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.name_taken = taken ? 1 : 0;
+    fake.hold = afpCreateFile;
+    fake.hold_aside = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    lookup_found_no_file(&fake);
+
+    if (!(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+            & DIR_CACHE_NEGATIVE)) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0
+            || !afp_fake_server_count_becomes(&fake, afpOpenFork, 1)) {
+        ret = 4;
+    } else if (pthread_rwlock_trywrlock(&fake.volume.open_lock) == 0) {
+        pthread_rwlock_unlock(&fake.volume.open_lock);
+        ret = 5;
+    } else if (pthread_rwlock_tryrdlock(&fake.volume.open_lock) != 0) {
+        /* Held to read: another open of the volume need not wait. */
+        ret = 6;
+    } else {
+        pthread_rwlock_unlock(&fake.volume.open_lock);
+    }
+
+    pthread_mutex_lock(&fake.volume.open_forks_mutex);
+    afp_fake_server_release(&fake);
+
+    for (int waited = 0; absent && waited <= 2000; waited += 5) {
+        absent = (dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+                  & DIR_CACHE_NEGATIVE) != 0;
+
+        if (absent) {
+            nanosleep(&step, NULL);
+        }
+    }
+
+    if (ret == 0 && absent) {
+        ret = 7;
+    }
+
+    /* The create's thread goes on to the list's mutex, which the case
+     * holds: the lock stays held meanwhile. */
+    for (int waited = 0; ret == 0 && waited < 250; waited += 5) {
+        if (pthread_rwlock_trywrlock(&fake.volume.open_lock) == 0) {
+            pthread_rwlock_unlock(&fake.volume.open_lock);
+            ret = 8;
+        } else {
+            nanosleep(&step, NULL);
+        }
+    }
+
+    pthread_mutex_unlock(&fake.volume.open_forks_mutex);
+    pthread_join(thread, NULL);
+
+    /* The create has let the lock go: a rename can take it. */
+    if (ret == 0) {
+        if (pthread_rwlock_trywrlock(&fake.volume.open_lock) != 0) {
+            ret = 9;
+        } else {
+            pthread_rwlock_unlock(&fake.volume.open_lock);
+        }
+    }
+
+    if (ret == 0 && create.result != 0) {
+        ret = 10;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create that keeps its requests does not hold the volume's open
+ *        lock while its answer is out
+ *
+ * On a mount that denies a second writer the create goes alone, and a rename
+ * need not wait for its answer.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_kept_create_holds_no_lock(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    pthread_t thread;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    fake.hold = afpCreateFile;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else if (pthread_rwlock_trywrlock(&fake.volume.open_lock) != 0) {
+        ret = 4;
+    } else {
+        pthread_rwlock_unlock(&fake.volume.open_lock);
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && create.result != 0) {
+        ret = 5;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create that finds a file ends the absence a lookup stored while
+ *        the create was out
+ *
+ * A lookup sent after the create, answered before another client made the
+ * file, stores the absence; the stat after the create finds the file.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_found_file_ends_a_later_absence(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    struct afp_dirent e;
+    struct stat st;
+    pthread_t thread;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.mapping = AFP_MAPPING_LOGINIDS;
+    fake.file_params = 1;
+    fake.params_cnid = 1;
+    fake.name_taken = 1;
+    fake.hold = afpCreateFile;
+    fake.hold_aside = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    /* The cache's clock stands still: only the create ends the absence. */
+    walk_now = 1000;
+    fake.volume.cache.clock = walk_clock;
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    }
+
+    dir_cache_insert_negative(&fake.volume, AFP_ROOT_DID, "file",
+                              dir_cache_changes(&fake.volume));
+
+    if (ret == 0 && !(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "file", &e)
+                      & DIR_CACHE_NEGATIVE)) {
+        ret = 4;
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (create.result != 0
+                     || ml_getattr(&fake.volume, "/file", &st) != 0)) {
+        ret = 5;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create's open that a deny conflict refuses is tried again where
+ *        the mount's own writer of the file was open before the create
+ *
+ * The writer's close is answered while the create's open is out: the open is
+ * refused, and the second try opens the file.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_open_tries_again_after_a_writer(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDWR | O_CREAT,
+        .result = 1
+    };
+    struct afp_file_info *writer = NULL;
+    pthread_t thread;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    fake.name_taken = 1;
+    fake.hold = afpOpenFork;
+    fake.hold_aside = 1;
+    fake.hold_skip = 1;
+    fake.refuse = afpOpenFork;
+    fake.refuse_skip = 1;
+    fake.refusal = kFPDenyConflict;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_open(&fake.volume, "/file", O_RDWR, &writer) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (pthread_create(&thread, NULL, create_file, &create) != 0) {
+        ret = 3;
+    } else {
+        if (afp_fake_server_wait_held(&fake) != 0) {
+            ret = 4;
+        }
+
+        close_record(&fake.volume, writer);
+        writer = NULL;
+        afp_fake_server_release(&fake);
+        pthread_join(thread, NULL);
+    }
+
+    close_record(&fake.volume, writer);
+
+    if (ret == 0 && create.result != 0) {
+        ret = 5;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && afp_fake_server_received(&fake, afpOpenFork) != 3) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A create opened read-only on a mount that denies a second writer
+ *        sends its open with it
+ *
+ * A read-only open denies no writer.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_read_only_create_on_a_deny_write_mount(void)
+{
+    struct afp_fake_server fake;
+    struct create_call create = {
+        .volume = &fake.volume, .mode = 0644, .flags = O_RDONLY | O_CREAT,
+        .result = 1
+    };
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    fake.hold = afpCreateFile;
+    fake.hold_aside = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (create_beside_held(&fake, &create, afpOpenFork) != 0) {
+        ret = 2;
+    } else if (create.result != 0) {
+        ret = 3;
+    }
+
+    close_record(&fake.volume, create.fp);
+    afp_fake_server_stop(&fake);
+
+    /* The open asks to read, and denies nothing. */
+    if (ret == 0
+            && afp_fake_server_open_access(&fake) != AFP_OPENFORK_ALLOWREAD) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
  * @brief Check the requests each operation sends and what it returns
  *
  * @param[in] argc  argument count
@@ -3307,6 +5224,173 @@ int main(int argc, char **argv)
              "a create the server refuses as read-only fails with EROFS");
     TEST_int(utest_refused_open_removes_its_file(), 0,
              "an open the server refuses removes the file its create made");
+    TEST_int(utest_create_sends_its_open_with_it(), 0,
+             "a create's open goes out before the create is answered, and "
+             "nothing else with them");
+    TEST_int(utest_created_file_is_not_truncated(), 0,
+             "a file the create made is not truncated");
+    TEST_int(utest_flight_open_asks_as_any_open(), 0,
+             "the open sent with a create asks the server what an open sent "
+             "alone asks");
+    TEST_int(utest_pseudo_file_create_opens_it(), 0,
+             "a create of an AppleDouble pseudo-file opens it and creates "
+             "nothing");
+    TEST_int(utest_create_of_the_server_icon_is_refused(), 0,
+             "a create of the server icon is refused before any open");
+    TEST_int(utest_stat_after_a_create(0, 0), 0,
+             "the stat after a create on a volume without UNIX privileges "
+             "asks the server");
+    TEST_int(utest_stat_after_a_create(1, 0), 0,
+             "the stat after a created mode takes the read sent with the set");
+    TEST_int(utest_stat_after_a_create(1, 1), 0,
+             "a created mode's read without a node ID is not stored");
+    TEST_int(utest_stat_after_a_create(1, 2), 0,
+             "a created mode's read that ends before its privileges is not "
+             "stored");
+    TEST_int(utest_read_before_the_set_keeps_no_record(), 0,
+             "a read the server answers before the mode's set keeps no record");
+    TEST_int(utest_refused_created_mode_keeps_no_record(), 0,
+             "a created mode the server refuses is sent once, and its read "
+             "keeps no record");
+    TEST_int(utest_refused_mode_read_goes_once(), 0,
+             "a created mode whose read the server refuses sends the set and "
+             "the read once");
+    TEST_int(utest_open_finding_no_file_goes_again(0), 0,
+             "an open sent with its create that finds no file its create made "
+             "goes again");
+    TEST_int(utest_open_finding_no_file_goes_again(1), 0,
+             "an open sent with its create that finds no file where its "
+             "create found one goes again");
+    TEST_int(utest_deny_write_create_keeps_its_requests(1), 0,
+             "an exclusive create on a mount that denies a second writer "
+             "opens nothing of a name taken, the name's absence ended");
+    TEST_int(utest_deny_write_create_keeps_its_requests(0), 0,
+             "a create on a mount that denies a second writer opens nothing "
+             "of a name the server refuses, the name's absence ended");
+    TEST_int(utest_deny_write_create_opens_its_file(), 0,
+             "the open behind a create on a mount that denies a second "
+             "writer opens the file, the name's absence ended");
+    TEST_int(utest_create_forgets_its_folder(0), 0,
+             "a create forgets the parameters of its folder");
+    TEST_int(utest_create_forgets_its_folder(1), 0,
+             "a create that finds a file keeps the parameters of its folder");
+    TEST_int(utest_create_forgets_its_folder(2), 0,
+             "a create on a mount that denies a second writer names the "
+             "file's folder in its create and in its open");
+    TEST_int(utest_create_forgets_its_folder(3), 0,
+             "a created mode's set and the read sent with it name the file's "
+             "folder");
+    TEST_int(utest_created_fork_is_listed(), 0,
+             "a created file's fork is on the volume's list, counted as a "
+             "writer while it is open");
+    TEST_int(utest_failed_open_keeps_the_file(0, 0), 0,
+             "an open a deny conflict refuses leaves the file its create made, "
+             "with the mode asked for");
+    TEST_int(utest_failed_open_keeps_the_file(1, 0), 0,
+             "an open a deny conflict refuses at a file its create found sets "
+             "no mode and removes nothing");
+    TEST_int(utest_full_replay_cache_keeps_the_open_out(0), 0,
+             "an open the replay cache has no place for stays out of the "
+             "flight and goes once");
+    TEST_int(utest_full_replay_cache_sends_waited_for(3), 0,
+             "a created mode's read the replay cache has no place for stays "
+             "out, the set sent once");
+    TEST_int(utest_full_replay_cache_sends_waited_for(0), 0,
+             "a create the replay cache has no place for is sent waited for");
+    TEST_int(utest_full_replay_cache_sends_waited_for(1), 0,
+             "a created mode the replay cache has no place for is sent waited "
+             "for");
+    TEST_int(utest_full_replay_cache_sends_waited_for(2), 0,
+             "a create and a mode the replay cache has no place for are sent "
+             "waited for while its other request stays unanswered");
+    TEST_int(utest_open_finding_no_file_fails(0), 0,
+             "an open sent with its create that finds no file twice fails, "
+             "with no mode set and nothing removed");
+    TEST_int(utest_open_finding_no_file_fails(1), 0,
+             "an open behind its create's answer that finds no file does not "
+             "go again, with no mode set and nothing removed");
+    TEST_int(utest_full_replay_cache_keeps_the_open_out(1), 0,
+             "an open the replay cache kept from its create's flight that "
+             "finds no file does not go again");
+    TEST_int(utest_create_of_a_file_there_sets_no_mode(), 0,
+             "a create that finds a file at the name opens it once and gives "
+             "it no mode");
+    TEST_int(utest_created_directory_mode_has_no_read(), 0,
+             "a created directory's mode goes without a read");
+    TEST_int(utest_afp2_create_keeps_its_requests(1), 0,
+             "a create on an AFP 2 session sends its open only behind the "
+             "create's answer");
+    TEST_int(utest_afp2_create_keeps_its_requests(0), 0,
+             "the open behind a create on an AFP 2 session follows the read "
+             "of the fork's length");
+    TEST_int(utest_resource_create_keeps_its_requests(1), 0,
+             "a create of a resource fork sends the open of that fork only "
+             "behind the create's answer");
+    TEST_int(utest_resource_create_keeps_its_requests(0), 0,
+             "the open behind a create of a resource fork opens that fork");
+    TEST_int(utest_failed_open_keeps_the_file(0, 1), 0,
+             "an open sent with its create that goes unanswered leaves the "
+             "file, with the mode asked for");
+    TEST_int(utest_failed_open_keeps_the_file(1, 1), 0,
+             "an open that goes unanswered at a file its create found sets "
+             "no mode and removes nothing");
+    TEST_int(utest_failed_create_ends_a_cached_absence(), 0,
+             "an exclusive create of a name taken ends the absence the cache "
+             "holds of it");
+    TEST_int(utest_refused_open_of_a_create_sends_no_more(1), 0,
+             "a create whose open the server refuses at a name taken closes "
+             "nothing and removes nothing");
+    TEST_int(utest_refused_open_of_a_create_sends_no_more(0), 0,
+             "a create the server refuses whose open finds no file closes "
+             "nothing and removes nothing");
+    TEST_int(utest_open_of_a_folder_changes_nothing(), 0,
+             "an open that finds a folder where its create made a file sets "
+             "no mode and removes nothing");
+    TEST_int(utest_unanswered_create_closes_its_open(), 0,
+             "a create left unanswered closes the fork its open opened and "
+             "forgets the name");
+    TEST_int(utest_create_holds_the_open_lock(0), 0,
+             "a create holds the volume's open lock to read until its fork "
+             "is listed, the name forgotten by then");
+    TEST_int(utest_create_holds_the_open_lock(1), 0,
+             "a create that finds a file holds the volume's open lock to read "
+             "until its fork is listed, the name's absence ended by then");
+    TEST_int(utest_refused_create_closes_under_the_open_lock(), 0,
+             "a create the server refuses closes the fork its open opened "
+             "before it lets go of the volume's open lock");
+    TEST_int(utest_kept_create_holds_no_lock(), 0,
+             "a create that keeps its requests does not hold the volume's "
+             "open lock");
+    TEST_int(utest_created_mode_forgets_the_other_names(1), 0,
+             "a created mode's set forgets the file's parameters under "
+             "another name");
+    TEST_int(utest_created_mode_forgets_the_other_names(0), 0,
+             "a created mode's read that is not kept forgets the file's "
+             "parameters under another name");
+    TEST_int(utest_overtaken_mode_read_is_not_stored(1), 0,
+             "a created mode's read that a change at the name overtook is not "
+             "stored");
+    TEST_int(utest_overtaken_mode_read_is_not_stored(0), 0,
+             "a created mode's read that a removal in its folder overtook "
+             "leaves no record of the mode before the set");
+    TEST_int(utest_overtaken_mode_read_is_not_stored(4), 0,
+             "a created mode's read that a removal of the file's name in "
+             "another folder overtook is not stored");
+    TEST_int(utest_overtaken_mode_read_is_not_stored(2), 0,
+             "a created mode's read that another reply overtook leaves no "
+             "record of the mode before the set");
+    TEST_int(utest_overtaken_mode_read_is_not_stored(3), 0,
+             "a reply of the mode before the set that is stored after the "
+             "set's read keeps no parameters");
+    TEST_int(utest_found_file_ends_a_later_absence(), 0,
+             "a create that finds a file ends the absence a lookup stored "
+             "while the create was out");
+    TEST_int(utest_create_open_tries_again_after_a_writer(), 0,
+             "a create's open that a deny conflict refuses is tried again "
+             "where the mount's writer was open before the create");
+    TEST_int(utest_read_only_create_on_a_deny_write_mount(), 0,
+             "a read-only create on a mount that denies a second writer "
+             "sends its open with it");
     TEST_int(utest_refused_truncation_closes_its_fork(), 0,
              "a truncation by path the server refuses closes its fork");
     TEST_int(utest_refused_lookup_stops_each_operation(), 0,
