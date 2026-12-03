@@ -10,6 +10,8 @@ libafpclient_version = '@0@.@1@.@2@'.format(
 libafpclient_sources = files(
     'afp.c',
     'afp_url.c',
+    'ahead.c',
+    'behind.c',
     'client.c',
     'codepage.c',
     'connect.c',

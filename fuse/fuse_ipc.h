@@ -36,6 +36,11 @@
 /* FUSE manager daemon result codes. */
 #define AFPFSD_IPC_RESULT_OK 0
 #define AFPFSD_IPC_RESULT_ERROR 1
+/* A mount daemon's first answer to an exit; the exit's result follows */
+#define AFPFSD_IPC_RESULT_WORKING 2
+
+/* Seconds an asker gives a daemon to send what its open files hold */
+#define AFPFSD_IPC_SENDING_WAIT 60
 
 struct afpfsd_ipc_resume_request {
     char mountpoint[AFPFSD_IPC_MOUNTPOINT_LEN];
@@ -48,6 +53,13 @@ struct afpfsd_ipc_suspend_request {
 struct afpfsd_ipc_unmount_request {
     char mountpoint[AFPFSD_IPC_MOUNTPOINT_LEN];
 };
+
+/* The volume options' top bits carry the counts; 0 for one not given */
+#define AFPFSD_IPC_READAHEAD_SHIFT 25
+#define AFPFSD_IPC_WRITEBEHIND_SHIFT 18
+#define AFPFSD_IPC_PREFETCH_SHIFT 10
+#define AFPFSD_IPC_REQUESTS_MASK 0x7FU
+#define AFPFSD_IPC_PREFETCH_MASK 0xFFU
 
 struct afpfsd_ipc_mount_request {
     /* This is a raw process-to-process message.  url.path is always NULL on

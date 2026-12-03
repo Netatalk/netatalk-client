@@ -191,4 +191,5 @@ issued as POSIX file operations on any mounted filesystem, and the container the
 runs them in, on a FUSE mount of a Netatalk volume and on a CIFS mount of a Samba share of the same
 directory; see [test/perf/README.md](perf/README.md). On Linux with `-Dwith-testsuite=true`, `meson test` runs both
 tools against a temporary directory to check their CSV layouts and cleanup. `afp_pipeline`, built with them, times
-lookups sent with a window of requests in flight over a shaped link, in that container's pipeline suite.
+lookups sent with a window of requests in flight over a shaped link, in that container's pipeline suite. Its window
+suite times `dd`'s writes and reads of a file through mounts with each window of requests, over the same link.

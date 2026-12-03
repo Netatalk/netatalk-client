@@ -234,6 +234,7 @@ struct manager_child {
     char socket_id[PATH_MAX];
     char mountpoint[PATH_MAX];
     char volumename[AFP_VOLUME_NAME_UTF8_LEN];
+    int sending;        /*!< an exit left it sending what its files hold */
     struct manager_child *next;
 };
 
@@ -308,13 +309,60 @@ static int send_response(int client_fd, char result, const void *data,
     return 0;
 }
 
-/* Send exit command to a socket path */
-static void send_exit_to_socket(const char *socket_path)
+/* A daemon's time to answer an exit, and then to unmount and log out */
+#define EXIT_WAIT_MS 10000
+
+/* Said of a daemon the exit did not reach, or that gave no answer */
+static const char exit_unanswered[] =
+    "A mount's daemon gave no answer to the exit: bytes its open files "
+    "held may be lost\n";
+
+/* And of one that has not sent what its files hold within the wait */
+static const char exit_sending[] =
+    "A mount's daemon is still sending what its open files hold: it ends "
+    "once it has\n";
+
+/*!
+ * @brief Add a line to what the daemons said, and log it
+ *
+ * @param[in,out] text  receives the line, or NULL
+ * @param[in,out] pos   bytes of text in use
+ * @param[in]     max   capacity of text
+ * @param[in]     line  the line, with its newline
+ */
+static void say(char *text, size_t *pos, size_t max, const char *line)
 {
+    size_t n = strlen(line);
+    log_for_client(NULL, AFPFSD, LOG_ERR, "%.*s", (int)(n - 1), line);
+
+    if (text && *pos + n < max) {
+        memcpy(text + *pos, line, n);
+        *pos += n;
+    }
+}
+
+/*!
+ * @brief Tell the daemon at a socket to exit, and wait for its answer
+ *
+ * @param[in]     socket_path  the daemon's socket
+ * @param[in]     recorded     1 for a recorded daemon's socket, 0 for one the
+ *                             scan found, which may be a dead daemon's
+ * @param[in,out] text         receives what the daemon said, or NULL
+ * @param[in,out] pos          bytes of text in use
+ * @param[in]     max          capacity of text
+ * @returns 0, also where no daemon listens, 1 for one still sending, else -1
+ */
+static int send_exit_to_socket(const char *socket_path, int recorded,
+                               char *text, size_t *pos, size_t max)
+{
+    struct afpfsd_ipc_response response;
+    struct timeval limit = { EXIT_WAIT_MS / 1000, 0 };
+    int rc = 0;
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
 
     if (sock < 0) {
-        return;
+        say(text, pos, max, exit_unanswered);
+        return -1;
     }
 
     struct sockaddr_un sa;
@@ -328,20 +376,62 @@ static void send_exit_to_socket(const char *socket_path)
     }
 
     memcpy(sa.sun_path, socket_path, len + 1);
+    /* A daemon that does not run blocks the connect once its queue is full. */
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
 
     if (connect(sock, (struct sockaddr *)&sa,
                 sizeof(sa.sun_family) + len + 1) == 0) {
         unsigned char cmd = AFPFSD_IPC_COMMAND_EXIT;
+        int answered;
 
         if (afpfsd_ipc_write_all(sock, &cmd, sizeof(cmd)) < 0) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
-                           "Could not send exit command to child daemon");
+            goto unanswered;
         }
+
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+        answered = afpfsd_ipc_read_all(sock, &response,
+                                       sizeof(response)) == 0;
+
+        if (answered && response.result == AFPFSD_IPC_RESULT_WORKING) {
+            limit.tv_sec = AFPFSD_IPC_SENDING_WAIT;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+            errno = 0;
+            answered = afpfsd_ipc_read_all(sock, &response,
+                                           sizeof(response)) == 0;
+
+            /* The wait ran out on a daemon that lives: it sends on. */
+            if (!answered && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                say(text, pos, max, exit_sending);
+                rc = 1;
+                goto out;
+            }
+        }
+
+        if (!answered) {
+            goto unanswered;
+        }
+
+        rc = response.result != AFPFSD_IPC_RESULT_OK ? -1 : 0;
+
+        if (text && response.len < max - *pos
+                && afpfsd_ipc_read_all(sock, text + *pos,
+                                       response.len) == 0) {
+            *pos += response.len;
+        }
+    } else if (errno != ENOENT && (recorded || errno != ECONNREFUSED)) {
+        /* No daemon is behind a socket that is gone, or behind one of the
+         * scan's that refuses; a recorded daemon that refuses runs on. */
+        goto unanswered;
     }
 
+    goto out;
+unanswered:
+    say(text, pos, max, exit_unanswered);
+    rc = -1;
 out:
     shutdown(sock, SHUT_RDWR);
     close(sock);
+    return rc;
 }
 
 /* Find child by mountpoint */
@@ -540,6 +630,7 @@ static void add_child(pid_t pid, const char *socket_id, const char *mountpoint,
     strlcpy(child->mountpoint, mountpoint, sizeof(child->mountpoint));
     strlcpy(child->volumename, volumename ? volumename : "",
             sizeof(child->volumename));
+    child->sending = 0;
     child->next = child_list;
     child_list = child;
 }
@@ -721,9 +812,6 @@ static void reap_children(void)
     }
 }
 
-/* A daemon's exit unmounts and logs out; a silent server outlasts this wait */
-#define EXIT_WAIT_MS 10000
-
 /*!
  * @brief Wait until every recorded daemon has ended, or a time has passed
  *
@@ -742,13 +830,94 @@ static void wait_for_children(int limit_ms)
 }
 
 /*!
- * @brief Ask every mount daemon to exit; stop the recorded ones that do not
+ * @brief Whether a socket is a recorded daemon's
  *
- * A recorded daemon that ends is reaped, and any mount it left released.
+ * @param[in] path  the socket's path
+ * @returns 1 for a recorded daemon's socket, 0 otherwise
  */
-static void cleanup_all_children(void)
+static int records_socket(const char *path)
 {
-    struct manager_child *child = child_list;
+    for (const struct manager_child *child = child_list; child;
+            child = child->next) {
+        if (strcmp(child->socket_id, path) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Whether a path is a socket this user made
+ *
+ * Any user may put a socket in the directory; its answer is awaited and shown.
+ *
+ * @param[in] path  the path
+ * @returns 1 for a socket the effective user owns, 0 otherwise
+ */
+static int own_socket(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)
+           && st.st_uid == geteuid();
+}
+
+/*!
+ * @brief Whether a recorded daemon has exited with status 0
+ *
+ * Its status stays for reap_children().
+ *
+ * @param[in] pid  the daemon's process
+ * @returns 1 for a daemon that exited with status 0, 0 for any other
+ */
+static int exited_clean(pid_t pid)
+{
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    return waitid(P_PID, (id_t) pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0
+           && info.si_pid == pid && info.si_code == CLD_EXITED
+           && info.si_status == 0;
+}
+
+/*!
+ * @brief Wait up to SPAWN_WAIT_LIMIT_MS for running daemons without a socket
+ *
+ * Such a daemon is starting, or ending after its last unmount. None is reaped
+ * here: one that a signal ends keeps its record for the exit's answer.
+ */
+static void await_children_sockets(void)
+{
+    const struct timespec step = { 0, SPAWN_WAIT_STEP_MS * 1000000L };
+
+    for (int waited = 0; waited < SPAWN_WAIT_LIMIT_MS;
+            waited += SPAWN_WAIT_STEP_MS) {
+        const struct manager_child *child = child_list;
+
+        while (child && (own_socket(child->socket_id)
+                         || exited_clean(child->pid))) {
+            child = child->next;
+        }
+
+        if (child == NULL) {
+            return;
+        }
+
+        nanosleep(&step, NULL);
+    }
+}
+
+/*!
+ * @brief Tell each mount daemon to exit, once, and wait for its answer
+ *
+ * @param[in,out] text  receives what the daemons said, or NULL
+ * @param[in,out] pos   bytes of text in use
+ * @param[in]     max   capacity of text
+ * @returns 0, or -1 when a daemon failed the exit or could not be told
+ */
+static int tell_children_to_exit(char *text, size_t *pos, size_t max)
+{
+    int failed = 0;
+    await_children_sockets();
     /* Also notify any stray per-mount daemons that were not tracked. */
     {
         glob_t g = {0};
@@ -761,12 +930,15 @@ static void cleanup_all_children(void)
                 for (size_t i = 0; i < g.gl_pathc; i++) {
                     const char *path = g.gl_pathv[i];
 
-                    /* Skip our own manager socket to avoid recursion. */
-                    if (strcmp(path, commandfilename) == 0) {
+                    /* Skip our own manager socket to avoid recursion, and
+                     * a recorded daemon's, which is told below. */
+                    if (strcmp(path, commandfilename) == 0
+                            || records_socket(path) || !own_socket(path)) {
                         continue;
                     }
 
-                    send_exit_to_socket(path);
+                    failed |= send_exit_to_socket(path, 0, text, pos, max)
+                              != 0;
                 }
             }
 
@@ -774,21 +946,52 @@ static void cleanup_all_children(void)
         }
     }
 
-    while (child) {
-        send_exit_to_socket(child->socket_id);
-        child = child->next;
+    for (struct manager_child *child = child_list; child;
+            child = child->next) {
+        /* A daemon's path may be another's by now: one that runs on without
+         * its socket cannot be told, one that unmounted has nothing to send. */
+        if (own_socket(child->socket_id)) {
+            int rc = send_exit_to_socket(child->socket_id, 1, text, pos, max);
+            child->sending = rc > 0;
+            failed |= rc != 0;
+        } else if (!exited_clean(child->pid)) {
+            say(text, pos, max, exit_unanswered);
+            failed = 1;
+        }
+    }
+
+    return failed ? -1 : 0;
+}
+
+/*!
+ * @brief Ask every mount daemon to exit; stop the recorded ones that do not
+ *
+ * A daemon still sending what its files hold is left to end on its own.
+ *
+ * @param[in] told  whether an exit command has told the daemons already
+ */
+static void cleanup_all_children(int told)
+{
+    struct manager_child *child;
+
+    if (!told) {
+        (void) tell_children_to_exit(NULL, NULL, 0);
     }
 
     wait_for_children(EXIT_WAIT_MS);
 
     for (child = child_list; child; child = child->next) {
-        kill(child->pid, SIGTERM);
+        if (!child->sending) {
+            kill(child->pid, SIGTERM);
+        }
     }
 
     wait_for_children(1000);
 
     for (child = child_list; child; child = child->next) {
-        kill(child->pid, SIGKILL);
+        if (!child->sending) {
+            kill(child->pid, SIGKILL);
+        }
     }
 
     wait_for_children(1000);
@@ -980,10 +1183,13 @@ static int handle_manager_command(int client_fd)
     }
 
     case AFPFSD_IPC_COMMAND_EXIT: {
-        if (send_response(client_fd, AFPFSD_IPC_RESULT_OK, NULL, 0) < 0) {
-            return -1;
-        }
-
+        char said[4096];
+        size_t len = 0;
+        /* The answer follows the daemons': it tells whether each sent what
+         * its files held. The manager ends too, with or without its client. */
+        int failed = tell_children_to_exit(said, &len, sizeof(said));
+        (void) send_response(client_fd, failed ? AFPFSD_IPC_RESULT_ERROR
+                             : AFPFSD_IPC_RESULT_OK, said, len);
         return -2;  /* Signal to exit manager; caller closes client_fd */
     }
 
@@ -1218,6 +1424,7 @@ static int handle_manager_command(int client_fd)
 static int run_manager_daemon(void)
 {
     int listen_fd = startup_listener();
+    int told = 0;
 
     if (listen_fd < 0) {
         return -1;
@@ -1276,14 +1483,15 @@ static int run_manager_daemon(void)
             close(client_fd);
 
             if (result == -2) {
-                /* Exit requested */
+                /* Exit requested, and the daemons told */
+                told = 1;
                 break;
             }
         }
     }
 
     close_commands(listen_fd);
-    cleanup_all_children();
+    cleanup_all_children(told);
     return 0;
 }
 

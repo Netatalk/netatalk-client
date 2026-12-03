@@ -716,6 +716,22 @@ static int fuse_mknod(const char *path, mode_t mode _U_, dev_t dev _U_)
 }
 
 /*!
+ * @brief Tell the kernel whether close(2) of a handle sends FLUSH
+ *
+ * Only a handle that writes behind has a failure for close(2) to return.
+ *
+ * @param[in,out] fi  the kernel's file info of the open
+ * @param[in]     fp  the handle
+ */
+static void flush_at_close(struct fuse_file_info *fi _U_,
+                           const struct afp_file_info *fp _U_)
+{
+#ifdef HAVE_FUSE_NOFLUSH
+    fi->noflush = fp->behind == NULL;
+#endif
+}
+
+/*!
  * @brief Create and open a file for open(2) with O_CREAT
  *
  * A refused open removes the file this create made, but for an unanswered
@@ -776,6 +792,7 @@ static int fuse_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 
     fi->fh = (unsigned long) fp;
     fp->created = created;
+    flush_at_close(fi, fp);
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache create \"%s\" flags=0x%x fh=%" PRIu64
                    " forkid=%d", path, fi->flags, fi->fh, fp->forkid);
@@ -788,8 +805,7 @@ static int fuse_create(const char *path, mode_t mode, struct fuse_file_info *fi)
  * @param[in] path      UTF-8 path of the file, for the log
  * @param[in] datasync  unused: fdatasync(2) flushes the same way
  * @param[in] fi        the kernel's file info with the handle
- * @returns 0, -EACCES when the server denies access, -EIO for any other
- *          failure, or -EBADF without a handle
+ * @returns 0, ml_fsync()'s negative errno, or -EBADF without a handle
  */
 static int fuse_fsync(const char *path, int datasync _U_,
                       struct fuse_file_info *fi)
@@ -806,6 +822,20 @@ static int fuse_fsync(const char *path, int datasync _U_,
     }
 
     return ml_fsync(volume, fp);
+}
+
+/*!
+ * @brief Send what a handle holds and wait for its writes, for close(2)
+ *
+ * @param[in] path  UTF-8 path of the file, for the log
+ * @param[in] fi    the kernel's file info with the handle
+ * @returns 0, or the handle's first write-behind failure as a negative errno
+ */
+static int fuse_flush(const char *path, struct fuse_file_info *fi)
+{
+    struct afp_file_info *fp = (struct afp_file_info *) fi->fh;
+    log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** flush \"%s\"", path);
+    return fp ? ml_flush(fp) : 0;
 }
 
 /*!
@@ -848,6 +878,7 @@ static int fuse_open(const char *path, struct fuse_file_info *fi)
 
     if (ret == 0) {
         fi->fh = (unsigned long) fp;
+        flush_at_close(fi, fp);
 #ifdef HAVE_FUSE_INVALIDATE_PATH
 
         /* The kernel keeps the attributes the lookup before the open read
@@ -2042,6 +2073,7 @@ static struct fuse_operations afp_oper = {
     .copy_file_range = fuse_copy_file_range,
 #endif
     .fsync      = fuse_fsync,
+    .flush      = fuse_flush,
     .release    = fuse_release,
     .getxattr   = fuse_getxattr,
     .setxattr   = fuse_setxattr,

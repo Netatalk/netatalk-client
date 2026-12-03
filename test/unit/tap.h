@@ -7,6 +7,8 @@
 
 static int test_output_tap;
 static unsigned int test_case_num;
+/* A helper's last note of the system it ran on, for a failed check's line */
+static char test_tap_note[200];
 
 static inline void test_tap_init(int argc, char **argv)
 {
@@ -21,8 +23,10 @@ static inline void test_tap_check(int passed, const char *description,
                                   const char *file, int line)
 {
     if (test_output_tap) {
-        printf("%s %u - %s\n", passed ? "ok" : "not ok",
-               ++test_case_num, description);
+        printf("%s %u - %s%s%s\n", passed ? "ok" : "not ok",
+               ++test_case_num, description,
+               !passed && test_tap_note[0] ? "; " : "",
+               passed ? "" : test_tap_note);
 
         if (!passed) {
             printf("# failed at %s:%d\n", file, line);
@@ -57,15 +61,15 @@ static inline void test_tap_int(int got, int expected,
                                 const char *description, const char *file,
                                 int line)
 {
-    if (test_output_tap) {
-        printf("%s %u - %s\n", got == expected ? "ok" : "not ok",
-               ++test_case_num, description);
-
-        if (got != expected) {
-            printf("# failed at %s:%d\n", file, line);
-            printf("# got: %d\n# expected: %d\n", got, expected);
-            printf("Bail out! stopping after failed assertion\n");
-        }
+    if (test_output_tap && got == expected) {
+        printf("ok %u - %s\n", ++test_case_num, description);
+    } else if (test_output_tap) {
+        printf("not ok %u - %s: got %d, expected %d%s%s\n", ++test_case_num,
+               description, got, expected, test_tap_note[0] ? "; " : "",
+               test_tap_note);
+        printf("# failed at %s:%d\n", file, line);
+        printf("# got: %d\n# expected: %d\n", got, expected);
+        printf("Bail out! stopping after failed assertion\n");
     } else if (got != expected) {
         fprintf(stderr, "test failed at %s:%d: %s: got %d, expected %d\n",
                 file, line, description, got, expected);
@@ -74,6 +78,9 @@ static inline void test_tap_int(int got, int expected,
     if (got != expected) {
         exit(EXIT_FAILURE);
     }
+
+    /* A note is its case's own. */
+    test_tap_note[0] = '\0';
 }
 
 #define TEST_int(a, b, desc) \

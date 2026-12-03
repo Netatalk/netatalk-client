@@ -81,9 +81,12 @@ static volatile sig_atomic_t foreground_stops = 0;
 static char foreground_mountpoint[AFPFSD_IPC_MOUNTPOINT_LEN];
 static char foreground_socket[PATH_MAX];
 
-static int wait_readable(int sock);
+/* Seconds afpc waits for a daemon's answer */
+#define ANSWER_WAIT 30
+
+static int wait_readable(int sock, int seconds);
 static int send_command(int sock, char *msg, int len);
-static int read_response(int sock);
+static int read_response(int sock, int seconds);
 
 /* struct afpc_url owns path storage, but the FUSE mount request is written
  * verbatim to another process.  A mount never consumes a URL subdirectory,
@@ -368,7 +371,7 @@ static int start_afpfsd(const char *mountpoint, const char *volumename)
     }
 
     /* Wait for response */
-    if (wait_readable(sock) != 0
+    if (wait_readable(sock, ANSWER_WAIT) != 0
             || afpfsd_ipc_read_all(sock, &result, sizeof(result)) != 0) {
         close(sock);
         return -1;
@@ -620,8 +623,10 @@ static int unmount_foreground(void)
     command[0] = AFPFSD_IPC_COMMAND_UNMOUNT;
     memcpy(command + 1, &request, sizeof(request));
 
+    /* No limit: afpc waits for the daemon's end in any case, and a second
+     * signal ends the daemon at once. */
     if (send_command(sock, command, (int) sizeof(command)) == 0) {
-        unmounted = read_response(sock) == AFPFSD_IPC_RESULT_OK;
+        unmounted = read_response(sock, 0) == AFPFSD_IPC_RESULT_OK;
     }
 
     close(sock);
@@ -724,6 +729,15 @@ static void usage(void)
         "         -F, --flush-on-close       : flush a written file at its last close\n"
         "             --locking <yes|no>     : refuse a second open for\n"
         "                                      writing (default no)\n"
+        "             --readahead <count>    : requests a file's reads keep\n"
+        "                                      on their way, 1 to 64\n"
+        "                                      (default 16)\n"
+        "             --writebehind <count>  : requests a file's writes keep\n"
+        "                                      on their way, 1 to 64\n"
+        "                                      (default 4)\n"
+        "             --prefetch <quanta>    : quanta asked for at once\n"
+        "                                      where reading ahead starts,\n"
+        "                                      1 to 128 (default 1)\n"
         "             --foreground           : keep the mount's daemon under\n"
         "                                      afpc until the mount ends; the\n"
         "                                      mount point may be /dev/fd/N\n"
@@ -1031,6 +1045,97 @@ static int parse_locking(const char *value, int *enabled)
     return 0;
 }
 
+/* The mount options that take a count, in the order of their counts */
+static const struct count_option {
+    const char *name;
+    unsigned int most;
+    const char *unit;
+    unsigned int shift;
+} count_options[] = {
+    { "readahead", AFP_READAHEAD_MAX, "requests", AFPFSD_IPC_READAHEAD_SHIFT },
+    {
+        "writebehind", AFP_WRITEBEHIND_MAX, "requests",
+        AFPFSD_IPC_WRITEBEHIND_SHIFT
+    },
+    { "prefetch", AFP_PREFETCH_MAX, "quanta", AFPFSD_IPC_PREFETCH_SHIFT },
+};
+
+#define COUNT_OPTIONS (sizeof(count_options) / sizeof(count_options[0]))
+
+/*!
+ * @brief Read the value of a mount option that takes a count
+ *
+ * @param[in]  option  the option
+ * @param[in]  value   a count from 1 to the option's most
+ * @param[out] count   receives the count
+ * @returns 0, or -1 after saying so for any other value
+ */
+static int parse_count(const struct count_option *option, const char *value,
+                       unsigned int *count)
+{
+    char *end;
+    unsigned long n = strtoul(value, &end, 10);
+
+    if (*value < '0' || *value > '9' || *end != '\0' || n < 1
+            || n > option->most) {
+        printf("The %s option takes 1 to %u %s, not %s\n", option->name,
+               option->most, option->unit, value);
+        return -1;
+    }
+
+    *count = (unsigned int) n;
+    return 0;
+}
+
+/*!
+ * @brief Read a mount_afpfs option that takes a count, if it is one
+ *
+ * @param[in]     command  an option of -o, with its value if it has one
+ * @param[in,out] counts   the counts given so far, 0 for none
+ * @returns 1 for a count taken, 0 for another option, or -1 after saying why
+ */
+static int take_count_option(const char *command, unsigned int *counts)
+{
+    for (size_t i = 0; i < COUNT_OPTIONS; i++) {
+        const struct count_option *option = &count_options[i];
+        size_t len = strlen(option->name);
+
+        if (strncmp(command, option->name, len) != 0) {
+            continue;
+        }
+
+        if (command[len] == '=') {
+            return parse_count(option, command + len + 1, &counts[i]) < 0
+                   ? -1 : 1;
+        }
+
+        if (command[len] == '\0') {
+            printf("The %s option needs a count of %s\n", option->name,
+                   option->unit);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Put the counts of the mount options into a request's volume options
+ *
+ * @param[in] counts  the counts, 0 for an option not given
+ * @returns the bits the counts take
+ */
+static unsigned int count_bits(const unsigned int *counts)
+{
+    unsigned int bits = 0;
+
+    for (size_t i = 0; i < COUNT_OPTIONS; i++) {
+        bits |= counts[i] << count_options[i].shift;
+    }
+
+    return bits;
+}
+
 /*!
  * @brief Build the mount request of afpc fs mount from its command line
  *
@@ -1051,10 +1156,14 @@ static int do_mount(int argc, char **argv)
     int flush_on_close = 0;
     int locking = 0;
     int spec_end = 0;
+    unsigned int counts[COUNT_OPTIONS] = {0};
     unsigned int uam_mask = default_uams_mask();
     const char *service_name = NULL;
     const char *volume_name = NULL;
-    enum { OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND };
+    enum {
+        OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND, OPT_READAHEAD,
+        OPT_WRITEBEHIND, OPT_PREFETCH
+    };
     struct option long_options[] = {
         {"afpversion", 1, 0, 'f'},
         {"volpass", 1, 0, 'P'},
@@ -1067,6 +1176,9 @@ static int do_mount(int argc, char **argv)
         {"service", 1, 0, 's'},
         {"volume", 1, 0, OPT_VOLUME},
         {"locking", 1, 0, OPT_LOCKING},
+        {"readahead", 1, 0, OPT_READAHEAD},
+        {"writebehind", 1, 0, OPT_WRITEBEHIND},
+        {"prefetch", 1, 0, OPT_PREFETCH},
         {"foreground", 0, 0, OPT_FOREGROUND},
         {"flush-on-close", 0, 0, 'F'},
         {0, 0, 0, 0},
@@ -1104,14 +1216,26 @@ static int do_mount(int argc, char **argv)
 
             break;
 
+        case OPT_READAHEAD:
+        case OPT_WRITEBEHIND:
+        case OPT_PREFETCH:
+            if (parse_count(&count_options[c - OPT_READAHEAD], optarg,
+                            &counts[c - OPT_READAHEAD]) < 0) {
+                return -1;
+            }
+
+            break;
+
         case OPT_FOREGROUND:
             foreground_mount = 1;
             break;
 
         case '?':
 
-            /* A --locking without its value would mount without the mode. */
-            if (optopt == OPT_LOCKING) {
+            /* A --locking without its value would mount without the mode,
+             * and an option without its count with the default. */
+            if (optopt == OPT_LOCKING || (optopt >= OPT_READAHEAD
+                                          && optopt <= OPT_PREFETCH)) {
                 return -1;
             }
 
@@ -1269,7 +1393,7 @@ static int do_mount(int argc, char **argv)
     }
 
     request.uam_mask = uam_mask;
-    request.volume_options = DEFAULT_MOUNT_FLAGS;
+    request.volume_options = DEFAULT_MOUNT_FLAGS | count_bits(counts);
 
     if (flush_on_close) {
         request.volume_options |= VOLUME_EXTRA_FLAGS_FLUSH_ON_CLOSE;
@@ -1408,6 +1532,8 @@ static int handle_mount_afpfs(int argc, char *argv[])
     int readonly = 0;
     int flush_on_close = 0;
     int locking = 0;
+    unsigned int counts[COUNT_OPTIONS] = {0};
+    int counted;
     int ret = -1;
     char *temp_url = NULL;
 
@@ -1500,6 +1626,10 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 if (parse_locking(command + 8, &locking) < 0) {
                     goto cleanup;
                 }
+            } else if ((counted = take_count_option(command, counts)) != 0) {
+                if (counted < 0) {
+                    goto cleanup;
+                }
             } else if (strncmp(command, "attr_timeout=", 13) == 0
                        || strncmp(command, "entry_timeout=", 14) == 0
                        || strncmp(command, "negative_timeout=", 17) == 0) {
@@ -1539,7 +1669,7 @@ static int handle_mount_afpfs(int argc, char *argv[])
 
     afp_default_url(&req->url);
     req->changeuid = changeuid;
-    req->volume_options |= DEFAULT_MOUNT_FLAGS;
+    req->volume_options |= DEFAULT_MOUNT_FLAGS | count_bits(counts);
 
     if (readonly) {
         req->volume_options |= VOLUME_EXTRA_FLAGS_READONLY;
@@ -1666,7 +1796,14 @@ static int prepare_buffer(int argc, char *argv[])
 }
 
 
-static int wait_readable(int sock)
+/*!
+ * @brief Wait until the daemon's socket has bytes, or has ended
+ *
+ * @param[in] sock     the socket
+ * @param[in] seconds  how long to wait
+ * @returns 0 once a read does not block, or -1 after saying why
+ */
+static int wait_readable(int sock, int seconds)
 {
     struct timespec deadline;
 
@@ -1675,7 +1812,7 @@ static int wait_readable(int sock)
         return -1;
     }
 
-    deadline.tv_sec += 30;
+    deadline.tv_sec += seconds;
 
     for (;;) {
         fd_set fds;
@@ -1698,7 +1835,8 @@ static int wait_readable(int sock)
 
         if (timeout.tv_sec < 0
                 || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) {
-            fputs("No response from server\n", stderr);
+            fprintf(stderr, "No response from server within %d s\n",
+                    seconds);
             return -1;
         }
 
@@ -1711,7 +1849,8 @@ static int wait_readable(int sock)
         }
 
         if (ret == 0) {
-            fputs("No response from server\n", stderr);
+            fprintf(stderr, "No response from server within %d s\n",
+                    seconds);
             return -1;
         }
 
@@ -1724,14 +1863,16 @@ static int wait_readable(int sock)
     }
 }
 
-static int read_response_bytes(int sock, void *buffer, size_t length)
+static int read_response_bytes(int sock, void *buffer, size_t length,
+                               int seconds)
 {
     char *cursor = buffer;
 
     while (length != 0) {
         ssize_t received;
 
-        if (wait_readable(sock) != 0) {
+        /* With no limit, the read waits until the daemon answers or ends. */
+        if (seconds != 0 && wait_readable(sock, seconds) != 0) {
             return -1;
         }
 
@@ -1750,14 +1891,30 @@ static int read_response_bytes(int sock, void *buffer, size_t length)
     return 0;
 }
 
-static int read_response(int sock)
+/*!
+ * @brief Read the daemon's answer to a command and print its text
+ *
+ * @param[in] sock     the daemon's socket
+ * @param[in] seconds  how long to wait, or 0 for as long as the daemon lives
+ * @returns the command's result, or -1 without an answer
+ */
+static int read_response(int sock, int seconds)
 {
     struct afpfsd_ipc_response answer;
     char response[AFPFSD_IPC_MAX_RESPONSE + 1];
 
-    if (read_response_bytes(sock, &answer, sizeof(answer)) != 0) {
-        fputs("Failed to read response header\n", stderr);
-        return -1;
+    for (;;) {
+        if (read_response_bytes(sock, &answer, sizeof(answer),
+                                seconds) != 0) {
+            fputs("Failed to read response header\n", stderr);
+            return -1;
+        }
+
+        if (answer.result != AFPFSD_IPC_RESULT_WORKING) {
+            break;
+        }
+
+        seconds = AFPFSD_IPC_SENDING_WAIT;
     }
 
     if (answer.len > AFPFSD_IPC_MAX_RESPONSE) {
@@ -1765,7 +1922,8 @@ static int read_response(int sock)
         return -1;
     }
 
-    if (answer.len != 0 && read_response_bytes(sock, response, answer.len) != 0) {
+    if (answer.len != 0
+            && read_response_bytes(sock, response, answer.len, seconds) != 0) {
         fputs("Failed to read response body\n", stderr);
         return -1;
     }
@@ -1791,6 +1949,7 @@ static int read_response(int sock)
 static int afpc_fs_run(int argc, char *argv[], int url_mode)
 {
     int sock;
+    int seconds;
     int ret;
     const char *mountpoint = NULL;
     const char *volumename = NULL;
@@ -1872,7 +2031,24 @@ static int afpc_fs_run(int argc, char *argv[], int url_mode)
         return foreground_mount ? wait_foreground_daemon(-1) : -1;
     }
 
-    ret = read_response(sock);
+    /* A suspend's and an unmount's daemon first sends what the open files
+     * hold; an exit's manager gives each of its daemons that long. */
+    switch (outgoing_buffer[0]) {
+    case AFPFSD_IPC_COMMAND_SUSPEND:
+    case AFPFSD_IPC_COMMAND_UNMOUNT:
+        seconds = AFPFSD_IPC_SENDING_WAIT;
+        break;
+
+    case AFPFSD_IPC_COMMAND_EXIT:
+        seconds = 0;
+        break;
+
+    default:
+        seconds = ANSWER_WAIT;
+        break;
+    }
+
+    ret = read_response(sock, seconds);
     close(sock);
     return foreground_mount ? wait_foreground_daemon(ret) : ret;
 }

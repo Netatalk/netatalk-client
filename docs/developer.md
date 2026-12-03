@@ -175,6 +175,19 @@ transport (lib/transport.c) has no 120 seconds: the same rule runs on its comman
 A session's 16-bit request IDs repeat: a queued request of the connection that is still unanswered
 when a request that awaits a reply takes its ID again is dropped as one timed out, and logged.
 
+A request whose frame finds no room in the connection's socket waits as a written one does. It
+takes the deadline at its first wait of `DSI_SEND_LOOK` seconds that brought no room, and its
+frame's write ends when the deadline passes (`write_goes_on()`). Where the socket took none of
+the frame, the requests with a limit still to be written end with it, and one sent with no limit
+stays in line; where it took a part, the connection ends. A call that waits for a lock of the
+mount's before it sends, as a write for its fork's, a read for its window's and the wait for a
+file's writes before a `stat`, marks its thread where it begins (`afpc_dsi_mark()`, by the
+monotonic clock). Once a deadline has run out since (`afpc_dsi_waited_out()`), the server was
+silent for a whole wait during the call: the request layer refuses what the thread sends until
+the call ends (`afpc_dsi_unmark()`), as each request would wait as long again, and the call
+fails; a write short of a quantum and of 1 MiB that fits its fork's buffer returns with its
+bytes held. A reconnect the call began before that sends on.
+
 Other topics
 
 - startup
@@ -190,15 +203,15 @@ Other topics
 AFP 3.3 **mandates** support for the AFP Replay Cache mechanism, which ensures reliable operation across
 network interruptions and reconnections.
 
-1. **Persistent Request IDs**: Request IDs are no longer reset to 0 on reconnection when the server
+1. **Persistent Request IDs**: Request IDs persist across a reconnect when the server
    supports replay cache. They wrap around from 65535 to 1 (avoiding 0).
 
-2. **Server Capability Detection**: During `DSIOpenSession`, the client now parses the
+2. **Server Capability Detection**: During `DSIOpenSession`, the client parses the
    `kServerReplayCacheSize` option from the server's reply to detect replay cache support.
 
 3. **Dynamic Behavior**:
    - If server advertises replay cache support → persistent request IDs enabled
-   - If server doesn't support replay cache → legacy behavior (reset to 0 on reconnect)
+   - If server doesn't support replay cache → request IDs reset to 0 on reconnect
 
 4. **Requests Within the Cache**: While the session's queued requests without a reply, every
    thread's, fill the server's replay cache, a request a thread sends apart (`afpc_dsi_send_async()`)
@@ -319,13 +332,19 @@ Compared to a single shared daemon with per-mount multi threading or multiplexin
 1. Client connects to manager socket `afpfsd-501` (NULL mountpoint)
 2. Sends `AFP_SERVER_COMMAND_EXIT`
 3. Manager daemon:
-   - Sends the exit command to every daemon socket of its user
+   - Sends the exit command to every daemon socket of its user, one at a time
+   - Waits up to 10 seconds for a daemon's first word; a daemon that says it is at work sends what its open
+     files hold, and has 60 seconds (`AFPFSD_IPC_SENDING_WAIT`) to answer
+   - Answers its client with what the daemons said, an error when one lost bytes, gave no answer or still
+     sends
    - Waits up to 10 seconds for the daemons to unmount and end
-   - Sends SIGTERM to a recorded daemon that still runs, and SIGKILL a second later
+   - Sends SIGTERM to a recorded daemon that still runs, and SIGKILL a second later; one that still sends is
+     left to end on its own
    - Waits for its children with `waitpid()`, and releases a mount that a daemon left
    - Exits manager daemon
 
-Result: All mounts unmounted cleanly, no orphaned processes
+Result: every mount is unmounted, but for one whose daemon still sends what its open files hold: that daemon
+ends on its own once it has sent them
 
 **Key Functions**:
 
@@ -575,10 +594,10 @@ in the unit test suite.
 
 ### Overview
 
-The afpcmd command-line utility has been refactored to use the stateless client library (libafpsl)
-instead of directly calling the midlevel API. This change provides several benefits:
+The afpcmd command-line utility uses the stateless client library (libafpsl), not the midlevel API,
+which gives it:
 
-- **No event loop management**: afpcmd no longer needs to integrate with libafpclient's event loop
+- **No event loop management**: afpcmd needs no integration with libafpclient's event loop
 - **Simpler connection handling**: Connection state managed by afpsld daemon
 - **Daemon-based architecture**: Aligns with modern client design patterns
 - **Better fault isolation**: AFP connections survive afpcmd crashes

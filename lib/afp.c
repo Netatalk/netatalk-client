@@ -39,6 +39,7 @@
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "behind.h"
 #include "client.h"
 #include "codepage.h"
 #include "compat.h"
@@ -110,8 +111,8 @@ static int open_connection(const struct addrinfo *address)
 /*!
  * @brief Wait for a connection open_connection() started
  *
- * Leaves the socket blocking, with Nagle's algorithm off, as the session's
- * reads and writes expect.
+ * Leaves the socket blocking, with Nagle's algorithm off, and a send's wait
+ * for room limited to DSI_SEND_LOOK seconds.
  *
  * @param[in] fd       the socket
  * @param[in] timeout  seconds to wait
@@ -120,6 +121,7 @@ static int open_connection(const struct addrinfo *address)
 static int await_connection(int fd, int timeout)
 {
     struct pollfd pfd = { fd, POLLOUT, 0 };
+    const struct timeval look = { DSI_SEND_LOOK, 0 };
     int nodelay = 1;
     int error = 0;
     socklen_t error_len = sizeof(error);
@@ -155,6 +157,13 @@ static int await_connection(int fd, int timeout)
                    sizeof(nodelay)) < 0) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
                        "Could not set TCP_NODELAY on fd=%d: %s",
+                       fd, strerror(errno));
+    }
+
+    /* Without it a send blocks as long as the kernel keeps the connection. */
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &look, sizeof(look)) < 0) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "Could not limit a send's wait for room on fd=%d: %s",
                        fd, strerror(errno));
     }
 
@@ -203,6 +212,8 @@ static void address_text(const struct addrinfo *address,
 
 static struct afp_server *server_base = NULL;
 static pthread_mutex_t server_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Broadcast under server_list_mutex as a volume's unmount or detach ends */
+static pthread_cond_t unmount_ends = PTHREAD_COND_INITIALIZER;
 /* Taken around getpwuid(), whose answer two connects would share */
 static pthread_mutex_t passwd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int auto_shutdown_on_unmount = 0;
@@ -677,17 +688,101 @@ int something_is_attached(struct afp_server * server)
 }
 
 /*!
+ * @brief Whether any of a server's volumes is unmounting or detaching
+ *
+ * @param[in] server  the server, under the server list's lock
+ * @returns 1 when one is
+ */
+static int something_is_unmounting(const struct afp_server *server)
+{
+    for (int i = 0; i < server->num_volumes; i++) {
+        const struct afp_volume *volume = &server->volumes[i];
+
+        if (__atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE)
+                == AFP_VOLUME_UNMOUNTING
+                || volume->attached == AFP_VOLUME_DETACHING) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Find a server's next attached volume
+ *
+ * The volumes are replaced only under this lock, and only with none attached.
+ *
+ * @param[in]     server  the server
+ * @param[in,out] i       the index to look from, left past the volume found
+ * @returns the volume, or NULL without one
+ */
+static struct afp_volume *next_attached(struct afp_server *server, int *i)
+{
+    struct afp_volume *found = NULL;
+    pthread_mutex_lock(&server_list_mutex);
+
+    while (found == NULL && *i < server->num_volumes) {
+        struct afp_volume *volume = &server->volumes[(*i)++];
+
+        if (volume->attached == AFP_VOLUME_ATTACHED) {
+            found = volume;
+        }
+    }
+
+    pthread_mutex_unlock(&server_list_mutex);
+    return found;
+}
+
+/*!
+ * @brief Send the bytes a server's open files hold and wait for their writes
+ *
+ * @param[in] server  the server
+ * @returns 0, or -EIO when bytes that could not leave stay held
+ */
+int afp_server_drain_writes(struct afp_server *server)
+{
+    struct afp_volume *volume;
+    int ret = 0;
+    int i = 0;
+
+    while ((volume = next_attached(server, &i)) != NULL) {
+        if (write_behind_drain_volume(volume) != 0) {
+            ret = -EIO;
+        }
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Give a volume the state its unmount or detach ends in, waking
+ *        afp_server_send_held()
+ *
+ * @param[out] state  the volume's mounted or attached state
+ * @param[in]  value  the state it ends in
+ */
+static void end_unmount(unsigned char *state, unsigned char value)
+{
+    pthread_mutex_lock(&server_list_mutex);
+    __atomic_store_n(state, value, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&unmount_ends);
+    pthread_mutex_unlock(&server_list_mutex);
+}
+
+/*!
  * @brief Detach a volume at unmount
  *
  * Closes the forks still open. Once no volume of the server stays attached,
  * the server logs out and is removed, unless afpsld turned that off.
  *
  * @param[in,out] volume  the attached volume
- * @returns 0, or -1 for NULL
+ * @returns the number of open files with unacknowledged writes, or -1 for NULL
  */
 int afp_detach_volume(struct afp_volume * volume)
 {
     struct afp_server * server;
+    int lost;
 
     if (volume == NULL) {
         return -1;
@@ -696,7 +791,7 @@ int afp_detach_volume(struct afp_volume * volume)
     server = volume->server;
     volume->attached = AFP_VOLUME_DETACHING;
     /* The forks' flushes tell the cache, which empties after them. */
-    remove_fork_list(volume);
+    lost = remove_fork_list(volume);
     dir_cache_purge(volume);
 
     /* A close on a dropped connection would reconnect to send it. */
@@ -707,17 +802,17 @@ int afp_detach_volume(struct afp_volume * volume)
     }
 
     volume->dtrefnum = 0;
-    volume->attached = AFP_VOLUME_DETACHED;
+    end_unmount(&volume->attached, AFP_VOLUME_DETACHED);
 
     if (something_is_attached(server)) {
-        return 0;
+        return lost;
     }
 
     if (auto_disconnect_on_unmount) {
         afp_server_logout(server, DSI_DONT_WAIT);
     }
 
-    return 0;
+    return lost;
 }
 
 /*!
@@ -732,7 +827,7 @@ int afp_unmount_all_volumes(struct afp_server * server)
 
     for (i = 0; i < server->num_volumes; i++) {
         if (server->volumes[i].attached == AFP_VOLUME_ATTACHED
-                && afp_detach_volume(&server->volumes[i])) {
+                && afp_detach_volume(&server->volumes[i]) < 0) {
             return 1;
         }
     }
@@ -744,11 +839,13 @@ int afp_unmount_all_volumes(struct afp_server * server)
  * @brief Unmount a mounted volume and detach it
  *
  * @param[in,out] volume  the volume, or NULL
- * @returns 0, or -1 for a volume not mounted or one the front end keeps
+ * @returns the number of open files with unacknowledged writes, or -1 for a
+ *          volume not mounted or one the front end keeps
  */
 int afp_unmount_volume(struct afp_volume * volume)
 {
     unsigned char mounted = AFP_VOLUME_MOUNTED;
+    int unsent;
 
     if (volume == NULL) {
         return -1;
@@ -761,19 +858,31 @@ int afp_unmount_volume(struct afp_volume * volume)
         return -1;
     }
 
+    /* The files' bytes go first, also where the front end keeps the volume. */
+    unsent = write_behind_drain_volume(volume) != 0;
+
     if (libafpclient->unmount_volume && libafpclient->unmount_volume(volume) != 0) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
                        "FUSE unmount not supported - volume remains mounted on %s",
                        volume->mountpoint);
-        __atomic_store_n(&volume->mounted, AFP_VOLUME_MOUNTED,
-                         __ATOMIC_RELEASE);
+
+        /* With no detach, no file's line tells of them. */
+        if (unsent) {
+            log_for_client(NULL, AFPFSD, LOG_ERR,
+                           "Volume '%s': bytes written to open files could "
+                           "not be sent",
+                           volume->mountpoint);
+        }
+
+        end_unmount(&volume->mounted, AFP_VOLUME_MOUNTED);
         return -1;
     }
 
+    /* Shown detaching before unmounted, it keeps an exit's send waiting. */
+    volume->attached = AFP_VOLUME_DETACHING;
     __atomic_store_n(&volume->mounted, AFP_VOLUME_UNMOUNTED, __ATOMIC_RELEASE);
     /* Detaching the last volume can free its server and volume storage. */
-    afp_detach_volume(volume);
-    return 0;
+    return afp_detach_volume(volume);
 }
 
 
@@ -816,6 +925,8 @@ void afp_free_server(struct afp_server **sp)
     if (!server) {
         return;
     }
+
+    write_behind_stop(server);
 
     if (server->incoming_buffer) {
         free(server->incoming_buffer);
@@ -1341,6 +1452,41 @@ int afp_server_reconnects_here(const struct afp_server *server)
     return reconnecting == server;
 }
 
+/* Broadcast when any server's reconnect ends */
+static pthread_mutex_t reconnect_ends_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t reconnect_ends = PTHREAD_COND_INITIALIZER;
+
+/*!
+ * @brief End a reconnect this thread began, waking await_reconnect()
+ *
+ * @param[in,out] server  the server
+ */
+static void end_reconnect(struct afp_server *server)
+{
+    pthread_mutex_lock(&reconnect_ends_mutex);
+    afp_server_reconnect_end(server);
+    pthread_cond_broadcast(&reconnect_ends);
+    pthread_mutex_unlock(&reconnect_ends_mutex);
+}
+
+/*!
+ * @brief Wait while another thread reconnects a server
+ *
+ * A reconnect ends within the waits of its connect and of its requests.
+ *
+ * @param[in] server  the server
+ */
+static void await_reconnect(const struct afp_server *server)
+{
+    pthread_mutex_lock(&reconnect_ends_mutex);
+
+    while (afp_server_reconnect_is_in_progress(server)) {
+        pthread_cond_wait(&reconnect_ends, &reconnect_ends_mutex);
+    }
+
+    pthread_mutex_unlock(&reconnect_ends_mutex);
+}
+
 /*!
  * @brief Connect a disconnected server again, log in and reopen its volumes,
  *        for the thread that owns its reconnect
@@ -1582,11 +1728,51 @@ error:
 }
 
 /*!
- * @brief Connect a disconnected server again, log in and reopen its volumes
+ * @brief Connect a disconnected server again, for a request or a resume
  *
- * One thread reconnects a server at a time, as reconnect_held() says. The
- * closes kept from before go out once it ends, as no other request is sent
- * while it runs.
+ * A failed resume marks the session asleep before its waiters wake.
+ *
+ * @param[in,out] s       the server
+ * @param[out]    mesg    receives the reason for a failure
+ * @param[in,out] l       bytes of mesg in use
+ * @param[in]     max     capacity of mesg
+ * @param[in]     asleep  whether a reconnect that fails or cannot begin
+ *                        leaves the session marked asleep
+ * @returns 0 once connected, or 1 when another thread reconnects it, and 1
+ *          with errno set when the reconnect fails
+ */
+static int reconnect_server(struct afp_server *s, char *mesg, unsigned int *l,
+                            unsigned int max, int asleep)
+{
+    int ret;
+
+    if (!afp_server_reconnect_try_begin(s)) {
+        if (asleep) {
+            afp_server_set_suspended(s, 1);
+        }
+
+        return 1;
+    }
+
+    ret = reconnect_held(s, mesg, l, max);
+
+    if (ret != 0 && asleep) {
+        afp_server_set_suspended(s, 1);
+    }
+
+    end_reconnect(s);
+
+    if (ret == 0) {
+        close_unclosed_forks(s);
+        /* The session takes the bytes its open files could not send. */
+        write_behind_wake(s);
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Connect a disconnected server again, log in and reopen its volumes
  *
  * @param[in,out] s     the server
  * @param[out]    mesg  receives the reason for a failure
@@ -1598,39 +1784,172 @@ error:
 int afp_server_reconnect(struct afp_server * s, char *mesg,
                          unsigned int *l, unsigned int max)
 {
-    int ret;
+    return reconnect_server(s, mesg, l, max, 0);
+}
 
-    if (!afp_server_reconnect_try_begin(s)) {
-        return 1;
+/*!
+ * @brief Send what open files hold once a server answers again
+ *
+ * The receiver calls it at each reply.
+ *
+ * @param[in,out] s  the server
+ */
+void afp_server_answers_again(struct afp_server *s)
+{
+    int awaited = AFP_ROOM_AWAITED;
+
+    if (__atomic_compare_exchange_n(&s->room, &awaited, AFP_ROOM_BACK, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        write_behind_wake(s);
+    }
+}
+
+/*!
+ * @brief Send the closes kept, where the server has answered since
+ *
+ * Not for the receiver: the closes wait for their replies.
+ *
+ * @param[in,out] s  the server
+ * @returns 1 when the closes kept were tried, 0 when no reply had come since
+ */
+int afp_server_close_kept(struct afp_server *s)
+{
+    int back = AFP_ROOM_BACK;
+
+    if (!__atomic_compare_exchange_n(&s->room, &back, 0, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
     }
 
-    ret = reconnect_held(s, mesg, l, max);
-    afp_server_reconnect_end(s);
+    close_unclosed_forks(s);
+    return 1;
+}
 
-    if (ret == 0) {
-        close_unclosed_forks(s);
+/*!
+ * @brief Reconnect a server whose connection dropped, unless it is suspended
+ *
+ * @param[in,out] s  the server
+ * @returns 0, or -1 for a server that cannot be reached
+ */
+static int connect_dropped(struct afp_server *s)
+{
+    char mesg[MAX_ERROR_LEN];
+
+    for (int again = 0; ; again = 1) {
+        unsigned int l = 0;
+
+        if (afp_server_is_suspended(s)) {
+            return 0;
+        }
+
+        await_reconnect(s);
+
+        /* A resume whose reconnect failed has left its session asleep. */
+        if (afp_server_is_suspended(s)
+                || __atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+                != SERVER_STATE_DISCONNECTED) {
+            return 0;
+        }
+
+        memset(mesg, 0, sizeof(mesg));
+
+        if (afp_server_reconnect(s, mesg, &l, sizeof(mesg)) == 0) {
+            return 0;
+        }
+
+        if (again || !afp_server_reconnect_is_in_progress(s)) {
+            break;
+        }
     }
 
-    return ret;
+    /* The reconnect that refused this one may have ended, connected. */
+    if (__atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+            != SERVER_STATE_DISCONNECTED) {
+        return 0;
+    }
+
+    if (mesg[0] != '\0') {
+        log_for_client(NULL, AFPFSD, LOG_WARNING, "%s", mesg);
+    } else {
+        log_for_client(NULL, AFPFSD, LOG_WARNING, "Could not reconnect to %s",
+                       s->server_name_printable);
+    }
+
+    return -1;
 }
 
 /*!
  * @brief Suspend a server's session
  *
- * The suspended mark stops a request from reconnecting the server.
+ * Marked first, the server's open files hold no more bytes while they drain.
  *
  * @param[in,out] s  the server
- * @returns 0, or -1 when FPZzzzz is refused, not sent or not answered
+ * @returns 0, -EIO when open files still hold bytes, or -1 for another failure
  */
 int afp_server_suspend(struct afp_server *s)
 {
-    if (afp_zzzzz(s)) {
+    int held;
+
+    if (connect_dropped(s) != 0 || afp_server_mark_suspended(s)) {
         return -1;
+    }
+
+    held = afp_server_drain_writes(s);
+
+    /* A daemon's end may have set its own mark over this one meanwhile. */
+    if (held || afp_zzzzz(s)) {
+        afp_server_unmark_suspended(s);
+        return held ? -EIO : -1;
     }
 
     afp_server_set_suspended(s, 1);
     loop_disconnect(s);
     return 0;
+}
+
+/*!
+ * @brief Send what a server's open files hold, before its daemon ends
+ *
+ * @param[in,out] s  the server
+ * @returns 0, or -EIO when an open file has unacknowledged writes
+ */
+int afp_server_send_held(struct afp_server *s)
+{
+    struct afp_volume *volume;
+    int pending = 0;
+    int i = 0;
+    int ret;
+    /* The checks pass over a detaching volume: its unmount ends first. */
+    pthread_mutex_lock(&server_list_mutex);
+
+    while (something_is_unmounting(s)) {
+        pthread_cond_wait(&unmount_ends, &server_list_mutex);
+    }
+
+    pthread_mutex_unlock(&server_list_mutex);
+
+    while (!pending && (volume = next_attached(s, &i)) != NULL) {
+        pending = write_behind_pending(volume);
+    }
+
+    if (pending) {
+        (void) connect_dropped(s);
+    }
+
+    afp_server_set_suspended(s, 1);
+    ret = afp_server_drain_writes(s);
+    i = 0;
+
+    /* The drain reports no fork that failed or that a new session took. */
+    while ((volume = next_attached(s, &i)) != NULL) {
+        if (write_behind_failures(volume) != 0
+                || __atomic_load_n(&volume->lost_writers,
+                                   __ATOMIC_RELAXED) != 0) {
+            ret = -EIO;
+        }
+    }
+
+    return ret;
 }
 
 /*!
@@ -1642,25 +1961,16 @@ int afp_server_suspend(struct afp_server *s)
  * @param[out]    mesg  receives the reason for a failure
  * @param[in,out] l     bytes of mesg in use
  * @param[in]     max   capacity of mesg
- * @returns -1 for a server that is not suspended, else
- *          afp_server_reconnect()'s result
+ * @returns -1 for a server not asleep, else afp_server_reconnect()'s result
  */
 int afp_server_resume(struct afp_server *s, char *mesg, unsigned int *l,
                       unsigned int max)
 {
-    int rc;
-
     if (!afp_server_take_suspended(s)) {
         return -1;
     }
 
-    rc = afp_server_reconnect(s, mesg, l, max);
-
-    if (rc) {
-        afp_server_set_suspended(s, 1);
-    }
-
-    return rc;
+    return reconnect_server(s, mesg, l, max, 1);
 }
 
 /* Run by afp_server_restart() once the password is written, or NULL. */
@@ -1727,7 +2037,7 @@ int afp_server_restart(struct afp_server *s, struct addrinfo *address,
     errno = 0;
     ret = reconnect_held(s, mesg, l, max) == 0 ? 0 : -1;
     explicit_bzero(s->password, sizeof(s->password));
-    afp_server_reconnect_end(s);
+    end_reconnect(s);
 
     if (ret == 0) {
         close_unclosed_forks(s);
@@ -1928,7 +2238,7 @@ int afp_server_open_session(struct afp_server *server)
 
     if (!owner) {
         reconnecting = NULL;
-        afp_server_reconnect_end(server);
+        end_reconnect(server);
     }
 
     return rc;
