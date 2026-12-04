@@ -610,6 +610,26 @@ static int params_hold(const struct dir_cache *c,
 }
 
 /*!
+ * @brief Whether a removal other than dropped came after a request
+ *
+ * @param[in] c           the cache
+ * @param[in] parent_did  the reply's folder
+ * @param[in] cnid        the reply's object, or 0
+ * @param[in] sent        dir_cache_changes() before the request was sent
+ * @param[in] dropped     the folder's removal that does not count, or 0
+ * @returns 1 when one did, or a purge
+ */
+static int removed_but_for(const struct dir_cache *c, unsigned int parent_did,
+                           unsigned int cnid, uint64_t sent, uint64_t dropped)
+{
+    const uint64_t last = c->removals[parent_did % DIR_CACHE_CNID_SLOTS];
+    return c->last_removal > sent
+           || (last > sent && last != dropped)
+           || (cnid != 0
+               && c->cnid_removals[cnid % DIR_CACHE_CNID_SLOTS] > sent);
+}
+
+/*!
  * @brief Whether a removal came after a request about a folder's object
  *
  * @param[in] c           the cache
@@ -621,10 +641,7 @@ static int params_hold(const struct dir_cache *c,
 static int removed_since(const struct dir_cache *c, unsigned int parent_did,
                          unsigned int cnid, uint64_t sent)
 {
-    return c->last_removal > sent
-           || c->removals[parent_did % DIR_CACHE_CNID_SLOTS] > sent
-           || (cnid != 0
-               && c->cnid_removals[cnid % DIR_CACHE_CNID_SLOTS] > sent);
+    return removed_but_for(c, parent_did, cnid, sent, 0);
 }
 
 /*!
@@ -775,23 +792,54 @@ void dir_cache_upsert(struct afp_volume *volume, unsigned int parent_did,
                       const char *name, const struct afp_dirent *e,
                       uint64_t sent)
 {
+    (void) dir_cache_upsert_walked(volume, parent_did, name, e, sent, 0);
+}
+
+/*!
+ * @brief Store the reply of a lookup a walk sent together with its folder's
+ *
+ * A folder dated later drops its child folders. That drop keeps the record
+ * in, as afpd answers in the order written; any other removal keeps it out.
+ *
+ * @param[in,out] volume      volume of the directory
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name, as dir_cache_resolve() gives it
+ * @param[in]     e           the record
+ * @param[in]     sent        dir_cache_changes() before the lookups were sent
+ * @param[in]     dropped     the call's result for the directory's own
+ *                            reply, or 0
+ * @returns the removal counted for the record's child folders, or 0
+ */
+uint64_t dir_cache_upsert_walked(struct afp_volume *volume,
+                                 unsigned int parent_did, const char *name,
+                                 const struct afp_dirent *e, uint64_t sent,
+                                 uint64_t dropped)
+{
     struct dir_cache *c = &volume->cache;
+    const uint64_t *own = &c->removals[e->cnid % DIR_CACHE_CNID_SLOTS];
     time_t now = c->clock();
     time_t wall = c->wall();
     struct dir_cache_entry *entry;
+    uint64_t counted = 0;
     pthread_rwlock_wrlock(&c->lock);
 
-    if (removed_since(c, parent_did, e->cnid, sent)) {
+    if (removed_but_for(c, parent_did, e->cnid, sent, dropped)) {
         entry = find(c, parent_did, name);
 
         if (entry && contradicts(entry, e)) {
             drop(c, entry);
         }
     } else if ((entry = find_or_make(c, parent_did, name)) != NULL) {
+        const uint64_t before = *own;
         store(c, entry, e, sent, now, wall, params_hold(c, entry, e, sent));
+
+        if (before <= sent && *own != before) {
+            counted = *own;
+        }
     }
 
     pthread_rwlock_unlock(&c->lock);
+    return counted;
 }
 
 /*!
@@ -810,12 +858,34 @@ void dir_cache_insert_negative(struct afp_volume *volume,
                                unsigned int parent_did, const char *name,
                                uint64_t sent)
 {
+    dir_cache_insert_negative_walked(volume, parent_did, name, sent, 0);
+}
+
+/*!
+ * @brief Remember that a name a walk asked for with its folder holds nothing
+ *
+ * As dir_cache_insert_negative(), but the removal the folder's own reply
+ * made does not count.
+ *
+ * @param[in,out] volume      volume of the directory
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name, as dir_cache_resolve() gives it
+ * @param[in]     sent        dir_cache_changes() before the lookups were
+ *                            sent
+ * @param[in]     dropped     dir_cache_upsert_walked()'s result for the
+ *                            directory's own reply, or 0
+ */
+void dir_cache_insert_negative_walked(struct afp_volume *volume,
+                                      unsigned int parent_did,
+                                      const char *name, uint64_t sent,
+                                      uint64_t dropped)
+{
     struct dir_cache *c = &volume->cache;
     time_t now = c->clock();
     struct dir_cache_entry *entry;
     pthread_rwlock_wrlock(&c->lock);
 
-    if (removed_since(c, parent_did, 0, sent)) {
+    if (removed_but_for(c, parent_did, 0, sent, dropped)) {
         entry = find(c, parent_did, name);
 
         if (entry && !entry->negative) {
@@ -1555,6 +1625,142 @@ static int next_component(const struct afp_volume *volume, const char **p,
 }
 
 /*!
+ * @brief Give the folder the cache last held at a name, whatever its age
+ *
+ * @param[in]  volume      volume of the directory
+ * @param[in]  parent_did  the directory's ID
+ * @param[in]  name        the name, as dir_cache_resolve() gives it
+ * @param[in]  now         the cache's clock
+ * @param[out] answered    receives 1 when the cache answers for the name,
+ *                         with an identity or an absence that holds
+ * @returns the folder's ID, or 0 for a name without a folder's record
+ */
+static unsigned int last_seen_folder(struct afp_volume *volume,
+                                     unsigned int parent_did,
+                                     const char *name, time_t now,
+                                     int *answered)
+{
+    struct dir_cache *c = &volume->cache;
+    const struct dir_cache_entry *entry;
+    unsigned int id = 0;
+    pthread_rwlock_rdlock(&c->lock);
+    entry = find(c, parent_did, name);
+    *answered = entry != NULL && now < entry->did_expires;
+
+    if (entry != NULL && !entry->negative && entry->e.isdir) {
+        id = entry->e.cnid;
+    }
+
+    pthread_rwlock_unlock(&c->lock);
+    return id;
+}
+
+/*!
+ * @brief Look a path's next directories up together, by the IDs last held
+ *
+ * An answer counts once the one before it names the ID it was asked in.
+ * The last component is the caller's.
+ *
+ * @param[in,out] volume  volume of the path
+ * @param[in,out] did     the directory name is in; on success, the one the
+ *                        last directory looked up is in
+ * @param[in]     name    the first directory, in the spelling the cache keeps
+ * @param[in,out] p       the rest of the path after name; on success, the
+ *                        rest after the last directory looked up
+ * @param[out]    e       receives the last directory's record
+ * @returns 0, or a negative errno: a lookup's or ll_fetch_entries()'s,
+ *          -ENOTDIR for a name that holds a file, or -EIO without a node ID
+ */
+static int fetch_directories(struct afp_volume *volume, unsigned int *did,
+                             const char *name, const char **p,
+                             struct afp_dirent *e)
+{
+    struct afp_dirent entries[AFP_LOOKUPS_TOGETHER];
+    unsigned int dids[AFP_LOOKUPS_TOGETHER];
+    const char *names[AFP_LOOKUPS_TOGETHER];
+    const char *rests[AFP_LOOKUPS_TOGETHER];
+    int results[AFP_LOOKUPS_TOGETHER];
+    char later[AFP_LOOKUPS_TOGETHER - 1][AFPC_MAX_NAME_BYTES];
+    time_t now = volume->cache.clock();
+    unsigned int count = 1;
+    unsigned int id;
+    int answered;
+    uint64_t sent;
+    uint64_t dropped = 0;
+    int n;
+    memset(e, 0, sizeof(*e));
+    memset(entries, 0, sizeof(entries));
+    dids[0] = *did;
+    names[0] = name;
+    rests[0] = *p;
+    id = last_seen_folder(volume, *did, name, now, &answered);
+
+    while (id != 0 && count < AFP_LOOKUPS_TOGETHER) {
+        const char *next = rests[count - 1];
+
+        if (next_component(volume, &next, later[count - 1]) != 1
+                || next[strspn(next, "/")] == '\0') {
+            break;
+        }
+
+        dids[count] = id;
+        id = last_seen_folder(volume, id, later[count - 1], now, &answered);
+
+        if (answered) {
+            break;
+        }
+
+        names[count] = later[count - 1];
+        rests[count++] = next;
+    }
+
+    sent = dir_cache_changes(volume);
+    n = ll_fetch_entries(volume, dids, names, count, entries, results);
+
+    if (n < 0) {
+        return n;
+    }
+
+    if ((unsigned int) n < count) {
+        count = (unsigned int) n;
+    }
+
+    __atomic_add_fetch(&volume->cache.stats.fetches, count, __ATOMIC_RELAXED);
+
+    for (unsigned int i = 0; i < count; i++) {
+        /* Asked in an ID the directory before it does not have. */
+        if (i > 0 && entries[i - 1].cnid != dids[i]) {
+            break;
+        }
+
+        if (results[i] == -ENOENT) {
+            dir_cache_insert_negative_walked(volume, dids[i], names[i], sent,
+                                             dropped);
+        }
+
+        if (results[i]) {
+            return results[i];
+        }
+
+        if (!(entries[i].valid & kFPNodeIDBit)) {
+            return -EIO;
+        }
+
+        dropped = dir_cache_upsert_walked(volume, dids[i], names[i],
+                                          &entries[i], sent, dropped);
+        *e = entries[i];
+        *did = dids[i];
+        *p = rests[i];
+
+        if (!entries[i].isdir) {
+            return -ENOTDIR;
+        }
+    }
+
+    return 0;
+}
+
+/*!
  * @brief Walk a path to its parent's directory ID and its last component
  *
  * @param[in,out] volume      volume of the path
@@ -1599,7 +1805,7 @@ static int resolve_path(struct afp_volume *volume, const char *path,
         if (found == DIR_CACHE_DID && e.isdir) {
             cached = 1;
         } else {
-            ret = dir_cache_fetch(volume, did, name, &e);
+            ret = fetch_directories(volume, &did, name, &p, &e);
             now = volume->cache.clock();
 
             /* A cached ID may name a folder another session moved. */
@@ -1614,15 +1820,6 @@ static int resolve_path(struct afp_volume *volume, const char *path,
 
             if (ret) {
                 return ret;
-            }
-
-            /* A reply without the node ID asked for names no folder. */
-            if (!(e.valid & kFPNodeIDBit)) {
-                return -EIO;
-            }
-
-            if (!e.isdir) {
-                return -ENOTDIR;
             }
         }
 
@@ -1645,8 +1842,8 @@ static int resolve_path(struct afp_volume *volume, const char *path,
 /*!
  * @brief Resolve a path to its parent's directory ID and its last component
  *
- * One lookup per component, and a fetch for each the cache cannot answer.
- * A component missing under a cached ID restarts the walk once, all fresh.
+ * The server is asked for what the cache does not answer, lapsed directories
+ * together. A component missing under a cached ID restarts the walk once.
  *
  * @param[in,out] volume      volume of the path
  * @param[in]     path        UTF-8 path, from the root

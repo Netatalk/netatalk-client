@@ -210,7 +210,7 @@ Installing.
 | `zeroconf`                  | `auto`       | `enabled` fails the configure step without a backend, `disabled` omits  |
 | `zeroconf-backend`          | `auto`       | `avahi` or `dnssd`, `auto` picks Avahi, or DNS-SD on macOS              |
 | `enable-docs`               | `true`       | install the manual pages and these guides                               |
-| `with-testsuite`            | `false`      | build the *vfs_lantest* and *vfs_speedtest* benchmark tools, Linux only |
+| `with-testsuite`            | `false`      | build *vfs_lantest*, *vfs_speedtest* and *afp_pipeline*, Linux only     |
 | `pkg_config_path`           | empty        | additional pkg-config search directories                                |
 | `werror`                    | `true`       | treat compiler warnings as errors                                       |
 
@@ -254,8 +254,8 @@ Compile, then run the unit tests:
     meson test -C build
 
 The unit tests need neither root privileges nor an AFP server. They write their log to
-`build/meson-logs/testlog.txt`. [Benchmarking a mounted filesystem](benchmarks.html) describes the benchmark
-tools that `-Dwith-testsuite=true` builds.
+`build/meson-logs/testlog.txt`. [Benchmarking a mounted filesystem](benchmarks.html) describes *vfs_lantest*
+and *vfs_speedtest*, the benchmark tools that `-Dwith-testsuite=true` installs.
 
 ## Installing
 

@@ -46,6 +46,14 @@ void dir_cache_upsert(struct afp_volume *volume, unsigned int parent_did,
 void dir_cache_insert_negative(struct afp_volume *volume,
                                unsigned int parent_did, const char *name,
                                uint64_t sent);
+uint64_t dir_cache_upsert_walked(struct afp_volume *volume,
+                                 unsigned int parent_did, const char *name,
+                                 const struct afp_dirent *e, uint64_t sent,
+                                 uint64_t dropped);
+void dir_cache_insert_negative_walked(struct afp_volume *volume,
+                                      unsigned int parent_did,
+                                      const char *name, uint64_t sent,
+                                      uint64_t dropped);
 void dir_cache_insert_dir(struct afp_volume *volume, unsigned int parent_did,
                           const char *name, unsigned int did, uint64_t sent);
 uint64_t dir_cache_listing(struct afp_volume *volume);

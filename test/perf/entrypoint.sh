@@ -15,23 +15,32 @@
 # its CSV into the /results directory the caller mounts:
 #   TESTSUITE=lan     vfs_lantest    -> /results/lantest-<mount>.csv
 #   TESTSUITE=speed   vfs_speedtest  -> /results/speedtest-<mount>.csv
+#   TESTSUITE=pipeline afp_pipeline  -> /results/pipeline-<rate>-<delay>.csv, -net.csv
+# The pipeline suite mounts nothing: afp_pipeline looks up the share's files
+# from a client network namespace over a veth pair that tc netem shapes; it
+# needs --privileged and the host kernel's sch_netem.
 # With FLAMEGRAPH set, perf samples the afpfsd processes during the AFP run
 # and writes /results/flamegraph.svg.
 #
 # Environment, beyond the server variables the testsuite entrypoint takes
 # (AFP_USER, AFP_PASS, AFP_GROUP, SHARE_NAME, the afp.conf knobs and
 # AFP_SERVER_CPUS, which pins smbd as well):
-#   TESTSUITE            lan | speed (required)
-#   MOUNTS               afp, smb, or both in run order (default afp)
-#   AFP_TEST_ITERATIONS  iterations, or measured runs per size (default 10)
+#   TESTSUITE            lan | speed | pipeline (required)
+#   MOUNTS               lan, speed: afp, smb, or both in run order (default afp)
+#   AFP_TEST_ITERATIONS  iterations, or measured runs per size (default 10);
+#                        pipeline: lookups per window (default 1024)
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
-#   AFP_VERSION_LABEL    AFP version the mount requests (default 3.4)
+#   AFP_VERSION_LABEL    lan, speed: AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
-#   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
-#                        (default none; needs the host's sch_netem)
-#   TEST_FLAGS           flags placed before the benchmark's own
-#   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
-#   SMB_PORT             smbd port (default 445)
+#   AFP_TEST_DELAY_MS    lan, speed: ms each packet waits on loopback, decimals
+#                        allowed (default none; needs the host's sch_netem)
+#   TEST_FLAGS           lan, speed: flags placed before the benchmark's own
+#   FLAMEGRAPH           lan, speed: profile afpfsd; PERF_FREQ sets the rate (907 Hz)
+#   SMB_PORT             lan, speed: smbd port (default 445)
+#   RATE                 pipeline: the link's rates, comma-separated (default 10gbit)
+#   DELAY                pipeline: the one-way delays asked of netem, comma-separated (default 1ms)
+#   MTU                  pipeline: the veth MTU (default 1500)
+#   AFP_TEST_WINDOWS     pipeline: the windows run (default 1,2,4,8,16,32)
 
 set -eu
 
@@ -186,10 +195,182 @@ run_suite() {
     [ "$rc" -eq 0 ] || RC=$rc
 }
 
+# The pipeline suite's link: a veth pair into a client namespace, whose
+# counters, without offloads or IPv6, hold the session's packets alone.
+SRV_IP=10.99.0.1
+CLI_IP=10.99.0.2
+NS=perfcli
+FILES=64
+
+make_link() {
+    ip netns add "$NS" || fatal "no network namespace could be made; run with --privileged"
+    ip link add v-srv type veth peer name v-cli
+    ip link set v-cli netns "$NS"
+    [ ! -e /proc/sys/net/ipv6/conf/v-srv/disable_ipv6 ] \
+        || echo 1 > /proc/sys/net/ipv6/conf/v-srv/disable_ipv6
+    ip netns exec "$NS" sh -c '[ ! -e /proc/sys/net/ipv6/conf/v-cli/disable_ipv6 ] \
+        || echo 1 > /proc/sys/net/ipv6/conf/v-cli/disable_ipv6'
+    ip addr add "$SRV_IP/24" dev v-srv
+    ip link set v-srv up mtu "${MTU:-1500}"
+    ip netns exec "$NS" ip addr add "$CLI_IP/24" dev v-cli
+    ip netns exec "$NS" ip link set v-cli up mtu "${MTU:-1500}"
+    ip netns exec "$NS" ip link set lo up
+    ethtool -K v-srv tso off gso off gro off > /dev/null
+    ip netns exec "$NS" ethtool -K v-cli tso off gso off gro off > /dev/null
+}
+
+shape_link() {
+    link_rate="$1"
+    link_delay="$2"
+    tc qdisc replace dev v-srv root netem rate "$link_rate" delay "$link_delay" \
+        || fatal "tc netem is unusable; the host kernel needs sch_netem"
+    ip netns exec "$NS" tc qdisc replace dev v-cli root netem rate "$link_rate" delay "$link_delay"
+    # The first exchange resolves the two addresses.
+    ip netns exec "$NS" ping -c 1 -W 10 "$SRV_IP" > /dev/null 2>&1 \
+        || fatal "the server's end of the shaped veth does not answer"
+    round_trip=$(ip netns exec "$NS" ping -c 10 -i 0.2 -q "$SRV_IP" \
+        | sed -n 's|^.*min/avg/max[^=]*= *[0-9.]*/\([0-9.]*\)/.*$|\1|p')
+    [ -n "$round_trip" ] || fatal "ping gave no round trip over the shaped veth"
+}
+
+unshape_link() {
+    ip netns del "$NS" 2> /dev/null || true
+}
+
+# Whether the link is idle: no connection of the namespace is open, and
+# neither end's netem holds a packet.
+link_idle() {
+    [ -z "$(ip netns exec "$NS" ss -Htan | grep -v TIME-WAIT)" ] \
+        && tc -s qdisc show dev v-srv | grep -q 'backlog 0b 0p' \
+        && ip netns exec "$NS" tc -s qdisc show dev v-cli | grep -q 'backlog 0b 0p'
+}
+
+# The client veth's tx_packets tx_bytes rx_packets rx_bytes once the link is
+# idle, polled for 30 s at most. A busy link or an unreadable counter fails.
+veth_counters() {
+    if ! wait_for 30 link_idle; then
+        {
+            echo "the pipeline suite's link is not idle after 30 s; its connections and queues:"
+            ip netns exec "$NS" ss -Htan
+            tc -s qdisc show dev v-srv
+            ip netns exec "$NS" tc -s qdisc show dev v-cli
+        } >&2
+        return 1
+    fi
+
+    counters=
+
+    for f in tx_packets tx_bytes rx_packets rx_bytes; do
+        counter=$(ip netns exec "$NS" cat "/sys/class/net/v-cli/statistics/$f") || counter=
+
+        case "$counter" in
+            '' | *[!0-9]*)
+                echo "the pipeline suite cannot read the client veth's $f counter" >&2
+                return 1
+                ;;
+            *) ;;
+        esac
+
+        counters="$counters$counter "
+    done
+
+    echo "$counters"
+}
+
+# One afp_pipeline run in the client namespace, the veth's counters around it
+# in $before and $after. usage: pipeline_run LOOKUPS WINDOW CSV LOG
+pipeline_run() {
+    run_lookups="$1"
+    run_window="$2"
+    run_csv="$3"
+    run_log="$4"
+    run_rc=0
+    before=$(veth_counters) || return 1
+    # shellcheck disable=SC2086
+    ip netns exec "$NS" $PIN afp_pipeline -n "$run_lookups" -k "$FILES" -w "$run_window" \
+        -u "$AFP_USER" -p "$AFP_PASS" "$SRV_IP" "$SHARE_NAME" pipeline \
+        > "$run_csv" 2>> "$run_log" || run_rc=$?
+    after=$(veth_counters) || return 1
+    return "$run_rc"
+}
+
+# One run per window at one rate and delay. A run with no timed lookups comes
+# first: its counters come off every window's before the division.
+run_pipeline_at() {
+    rate="$1"
+    delay="$2"
+    name="pipeline-$rate-$delay"
+    out="$RESULTS/$name.csv"
+    net="$RESULTS/$name-net.csv"
+    log="$RESULTS/$name-stderr.log"
+    shape_link "$rate" "$delay"
+    echo "==== link at $rate, $delay one way asked: a round trip of $round_trip ms ====" >&2
+    : > "$log"
+    echo "window,lookups,tx_packets,tx_bytes,rx_packets,rx_bytes,tx_packets_per_lookup,rx_packets_per_lookup,tx_bytes_per_lookup,rx_bytes_per_lookup,round_trip_ms" > "$net"
+
+    if ! pipeline_run 0 1 "$out" "$log"; then
+        cat "$log" >&2
+        fatal "the run with no timed lookups failed (afp_pipeline's exit code: $run_rc)"
+    fi
+
+    fixed="$before $after"
+
+    for w in $(echo "${AFP_TEST_WINDOWS:-1,2,4,8,16,32}" | tr ',' ' '); do
+        rc=0
+        pipeline_run "$lookups" "$w" "/tmp/pipeline-$w.csv" "$log" || rc=$?
+        echo "==== pipeline window $w at $rate, $delay one way completed (exit code: $rc) ====" >&2
+
+        if [ "$rc" -ne 0 ]; then
+            RC=$rc
+            continue
+        fi
+
+        tail -n +2 "/tmp/pipeline-$w.csv" >> "$out"
+        echo "$fixed $before $after" | LC_ALL=C awk -v w="$w" -v n="$lookups" -v rt="$round_trip" '{
+            tp = $13 - $9; tb = $14 - $10; rp = $15 - $11; rb = $16 - $12
+            ftp = $5 - $1; ftb = $6 - $2; frp = $7 - $3; frb = $8 - $4
+            printf "%s,%s,%d,%d,%d,%d,%.3f,%.3f,%.1f,%.1f,%s\n", w, n, tp, tb, rp, rb, \
+                (tp - ftp) / n, (rp - frp) / n, (tb - ftb) / n, (rb - frb) / n, rt
+        }' >> "$net"
+    done
+}
+
+# The pipeline suite: every rate of RATE and delay of DELAY against this
+# container's afpd, over one link shaped anew for each.
+run_pipeline() {
+    lookups="${AFP_TEST_ITERATIONS:-1024}"
+
+    case "$lookups" in
+        '' | *[!0-9]*) lookups=0 ;;
+        *) ;;
+    esac
+
+    [ "$lookups" -gt 0 ] || fatal "AFP_TEST_ITERATIONS must be a count above 0"
+    share="${NETATALK_SHARE_DIR:-/mnt/afpshare}"
+    mkdir -p "$share/pipeline"
+    i=0
+
+    while [ "$i" -lt "$FILES" ]; do
+        : > "$share/pipeline/f$i"
+        i=$((i + 1))
+    done
+
+    make_link
+    trap unshape_link EXIT
+    trap 'exit 130' INT TERM
+
+    for rate in $(echo "${RATE:-10gbit}" | tr ',' ' '); do
+        for delay in $(echo "${DELAY:-1ms}" | tr ',' ' '); do
+            run_pipeline_at "$rate" "$delay"
+        done
+    done
+}
+
 case "${TESTSUITE:-}" in
     lan) STEM=lantest ;;
     speed) STEM=speedtest ;;
-    *) fatal "TESTSUITE must be lan or speed" ;;
+    pipeline) ;;
+    *) fatal "TESTSUITE must be lan, speed or pipeline" ;;
 esac
 
 [ -n "${AFP_USER:-}" ] && [ -n "${AFP_PASS:-}" ] && [ -n "${SHARE_NAME:-}" ] \
@@ -211,6 +392,11 @@ TESTSUITE="" /entrypoint.sh >&2 &
 # shellcheck source=/dev/null
 . /integration/lib.sh
 wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
+
+if [ "$TESTSUITE" = pipeline ]; then
+    run_pipeline
+    exit "$RC"
+fi
 
 # Both mounts reach their server over loopback, and so would a CNID daemon:
 # the delay is the link's alone with the CNID store in afpd.

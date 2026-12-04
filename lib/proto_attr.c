@@ -280,7 +280,7 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
 /*!
  * @brief Set an extended attribute's value with FPSetExtAttr
  *
- * The reply's wait grows with the value, at AFP_DATA_BYTES_PER_SECOND.
+ * The request's own wait grows with the value, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in] volume         the object's volume, or NULL
  * @param[in] dirid          the directory the path starts from

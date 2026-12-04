@@ -41,20 +41,51 @@
 
 /* Whether a log message has told of a connection a failed send ends. */
 static int logged_send_end;
+/* The log messages that told of a request timed out, and the seconds the
+ * last of them named. */
+static int logged_timeouts;
+static long logged_timeout_seconds;
+/* The level of the last log message that told of a reply to no request. */
+static int logged_stray_reply_level = -1;
+/* The log messages that told of a request dropped, and the last one's level
+ * and text. */
+static int logged_drops;
+static int logged_dropped_level = -1;
+static char logged_dropped_text[160];
 
 /*!
- * @brief Swallow a log message, noting one that tells of a connection a
- *        failed send ends
+ * @brief Swallow a log message, and note the ones a case checks
  */
 static void discard_log(void *priv, enum logtypes logtype, int loglevel,
                         const char *message)
 {
+    static const char timed_out[] = "Timed out waiting ";
+    const char *seconds = strstr(message, timed_out);
     (void) priv;
     (void) logtype;
-    (void) loglevel;
 
     if (strstr(message, "ending the connection") != NULL) {
         __atomic_store_n(&logged_send_end, 1, __ATOMIC_RELEASE);
+    }
+
+    if (strstr(message, "no idea what this is a reply to") != NULL) {
+        __atomic_store_n(&logged_stray_reply_level, loglevel,
+                         __ATOMIC_RELEASE);
+    }
+
+    if (strstr(message, "Dropping request") != NULL) {
+        /* The text is written and read by the thread that sends. */
+        snprintf(logged_dropped_text, sizeof(logged_dropped_text), "%s",
+                 message);
+        __atomic_store_n(&logged_dropped_level, loglevel, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&logged_drops, 1, __ATOMIC_ACQ_REL);
+    }
+
+    if (seconds != NULL) {
+        __atomic_store_n(&logged_timeout_seconds,
+                         strtol(seconds + sizeof(timed_out) - 1, NULL, 10),
+                         __ATOMIC_RELEASE);
+        __atomic_add_fetch(&logged_timeouts, 1, __ATOMIC_ACQ_REL);
     }
 }
 
@@ -217,6 +248,8 @@ static int session_open(struct session *s, int bufsize)
     s->server->bufsize = bufsize;
     s->server->connect_state = SERVER_STATE_CONNECTED;
     s->server->quantum = 65536;
+    /* Each case's requests name their waits. */
+    s->server->reply_wait = 0;
 
     if (s->server->incoming_buffer == NULL) {
         session_close(s);
@@ -1752,19 +1785,21 @@ out:
     return ret;
 }
 
-/* A sender's thread: one request with a wait, its result and its replies. */
+/* A sender's thread: one request with a wait, its result, its replies and
+ * when its send returned. */
 struct sender {
     struct afp_server *server;
     int wait;
     int result;
     int replies;
+    struct timespec ended;
 };
 
 /*!
  * @brief Send one request and wait for its reply, as a sender's thread does
  *
- * @param[in,out] arg  the sender, whose result receives the send's and
- *                     whose replies counts the replies the request took
+ * @param[in,out] arg  the sender, which receives the send's result, the replies
+ *                     its request took and the time it returned
  * @returns NULL
  */
 static void *send_and_wait(void *arg)
@@ -1777,32 +1812,67 @@ static void *send_and_wait(void *arg)
     result = afpc_dsi_send_with_reply(s->server, (char *) &header,
                                       sizeof(header), s->wait, afpGetVolParms,
                                       &s->replies, record_reply, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &s->ended);
     /* Stored for a test that polls it while the thread runs. */
     __atomic_store_n(&s->result, result, __ATOMIC_RELEASE);
     return NULL;
 }
 
 /*!
- * @brief Wait until the request at the queue's head has a deadline
+ * @brief Wait until a queued request has a deadline
  *
- * A deadline marks a sender in its wait.
+ * A deadline marks a sender in its wait. The queue is read under its lock:
+ * the request is its sender's, and leaves with it.
  *
  * @param[in] server  server whose queue to watch
- * @returns the queued request, or NULL
+ * @param[in] ahead   the requests queued before the one to watch
+ * @returns 1 once that request has its deadline, or 0 after 2 s without one
  */
-static const struct dsi_request *wait_for_deadline(struct afp_server *server)
+static int wait_for_deadline(struct afp_server *server, int ahead)
 {
     for (int i = 0; i < 200; i++) {
-        const struct dsi_request *queued = server->command_requests;
+        const struct dsi_request *p;
+        int waits;
+        pthread_mutex_lock(&server->request_queue_mutex);
+        p = server->command_requests;
 
-        if (queued && queued->deadline.tv_sec != 0) {
-            return queued;
+        for (int n = 0; p != NULL && n < ahead; n++) {
+            p = p->next;
+        }
+
+        waits = p != NULL && p->deadline.tv_sec != 0;
+        pthread_mutex_unlock(&server->request_queue_mutex);
+
+        if (waits) {
+            return 1;
         }
 
         sleep_ms(10);
     }
 
-    return NULL;
+    return 0;
+}
+
+/*!
+ * @brief End a sender's thread whose request may be queued yet
+ *
+ * One failure misses a request not yet queued: the queue fails until the
+ * sender has stored its result.
+ *
+ * @param[in,out] server  the session's server
+ * @param[in]     result  the sender's result, 1 until its thread stores it
+ * @param[in]     thread  the sender's thread, which the call joins
+ */
+static void fail_until_ended(struct afp_server *server, const int *result,
+                             pthread_t thread)
+{
+    while (__atomic_load_n(result, __ATOMIC_ACQUIRE) == 1) {
+        afpc_dsi_fail_request_queue(server, -EIO,
+                                    afp_server_connection_generation(server));
+        sleep_ms(10);
+    }
+
+    pthread_join(thread, NULL);
 }
 
 /*!
@@ -1896,7 +1966,7 @@ static int utest_removal_fails_a_waiting_request(void)
         return 2;
     }
 
-    if (wait_for_deadline(s.server) == NULL) {
+    if (!wait_for_deadline(s.server, 0)) {
         ret = 3;
     }
 
@@ -2506,7 +2576,7 @@ static int utest_answer_as_the_wait_expires_is_the_result(void)
         return 2;
     }
 
-    wait_for_deadline(s.server);
+    wait_for_deadline(s.server, 0);
     /* The sender is in its wait; the answer takes the mutex, so the
      * sender's wait expires before it can read the answer. The removal that
      * ends the send waits for the queue's mutex, which the answer holds. */
@@ -2694,6 +2764,67 @@ static int limit_reads(int fd)
 {
     struct timeval limit = { 10, 0 };
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+}
+
+/*!
+ * @brief Open a session whose peer's reads are limited
+ *
+ * @param[out] s        the session
+ * @param[in]  bufsize  the server's receive buffer size
+ * @returns 0, or -1 with no session open
+ */
+static int limited_session_open(struct session *s, int bufsize)
+{
+    if (session_open(s, bufsize) != 0) {
+        return -1;
+    }
+
+    if (limit_reads(s->peer) != 0) {
+        session_close(s);
+        return -1;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Close a session, the requests its test left queued given up first
+ *
+ * A failed step leaves requests queued; giving each up takes it off the
+ * queue and destroys its condition variable and mutex.
+ *
+ * @param[in,out] s  the session, whose queued requests are the calling
+ *                   test's own
+ */
+static void session_close_given_up(struct session *s)
+{
+    for (;;) {
+        struct dsi_request *left;
+        pthread_mutex_lock(&s->server->request_queue_mutex);
+        left = s->server->command_requests;
+        pthread_mutex_unlock(&s->server->request_queue_mutex);
+
+        if (left == NULL) {
+            break;
+        }
+
+        afpc_dsi_abandon(s->server, left);
+    }
+
+    session_close(s);
+}
+
+/*!
+ * @brief Give the milliseconds between two readings of a clock
+ *
+ * @param[in] from  the earlier reading
+ * @param[in] to    the later one
+ * @returns the milliseconds from the one to the other
+ */
+static long elapsed_ms(const struct timespec *from, const struct timespec *to)
+{
+    return (long)(to->tv_sec - from->tv_sec) * 1000L
+           + (to->tv_nsec - from->tv_nsec) / 1000000L;
 }
 
 /*! A slow handler's state: whether it runs, and whether it has run. */
@@ -3668,6 +3799,2207 @@ static int utest_write_waits_by_its_size(void)
     }
 
     session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief Two requests sent apart are answered in the other order
+ *
+ * Each wait returns with its own reply handled. A send without a wait is
+ * refused, and takes the thread's tie to a fork with it.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_requests_sent_apart_wait_apart(void)
+{
+    struct session s;
+    struct dsi_header first;
+    struct dsi_header second;
+    struct dsi_header got[2];
+    struct dsi_request one;
+    struct dsi_request two;
+    int replies_one = 0;
+    int replies_two = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    afpc_dsi_setup_header(s.server, &first, DSI_DSICommand);
+    afpc_dsi_setup_header(s.server, &second, DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s.server, &one, (char *) &first, sizeof(first),
+                            5, afpGetVolParms, &replies_one,
+                            record_reply) != 0
+            || afpc_dsi_send_async(s.server, &two, (char *) &second,
+                                   sizeof(second), 5, afpGetVolParms,
+                                   &replies_two, record_reply) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)
+            || send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                           ntohs(got[1].requestid), 0) != 0
+            || receive_all(s.server) != 0) {
+        ret = 3;
+    } else if (afpc_dsi_wait(s.server, &two) != 0 || replies_two != 1) {
+        ret = 4;
+    } else if (replies_one != 0) {
+        ret = 5;
+    } else if (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                           ntohs(got[0].requestid), 0) != 0
+               || receive_all(s.server) != 0) {
+        ret = 6;
+    } else if (afpc_dsi_wait(s.server, &one) != 0 || replies_one != 1) {
+        ret = 7;
+    } else if (s.server->command_requests != NULL) {
+        ret = 8;
+    } else {
+        /* The fork is of a session the server is not in. */
+        (void) afpc_dsi_fork(s.server,
+                             afp_server_session_generation(s.server) + 1U, 1);
+        afpc_dsi_setup_header(s.server, &first, DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &one, (char *) &first,
+                                sizeof(first), DSI_DONT_WAIT, afpGetVolParms,
+                                NULL, NULL) != -EINVAL) {
+            ret = 9;
+        } else if (afpc_dsi_send_async(s.server, &one, (char *) &first,
+                                       sizeof(first), 5, afpGetVolParms,
+                                       &replies_one, record_reply) != 0) {
+            ret = 10;
+        } else if (afpc_dsi_abandon(s.server, &one) != ETIMEDOUT) {
+            ret = 11;
+        }
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief The requests after one that goes unanswered are given up
+ *
+ * Of three sent together and unanswered, only the first is waited for and
+ * logged as timed out. Three answered each give their result.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_requests_after_an_unanswered_one_are_given_up(void)
+{
+    static const int waits[3] = { 1, 10, 10 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timespec sent;
+    struct timespec start;
+    struct timespec end;
+    int results[3] = { 1, 1, 1 };
+    int replies = 0;
+    int timeouts;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int round = 0; round < 2 && ret == 0; round++) {
+        clock_gettime(CLOCK_MONOTONIC, &sent);
+
+        for (int i = 0; i < 3 && ret == 0; i++) {
+            afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+            if (afpc_dsi_send_async(s.server, &requests[i],
+                                    (char *) &heads[i], sizeof(heads[i]),
+                                    waits[i], afpGetVolParms, &replies,
+                                    record_reply) != 0) {
+                /* Those sent before it are given up as the session closes. */
+                ret = 2;
+            }
+        }
+
+        if (ret != 0) {
+            break;
+        }
+
+        if (recv(s.peer, got, sizeof(got), MSG_WAITALL)
+                != (ssize_t) sizeof(got)) {
+            ret = 3;
+        }
+
+        for (int i = 0; round == 1 && i < 3 && ret == 0; i++) {
+            if (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                            ntohs(got[i].requestid), 0) != 0) {
+                ret = 4;
+            }
+        }
+
+        if (round == 1 && ret == 0 && receive_all(s.server) != 0) {
+            ret = 5;
+        }
+
+        timeouts = __atomic_load_n(&logged_timeouts, __ATOMIC_ACQUIRE);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        afpc_dsi_wait_all(s.server, requests, 3, results);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+
+        /* The three share the first one's deadline, a second away: 900 ms
+         * allows for the two clocks. */
+        if (ret == 0 && round == 0
+                && (results[0] != ETIMEDOUT || results[1] != ETIMEDOUT
+                    || results[2] != ETIMEDOUT
+                    || elapsed_ms(&sent, &end) < 900
+                    || elapsed_ms(&start, &end) >= 3000)) {
+            ret = 6;
+        } else if (ret == 0 && round == 0
+                   && __atomic_load_n(&logged_timeouts, __ATOMIC_ACQUIRE)
+                   != timeouts + 1) {
+            ret = 9;
+        } else if (ret == 0 && round == 1
+                   && (results[0] != 0 || results[1] != 0 || results[2] != 0
+                       || replies != 3)) {
+            ret = 7;
+        } else if (ret == 0 && s.server->command_requests != NULL) {
+            ret = 8;
+        }
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A wait for requests sent together keeps the answers before a timeout
+ *
+ * Four go out with waits of 10, 10, 10 and 1 s, and the first three are
+ * answered.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_wait_all_keeps_the_answers_before_a_timeout(void)
+{
+    static const int waits[4] = { 10, 10, 10, 1 };
+    struct session s;
+    struct dsi_header heads[4];
+    struct dsi_header got[4];
+    struct dsi_request requests[4];
+    int results[4] = { 1, 1, 1, 1 };
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int i = 0; i < 4; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+    }
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 3;
+    }
+
+    for (int i = 0; i < 3 && ret == 0; i++) {
+        if (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                        ntohs(got[i].requestid), 0) != 0) {
+            ret = 4;
+        }
+    }
+
+    if (ret == 0 && receive_all(s.server) != 0) {
+        ret = 5;
+    }
+
+    afpc_dsi_wait_all(s.server, requests, 4, results);
+
+    if (ret == 0 && (results[0] != 0 || results[1] != 0 || results[2] != 0
+                     || replies != 3)) {
+        ret = 6;
+    } else if (ret == 0 && results[3] != ETIMEDOUT) {
+        ret = 7;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief An answer moves the deadline of a request that already waits
+ *
+ * Two threads send requests with waits of 100 and 1 s. Once the first is
+ * answered, the second, which waits, goes unanswered a second later.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_answer_moves_a_waiting_requests_deadline(void)
+{
+    struct session s;
+    struct sender first;
+    struct sender second;
+    struct dsi_header got[2];
+    struct timespec start;
+    struct timespec now;
+    pthread_t threads[2];
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    first.server = s.server;
+    first.wait = 100;
+    first.result = 1;
+    second.server = s.server;
+    second.wait = 1;
+    second.result = 1;
+
+    if (pthread_create(&threads[0], NULL, send_and_wait, &first) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* The first is written before the second starts, or the test fails. */
+    if (!wait_for_deadline(s.server, 0)
+            || pthread_create(&threads[1], NULL, send_and_wait, &second) != 0) {
+        fail_until_ended(s.server, &first.result, threads[0]);
+        session_close(&s);
+        return 3;
+    }
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 4;
+    }
+
+    /* The pause lets the second sender reach its wait. */
+    sleep_ms(200);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[0].requestid), 0) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 5;
+    }
+
+    do {
+        sleep_ms(10);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (__atomic_load_n(&second.result, __ATOMIC_ACQUIRE) == 1
+             && elapsed_ms(&start, &now) < 10000);
+
+    if (ret == 0
+            && __atomic_load_n(&second.result, __ATOMIC_ACQUIRE) != ETIMEDOUT) {
+        ret = 6;
+    }
+
+    fail_until_ended(s.server, &first.result, threads[0]);
+    fail_until_ended(s.server, &second.result, threads[1]);
+
+    if (ret == 0 && first.result != 0) {
+        ret = 7;
+    } else if (ret == 0 && elapsed_ms(&start, &second.ended) < 900) {
+        ret = 8;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief An answer counts before it is collected
+ *
+ * Of two requests with waits of 100 and 1 s, the first is answered and
+ * stays queued: the second goes unanswered a second after that answer.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_answer_counts_uncollected(void)
+{
+    static const int waits[2] = { 100, 1 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec start;
+    struct timespec end;
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+    }
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 3;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[0].requestid), 0) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 4;
+    }
+
+    gettimeofday(&now, NULL);
+
+    /* The second's deadline is its own wait away, not 100 s. */
+    if (ret == 0 && requests[1].deadline.tv_sec > now.tv_sec + waits[1]) {
+        ret = 5;
+    }
+
+    if (ret == 0) {
+        const int result = afpc_dsi_wait(s.server, &requests[1]);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+
+        if (result != ETIMEDOUT || elapsed_ms(&start, &end) < 900
+                || elapsed_ms(&start, &end) >= 10000) {
+            ret = 6;
+        } else if (afpc_dsi_wait(s.server, &requests[0]) != 0
+                   || replies != 1) {
+            ret = 7;
+        }
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A connection's requests wait apart from another connection's
+ *
+ * A request on a new connection has its own wait, and its answer moves no
+ * deadline on the connection before.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_connections_requests_wait_apart(void)
+{
+    static const int waits[2] = { 100, 1 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec first;
+    struct timeval before;
+    struct timeval now;
+    unsigned int ended = 0;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    gettimeofday(&before, NULL);
+
+    for (int i = 0; i < 2; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+
+        if (i == 0) {
+            ended = afp_server_connection_generation(s.server);
+            afp_server_next_connection_generation(s.server);
+        }
+    }
+
+    gettimeofday(&now, NULL);
+    first = requests[0].deadline;
+
+    if (requests[1].deadline.tv_sec < before.tv_sec + waits[1]
+            || requests[1].deadline.tv_sec > now.tv_sec + waits[1]) {
+        ret = 3;
+    } else if (recv(s.peer, got, sizeof(got), MSG_WAITALL)
+               != (ssize_t) sizeof(got)
+               || send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                              ntohs(got[1].requestid), 0) != 0
+               || receive_all(s.server) != 0) {
+        ret = 4;
+    } else if (requests[0].deadline.tv_sec != first.tv_sec
+               || requests[0].deadline.tv_nsec != first.tv_nsec) {
+        ret = 5;
+    }
+
+    afpc_dsi_fail_request_queue(s.server, -EIO, ended);
+
+    if (ret == 0 && (afpc_dsi_wait(s.server, &requests[0]) != -EIO
+                     || afpc_dsi_wait(s.server, &requests[1]) != 0
+                     || replies != 1)) {
+        ret = 6;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief Whether one time is later than another
+ *
+ * @param[in] a  a time
+ * @param[in] b  another
+ * @returns 1 when a is later than b, 0 otherwise
+ */
+static int later_than(const struct timespec *a, const struct timespec *b)
+{
+    return a->tv_sec > b->tv_sec
+           || (a->tv_sec == b->tv_sec && a->tv_nsec > b->tv_nsec);
+}
+
+/*!
+ * @brief A request written beside awaited ones joins their deadline
+ *
+ * Requests go out with waits of 5, 100 and 5 s: all three have the first
+ * one's deadline.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_beside_awaited_ones_joins_their_deadline(void)
+{
+    static const int waits[3] = { 5, 100, 5 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_request requests[3];
+    struct timespec first = { 0, 0 };
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+
+        if (i == 0) {
+            first = requests[0].deadline;
+        }
+    }
+
+    gettimeofday(&now, NULL);
+
+    if (first.tv_sec > now.tv_sec + waits[0]
+            || requests[0].deadline.tv_sec != first.tv_sec
+            || requests[0].deadline.tv_nsec != first.tv_nsec) {
+        ret = 3;
+    } else if (requests[1].deadline.tv_sec != first.tv_sec
+               || requests[1].deadline.tv_nsec != first.tv_nsec) {
+        ret = 4;
+    } else if (requests[2].deadline.tv_sec != first.tv_sec
+               || requests[2].deadline.tv_nsec != first.tv_nsec) {
+        ret = 5;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A reply gives every awaited request the longest wait among them
+ *
+ * Requests with waits of 2, 5 and 100 s share the first one's deadline. Its
+ * answer gives the other two 100 s from that moment.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_reply_gives_the_awaited_the_longest_wait(void)
+{
+    static const int waits[3] = { 2, 5, 100 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timespec second;
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+    }
+
+    second = requests[1].deadline;
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 3;
+    } else if (second.tv_sec != requests[0].deadline.tv_sec
+               || second.tv_nsec != requests[0].deadline.tv_nsec
+               || requests[2].deadline.tv_sec != second.tv_sec
+               || requests[2].deadline.tv_nsec != second.tv_nsec) {
+        ret = 4;
+    }
+
+    sleep_ms(20);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[0].requestid), 0) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 5;
+    }
+
+    gettimeofday(&now, NULL);
+
+    if (ret == 0 && (requests[2].deadline.tv_sec < now.tv_sec + waits[2] - 1
+                     || requests[2].deadline.tv_sec > now.tv_sec + waits[2])) {
+        ret = 6;
+    } else if (ret == 0
+               && (!later_than(&requests[1].deadline, &second)
+                   || requests[1].deadline.tv_sec
+                   != requests[2].deadline.tv_sec
+                   || requests[1].deadline.tv_nsec
+                   != requests[2].deadline.tv_nsec)) {
+        ret = 7;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request without a limit takes no part in the waits
+ *
+ * Between requests with waits of 100 and 5 s, one without a limit takes no
+ * deadline and lends none: the first's answer leaves the third its 5 s.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_unlimited_request_takes_no_part_in_the_waits(void)
+{
+    static const int waits[3] = { 100, DSI_BLOCK_TIMEOUT, 5 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timespec third;
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close_given_up(&s);
+            return 2;
+        }
+    }
+
+    third = requests[2].deadline;
+
+    if (requests[1].deadline.tv_sec != 0
+            || third.tv_sec != requests[0].deadline.tv_sec
+            || third.tv_nsec != requests[0].deadline.tv_nsec
+            || recv(s.peer, got, sizeof(got), MSG_WAITALL)
+            != (ssize_t) sizeof(got)) {
+        ret = 3;
+    }
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[0].requestid), 0) != 0
+                     || receive_all(s.server) != 0
+                     || afpc_dsi_abandon(s.server, &requests[0]) != 0)) {
+        ret = 4;
+    }
+
+    gettimeofday(&now, NULL);
+
+    if (ret == 0 && (requests[2].deadline.tv_sec > now.tv_sec + waits[2]
+                     || requests[1].deadline.tv_sec != 0)) {
+        ret = 5;
+    }
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[1].requestid), 0) != 0
+                     || receive_all(s.server) != 0
+                     || afpc_dsi_abandon(s.server, &requests[1]) != 0)) {
+        ret = 6;
+    }
+
+    gettimeofday(&now, NULL);
+
+    if (ret == 0 && requests[2].deadline.tv_sec > now.tv_sec + waits[2]) {
+        ret = 7;
+    }
+
+    if (afpc_dsi_abandon(s.server, &requests[2]) != ETIMEDOUT && ret == 0) {
+        ret = 8;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request given up leaves the queue without a wait
+ *
+ * Its late reply is dropped and the request after it is answered. A request
+ * answered before it is given up keeps its result.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_given_up_leaves_at_once(void)
+{
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec start;
+    struct timespec end;
+    int replies[2] = { 0, 0 };
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    afpc_dsi_setup_header(s.server, &heads[0], DSI_DSICommand);
+    afpc_dsi_setup_header(s.server, &heads[1], DSI_DSICommand);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    if (afpc_dsi_send_async(s.server, &requests[0], (char *) &heads[0],
+                            sizeof(heads[0]), 30, afpGetVolParms, &replies[0],
+                            record_reply) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    if (afpc_dsi_abandon(s.server, &requests[0]) != ETIMEDOUT) {
+        ret = 3;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &end);
+
+    /* The request's own wait is 30 s. */
+    if (ret == 0 && (elapsed_ms(&start, &end) >= 10000
+                     || s.server->command_requests != NULL)) {
+        ret = 4;
+    }
+
+    if (ret == 0
+            && afpc_dsi_send_async(s.server, &requests[1], (char *) &heads[1],
+                                   sizeof(heads[1]), 5, afpGetVolParms,
+                                   &replies[1], record_reply) != 0) {
+        ret = 5;
+    }
+
+    if (ret == 0
+            && (recv(s.peer, got, sizeof(got), MSG_WAITALL)
+                != (ssize_t) sizeof(got)
+                || send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                               ntohs(got[0].requestid), 0) != 0
+                || send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                               ntohs(got[1].requestid), 0) != 0
+                || receive_all(s.server) != 0)) {
+        afpc_dsi_abandon(s.server, &requests[1]);
+        ret = 6;
+    }
+
+    /* Answered and not yet waited for, the second keeps its result. */
+    if (ret == 0 && (afpc_dsi_abandon(s.server, &requests[1]) != 0
+                     || replies[0] != 0 || replies[1] != 1)) {
+        ret = 7;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*! A request another thread sends apart and leaves unanswered. */
+struct other_send {
+    struct afp_server *server;
+    struct dsi_request request;
+    struct dsi_header header;
+    int replies;
+    int result;
+};
+
+/*!
+ * @brief Send a request apart, as another thread does
+ *
+ * @param[in,out] arg  the send, whose result receives the send's
+ * @returns NULL
+ */
+static void *send_one_apart(void *arg)
+{
+    struct other_send *o = arg;
+    o->result = afpc_dsi_send_async(o->server, &o->request,
+                                    (char *) &o->header, sizeof(o->header),
+                                    30, afpGetVolParms, &o->replies,
+                                    record_reply);
+    return NULL;
+}
+
+/*!
+ * @brief Have another thread send a request apart, and end
+ *
+ * @param[out] o  the send, whose request stays queued
+ * @param[in]  s  the session
+ * @returns 0 once the request is written, -1 otherwise
+ */
+static int other_thread_sends(struct other_send *o, const struct session *s)
+{
+    pthread_t thread;
+    memset(o, 0, sizeof(*o));
+    o->server = s->server;
+    o->result = 1;
+    afpc_dsi_setup_header(s->server, &o->header, DSI_DSICommand);
+
+    if (pthread_create(&thread, NULL, send_one_apart, o) != 0) {
+        return -1;
+    }
+
+    pthread_join(thread, NULL);
+    return o->result == 0 ? 0 : -1;
+}
+
+/*!
+ * @brief A full replay cache keeps a thread's later request back
+ *
+ * With room for two and a thread's two unanswered, its third answers
+ * -EAGAIN unwritten. Once one is answered it goes out, with the next ID.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_full_replay_cache_keeps_a_later_request_back(void)
+{
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    int replies = 0;
+    int sent = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->supports_replay_cache = 1;
+    s.server->replay_cache_size = 2;
+
+    for (int i = 0; i < 3; i++) {
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+    }
+
+    while (sent < 2
+            && afpc_dsi_send_async(s.server, &requests[sent],
+                                   (char *) &heads[sent], sizeof(heads[sent]),
+                                   30, afpGetVolParms, &replies,
+                                   record_reply) == 0) {
+        sent++;
+    }
+
+    if (sent != 2) {
+        ret = 2;
+    } else if (afpc_dsi_send_async(s.server, &requests[2], (char *) &heads[2],
+                                   sizeof(heads[2]), 30, afpGetVolParms,
+                                   &replies, record_reply) != -EAGAIN) {
+        ret = 3;
+    } else if (recv(s.peer, got, 2 * sizeof(got[0]), MSG_WAITALL)
+               != (ssize_t)(2 * sizeof(got[0]))
+               || recv(s.peer, &got[2], sizeof(got[2]), MSG_DONTWAIT) >= 0) {
+        ret = 4;
+    } else if (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                           ntohs(got[0].requestid), 0) != 0
+               || receive_all(s.server) != 0) {
+        ret = 5;
+    } else if (afpc_dsi_send_async(s.server, &requests[2], (char *) &heads[2],
+                                   sizeof(heads[2]), 30, afpGetVolParms,
+                                   &replies, record_reply) != 0) {
+        ret = 6;
+    } else {
+        if (recv(s.peer, &got[2], sizeof(got[2]), MSG_WAITALL)
+                != (ssize_t) sizeof(got[2])
+                || ntohs(got[2].requestid) != ntohs(got[1].requestid) + 1) {
+            ret = 7;
+        }
+
+        afpc_dsi_abandon(s.server, &requests[2]);
+    }
+
+    for (int i = 0; i < sent; i++) {
+        afpc_dsi_abandon(s.server, &requests[i]);
+    }
+
+    if (ret == 0 && (replies != 1
+                     || s.server->stats.replay_cache_full != 1)) {
+        ret = 8;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A thread's only request sent apart passes a full replay cache
+ *
+ * With room for one and another thread's request unanswered, a thread's
+ * first request sent apart is written, and its second finds no place.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_only_request_passes_a_full_replay_cache(void)
+{
+    struct session s;
+    struct other_send other;
+    struct dsi_header heads[2];
+    struct dsi_header got[3];
+    struct dsi_request requests[2];
+    int replies = 0;
+    int sent = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->supports_replay_cache = 1;
+    s.server->replay_cache_size = 1;
+    afpc_dsi_setup_header(s.server, &heads[0], DSI_DSICommand);
+    afpc_dsi_setup_header(s.server, &heads[1], DSI_DSICommand);
+
+    if (other_thread_sends(&other, &s) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    if (afpc_dsi_send_async(s.server, &requests[0], (char *) &heads[0],
+                            sizeof(heads[0]), 30, afpGetVolParms, &replies,
+                            record_reply) != 0) {
+        ret = 3;
+    } else {
+        sent = 1;
+    }
+
+    if (ret == 0
+            && afpc_dsi_send_async(s.server, &requests[1], (char *) &heads[1],
+                                   sizeof(heads[1]), 30, afpGetVolParms,
+                                   &replies, record_reply) != -EAGAIN) {
+        ret = 4;
+    } else if (ret == 0
+               && (recv(s.peer, got, 2 * sizeof(got[0]), MSG_WAITALL)
+                   != (ssize_t)(2 * sizeof(got[0]))
+                   || send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                  ntohs(got[1].requestid), 0) != 0
+                   || receive_all(s.server) != 0)) {
+        ret = 5;
+    } else if (ret == 0
+               && afpc_dsi_send_async(s.server, &requests[1],
+                                      (char *) &heads[1], sizeof(heads[1]),
+                                      30, afpGetVolParms, &replies,
+                                      record_reply) != 0) {
+        ret = 6;
+    } else if (ret == 0) {
+        sent = 2;
+
+        if (recv(s.peer, &got[2], sizeof(got[2]), MSG_WAITALL)
+                != (ssize_t) sizeof(got[2])
+                || replies != 1 || other.replies != 0) {
+            ret = 7;
+        }
+    }
+
+    for (int i = 0; i < sent; i++) {
+        afpc_dsi_abandon(s.server, &requests[i]);
+    }
+
+    afpc_dsi_abandon(s.server, &other.request);
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request of a thread that has ended is no later thread's own
+ *
+ * A thread sends a request apart and ends. The next thread, which can run
+ * under the same thread ID, has no request out: its only request passes.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_ended_threads_request_is_no_later_threads(void)
+{
+    struct session s;
+    struct other_send first;
+    struct other_send second;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->supports_replay_cache = 1;
+    s.server->replay_cache_size = 1;
+
+    if (other_thread_sends(&first, &s) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    if (other_thread_sends(&second, &s) != 0) {
+        ret = 3;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request given up gives its place in the replay cache back
+ *
+ * With room for one request and a thread's first unanswered, its second
+ * finds no place. The first given up, the second goes out.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_given_up_gives_its_place_back(void)
+{
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->supports_replay_cache = 1;
+    s.server->replay_cache_size = 1;
+    afpc_dsi_setup_header(s.server, &heads[0], DSI_DSICommand);
+    afpc_dsi_setup_header(s.server, &heads[1], DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s.server, &requests[0], (char *) &heads[0],
+                            sizeof(heads[0]), 30, afpGetVolParms, &replies,
+                            record_reply) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    if (afpc_dsi_send_async(s.server, &requests[1], (char *) &heads[1],
+                            sizeof(heads[1]), 30, afpGetVolParms, &replies,
+                            record_reply) != -EAGAIN) {
+        ret = 3;
+    }
+
+    if (afpc_dsi_abandon(s.server, &requests[0]) != ETIMEDOUT && ret == 0) {
+        ret = 4;
+    }
+
+    if (ret == 0
+            && afpc_dsi_send_async(s.server, &requests[1], (char *) &heads[1],
+                                   sizeof(heads[1]), 30, afpGetVolParms,
+                                   &replies, record_reply) != 0) {
+        ret = 5;
+    } else if (ret == 0) {
+        if (recv(s.peer, got, sizeof(got), MSG_WAITALL)
+                != (ssize_t) sizeof(got)) {
+            ret = 6;
+        }
+
+        afpc_dsi_abandon(s.server, &requests[1]);
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*! A thread that sends a request apart, then one waited for in one call. */
+struct two_sends {
+    struct afp_server *server;
+    struct dsi_request first;
+    struct dsi_header heads[2];
+    int replies;
+    int sent;   /*!< whether the first went out */
+    int result; /*!< the second's result, 1 until the thread stores it */
+};
+
+/*!
+ * @brief Send a request apart, then one that is waited for in the same call
+ *
+ * @param[in,out] arg  the sends, whose result receives the second's
+ * @returns NULL
+ */
+static void *send_apart_then_waited_for(void *arg)
+{
+    struct two_sends *t = arg;
+    int result = -EIO;
+
+    if (afpc_dsi_send_async(t->server, &t->first, (char *) &t->heads[0],
+                            sizeof(t->heads[0]), 30, afpGetVolParms,
+                            &t->replies, record_reply) == 0) {
+        t->sent = 1;
+        result = afpc_dsi_send_with_reply(t->server, (char *) &t->heads[1],
+                                          sizeof(t->heads[1]), 30,
+                                          afpGetVolParms, &t->replies,
+                                          record_reply, NULL);
+    }
+
+    __atomic_store_n(&t->result, result, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
+ * @brief A thread's single request is written at a full replay cache
+ *
+ * With room for one and a thread's own request unanswered, its request sent
+ * and waited for in one call is written and answered.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_single_request_passes_a_full_replay_cache(void)
+{
+    struct session s;
+    struct two_sends sends;
+    struct dsi_header got[2];
+    pthread_t thread;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->supports_replay_cache = 1;
+    s.server->replay_cache_size = 1;
+    memset(&sends, 0, sizeof(sends));
+    sends.server = s.server;
+    sends.result = 1;
+    afpc_dsi_setup_header(s.server, &sends.heads[0], DSI_DSICommand);
+    afpc_dsi_setup_header(s.server, &sends.heads[1], DSI_DSICommand);
+
+    if (pthread_create(&thread, NULL, send_apart_then_waited_for,
+                       &sends) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* A second frame held back for a place does not come: the first has
+     * no reply for as long as the peer's read waits. */
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 3;
+    } else if (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                           ntohs(got[1].requestid), 0) != 0
+               || receive_all(s.server) != 0) {
+        ret = 4;
+    }
+
+    for (int i = 0; ret == 0 && i < 1000
+            && __atomic_load_n(&sends.result, __ATOMIC_ACQUIRE) == 1; i++) {
+        sleep_ms(10);
+    }
+
+    fail_until_ended(s.server, &sends.result, thread);
+
+    if (ret == 0 && (!sends.sent || sends.result != 0 || sends.replies != 1)) {
+        ret = 5;
+    } else if (ret == 0
+               && afpc_dsi_abandon(s.server, &sends.first) != ETIMEDOUT) {
+        ret = 6;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief Send requests apart and have the peer take their frames
+ *
+ * @param[in,out] s         the session
+ * @param[out]    requests  receives the requests, which stay queued
+ * @param[out]    heads     storage for their frames
+ * @param[out]    got       receives the frames as the peer read them
+ * @param[in]     waits     each request's wait in seconds
+ * @param[in]     count     how many to send
+ * @param[in,out] replies   counts the replies the requests take
+ * @returns 0, or -1 when a send failed or the peer did not read them all
+ */
+static int send_apart(struct session *s, struct dsi_request *requests,
+                      struct dsi_header *heads, struct dsi_header *got,
+                      const int *waits, int count, int *replies)
+{
+    for (int i = 0; i < count; i++) {
+        afpc_dsi_setup_header(s->server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s->server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                replies, record_reply) != 0) {
+            return -1;
+        }
+    }
+
+    return recv(s->peer, got, (size_t) count * sizeof(got[0]), MSG_WAITALL)
+           == (ssize_t)((size_t) count * sizeof(got[0])) ? 0 : -1;
+}
+
+/*!
+ * @brief Answer a request the peer read, and read the clock
+ *
+ * @param[in,out] s    the session
+ * @param[in]     got  the request's frame as the peer read it
+ * @param[out]    now  receives the time after the client took the reply
+ * @returns 0, or -1 when the reply did not reach the client
+ */
+static int answer(struct session *s, const struct dsi_header *got,
+                  struct timeval *now)
+{
+    const int rc = send_header(s->peer, DSI_REPLY, DSI_DSICommand,
+                               ntohs(got->requestid), 0) != 0
+                   || receive_all(s->server) != 0 ? -1 : 0;
+    gettimeofday(now, NULL);
+    return rc;
+}
+
+/*!
+ * @brief An answered request lends no deadline
+ *
+ * A request with a wait of 100 s is answered and stays queued. One written
+ * then has its own wait of 2 s, and one of 5 s behind it joins that.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_answered_request_lends_no_deadline(void)
+{
+    static const int waits[3] = { 100, 2, 5 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timeval before = { 0, 0 };
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_apart(&s, requests, heads, got, waits, 1, &replies) != 0) {
+        ret = 2;
+    } else if (answer(&s, &got[0], &before) != 0) {
+        ret = 3;
+    } else if (send_apart(&s, &requests[1], &heads[1], &got[1], &waits[1], 2,
+                          &replies) != 0) {
+        ret = 4;
+    }
+
+    gettimeofday(&now, NULL);
+
+    if (ret == 0 && (requests[1].deadline.tv_sec < before.tv_sec + waits[1]
+                     || requests[1].deadline.tv_sec > now.tv_sec + waits[1]
+                     || requests[2].deadline.tv_sec
+                     != requests[1].deadline.tv_sec
+                     || requests[2].deadline.tv_nsec
+                     != requests[1].deadline.tv_nsec)) {
+        ret = 5;
+    } else if (ret == 0 && (afpc_dsi_abandon(s.server, &requests[0]) != 0
+                            || replies != 1)) {
+        ret = 6;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request whose deadline has passed lends no deadline
+ *
+ * A request stays queued, unanswered, past its deadline. One written then
+ * has its own wait from its write, and the next joins that.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_passed_deadline_is_not_joined(void)
+{
+    static const int waits[3] = { 1, 5, 9 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_apart(&s, requests, heads, got, waits, 1, &replies) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    sleep_ms(1100);
+    gettimeofday(&now, NULL);
+
+    if (send_apart(&s, &requests[1], &heads[1], &got[1], &waits[1], 2,
+                   &replies) != 0) {
+        ret = 3;
+    } else if (requests[1].deadline.tv_sec < now.tv_sec + waits[1]
+               || requests[1].deadline.tv_sec > now.tv_sec + waits[1] + 1) {
+        ret = 4;
+    } else if (requests[2].deadline.tv_sec != requests[1].deadline.tv_sec
+               || requests[2].deadline.tv_nsec
+               != requests[1].deadline.tv_nsec) {
+        ret = 5;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A reply after the deadline restarts the queued requests' waits
+ *
+ * Two requests stay queued past the deadline they share. The first one's
+ * late reply is its result, and gives the second a wait from that moment.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_reply_after_the_deadline_restarts_the_queued(void)
+{
+    static const int waits[2] = { 1, 1 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec least;
+    struct timeval before;
+    struct timeval now;
+    int results[2] = { 1, 1 };
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_apart(&s, requests, heads, got, waits, 2, &replies) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    /* The reply lands between the two readings, which bound the second's
+     * new deadline. */
+    sleep_ms(1100);
+    gettimeofday(&before, NULL);
+    least.tv_sec = before.tv_sec + waits[1];
+    least.tv_nsec = (long) before.tv_usec * 1000L;
+
+    if (answer(&s, &got[0], &now) != 0) {
+        ret = 3;
+    } else if (later_than(&least, &requests[1].deadline)
+               || requests[1].deadline.tv_sec > now.tv_sec + waits[1]) {
+        ret = 4;
+    } else if (answer(&s, &got[1], &now) != 0) {
+        ret = 5;
+    }
+
+    if (ret == 0) {
+        afpc_dsi_wait_all(s.server, requests, 2, results);
+
+        if (results[0] != 0 || results[1] != 0 || replies != 2) {
+            ret = 6;
+        }
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/* A thread that waits for a request sent apart, and its wait's result. */
+struct collector {
+    struct afp_server *server;
+    struct dsi_request *request;
+    int result;
+};
+
+/*!
+ * @brief Wait for a request sent apart, as its sender's thread does
+ *
+ * @param[in,out] arg  the collector, whose result receives the wait's
+ * @returns NULL
+ */
+static void *collect_one(void *arg)
+{
+    struct collector *c = arg;
+    int result = afpc_dsi_wait(c->server, c->request);
+    /* Stored for a test that polls it while the thread runs. */
+    __atomic_store_n(&c->result, result, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
+ * @brief Send one request apart under a command, and have the peer read it
+ *
+ * @param[in,out] s           the session
+ * @param[out]    request     receives the request, which stays queued
+ * @param[out]    head        storage for its frame
+ * @param[out]    got         receives the frame as the peer read it
+ * @param[in]     subcommand  its AFP command
+ * @param[in,out] replies     counts the replies the request takes
+ * @returns 0, or -1 when the send failed or the peer did not read the frame
+ */
+static int send_one_as(struct session *s, struct dsi_request *request,
+                       struct dsi_header *head, struct dsi_header *got,
+                       unsigned char subcommand, int *replies)
+{
+    afpc_dsi_setup_header(s->server, head, DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s->server, request, (char *) head, sizeof(*head),
+                            5, subcommand, replies, record_reply) != 0) {
+        return -1;
+    }
+
+    return recv(s->peer, got, sizeof(*got), MSG_WAITALL)
+           == (ssize_t) sizeof(*got) ? 0 : -1;
+}
+
+/* The requests of the case of a taken ID: four held, four that take their
+ * IDs, and the thread that waits for the third. */
+struct taken_ids {
+    struct session s;
+    struct dsi_header heads[8];
+    struct dsi_header got[8];
+    struct dsi_request requests[8];
+    struct collector waiting;
+    pthread_t thread;
+    int replies;
+    char expected[sizeof(logged_dropped_text)];
+};
+
+/*!
+ * @brief Tell whether a number of messages have told of a request dropped
+ *
+ * @param[in] count  the number expected
+ * @returns 1 when that many have, 0 otherwise
+ */
+static int drops_logged(int count)
+{
+    return __atomic_load_n(&logged_drops, __ATOMIC_ACQUIRE) == count;
+}
+
+/*!
+ * @brief Leave queued the four requests whose IDs the case takes again
+ *
+ * @param[in,out] t  the case's requests
+ * @returns 0 with the thread in its wait, 2 where a request was not sent or
+ *          the first not answered, or 3 where the thread did not start
+ */
+static int taken_ids_hold(struct taken_ids *t)
+{
+    static const int waits[4] = { 5, DSI_BLOCK_TIMEOUT, 10, 5 };
+    struct timeval now;
+
+    if (send_apart(&t->s, t->requests, t->heads, t->got, waits, 4,
+                   &t->replies) != 0
+            || answer(&t->s, &t->got[0], &now) != 0 || t->replies != 1) {
+        return 2;
+    }
+
+    /* The fourth request is one queued on the connection before this one. */
+    pthread_mutex_lock(&t->s.server->request_queue_mutex);
+    t->requests[3].connection_generation--;
+    pthread_mutex_unlock(&t->s.server->request_queue_mutex);
+    t->waiting.server = t->s.server;
+    t->waiting.request = &t->requests[2];
+    t->waiting.result = 1;
+
+    if (pthread_create(&t->thread, NULL, collect_one, &t->waiting) != 0) {
+        return 3;
+    }
+
+    /* The thread is in its wait once the pause is over. The counter then
+     * stands one below the ID the first request holds. */
+    sleep_ms(200);
+    t->s.server->lastrequestid =
+        (unsigned short)(t->requests[0].requestid - 1);
+    __atomic_store_n(&logged_drops, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&logged_dropped_level, -1, __ATOMIC_RELEASE);
+    snprintf(t->expected, sizeof(t->expected),
+             "Dropping request %d, %s: its ID is taken again",
+             t->requests[1].requestid, afp_get_command_name(afpGetVolParms));
+    return 0;
+}
+
+/*!
+ * @brief Send the request that takes a held request's ID
+ *
+ * @param[in,out] t  the case's requests
+ * @param[in]     i  which of the four held requests
+ * @returns 1 when the request went out under that ID, 0 otherwise
+ */
+static int taken_ids_take(struct taken_ids *t, int i)
+{
+    return send_one_as(&t->s, &t->requests[4 + i], &t->heads[4 + i],
+                       &t->got[4 + i], afpGetSrvrParms, &t->replies) == 0
+           && t->requests[4 + i].requestid == t->requests[i].requestid
+           && ntohs(t->got[4 + i].requestid) == t->requests[i].requestid;
+}
+
+/*!
+ * @brief Take the IDs of the answered request and of the one without a limit
+ *
+ * @param[in,out] t  the case's requests
+ * @returns 0, or the step that failed: 4 the answered request, 5 the drop,
+ *          6 its message
+ */
+static int taken_ids_first_two(struct taken_ids *t)
+{
+    if (!taken_ids_take(t, 0) || t->requests[0].return_code != 0
+            || !drops_logged(0)) {
+        return 4;
+    }
+
+    if (!taken_ids_take(t, 1) || !t->requests[1].done_waiting
+            || t->requests[1].return_code != ETIMEDOUT) {
+        return 5;
+    }
+
+    return drops_logged(1)
+           && __atomic_load_n(&logged_dropped_level, __ATOMIC_ACQUIRE)
+           == LOG_INFO
+           && strcmp(logged_dropped_text, t->expected) == 0 ? 0 : 6;
+}
+
+/*!
+ * @brief Take the ID of the request a thread waits for
+ *
+ * The thread's deadline is 10 s after the first request's answer.
+ *
+ * @param[in,out] t  the case's requests
+ * @returns 0, 7 where the ID was not taken, or 8 where the thread was not
+ *          back with a timeout within 5 s
+ */
+static int taken_ids_wake(struct taken_ids *t)
+{
+    struct timespec start;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    if (!taken_ids_take(t, 2)) {
+        return 7;
+    }
+
+    do {
+        sleep_ms(10);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (__atomic_load_n(&t->waiting.result, __ATOMIC_ACQUIRE) == 1
+             && elapsed_ms(&start, &now) < 5000);
+
+    return __atomic_load_n(&t->waiting.result, __ATOMIC_ACQUIRE) == ETIMEDOUT
+           && drops_logged(2) ? 0 : 8;
+}
+
+/*!
+ * @brief Take the old connection's ID, and answer the second ID's request
+ *
+ * @param[in,out] t  the case's requests
+ * @returns 0, or the step that failed: 9 the earlier connection's request,
+ *          10 the reply under the second ID or a sender's result
+ */
+static int taken_ids_rest(struct taken_ids *t)
+{
+    struct timeval now;
+
+    if (!taken_ids_take(t, 3) || t->requests[3].done_waiting
+            || !drops_logged(2)) {
+        return 9;
+    }
+
+    return answer(&t->s, &t->got[5], &now) == 0 && t->replies == 2
+           && afpc_dsi_wait(t->s.server, &t->requests[5]) == 0
+           && afpc_dsi_wait(t->s.server, &t->requests[1]) == ETIMEDOUT
+           && afpc_dsi_wait(t->s.server, &t->requests[0]) == 0 ? 0 : 10;
+}
+
+/*!
+ * @brief A request still unanswered when its ID is taken again is dropped
+ *
+ * Four requests stay queued: one answered, one without a limit, one a
+ * thread waits for, one of the connection before. Four more take their IDs.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_under_a_taken_id_is_dropped(void)
+{
+    struct taken_ids t;
+    int ret;
+
+    if (limited_session_open(&t.s, 4096) != 0) {
+        return 1;
+    }
+
+    /* The session's connection is its second. */
+    afp_server_next_connection_generation(t.s.server);
+    t.replies = 0;
+    ret = taken_ids_hold(&t);
+
+    if (ret == 0) {
+        ret = taken_ids_first_two(&t);
+
+        if (ret == 0) {
+            ret = taken_ids_wake(&t);
+        }
+
+        fail_until_ended(t.s.server, &t.waiting.result, t.thread);
+    }
+
+    if (ret == 0) {
+        ret = taken_ids_rest(&t);
+    }
+
+    session_close_given_up(&t.s);
+    return ret;
+}
+
+/* A request part of whose reply has arrived, and the one that takes its ID:
+ * REPLY_PART of the reply's REPLY_WHOLE bytes arrive first. */
+struct reply_under_way {
+    struct session s;
+    struct dsi_request requests[2];
+    struct afp_rx_buffer rx[2];
+    char data[2][5000];
+    int replies[2];
+};
+
+enum { REPLY_WHOLE = 2000, REPLY_PART = 100 };
+
+/*!
+ * @brief Open the case's session, its requests' buffers and counts empty
+ *
+ * @param[out] u  the case's requests
+ * @returns 0, or -1 with no session open
+ */
+static int under_way_open(struct reply_under_way *u)
+{
+    if (limited_session_open(&u->s, 4096) != 0) {
+        return -1;
+    }
+
+    memset(u->replies, 0, sizeof(u->replies));
+
+    for (int i = 0; i < 2; i++) {
+        u->rx[i].data = u->data[i];
+        u->rx[i].maxsize = sizeof(u->data[i]);
+        u->rx[i].size = 0;
+        u->rx[i].errorcode = 0;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Give where the reply of one of the two requests goes
+ *
+ * @param[in,out] u     the case's requests
+ * @param[in]     i     which request
+ * @param[in]     read  whether it is a read
+ * @returns its buffer for a read, its count of replies otherwise
+ */
+static void *under_way_other(struct reply_under_way *u, int i, int read)
+{
+    return read ? (void *) &u->rx[i] : (void *) &u->replies[i];
+}
+
+/*!
+ * @brief Queue the first request and have part of its reply arrive
+ *
+ * A read's reply streams into its buffer; another's collects in the
+ * receive buffer.
+ *
+ * @param[in,out] u        the case's requests
+ * @param[in]     read     whether the request is a read
+ * @param[in]     payload  the reply's payload
+ * @returns 0, 2 where the peer could not write, or 3 where the receiver has
+ *          not taken that part
+ */
+static int under_way_begin(struct reply_under_way *u, int read,
+                           const char *payload)
+{
+    queue_request(u->s.server, &u->requests[0], 11,
+                  read ? afpReadExt : afpGetVolParms,
+                  under_way_other(u, 0, read), read ? NULL : &record_reply);
+
+    if (send_header(u->s.peer, DSI_REPLY, DSI_DSICommand, 11, REPLY_WHOLE)
+            != 0 || write(u->s.peer, payload, REPLY_PART) != REPLY_PART) {
+        return 2;
+    }
+
+    return receive_all(u->s.server) == 0
+           && u->s.server->stream_read + (size_t) u->s.server->data_read
+           == sizeof(struct dsi_header) + REPLY_PART ? 0 : 3;
+}
+
+/*!
+ * @brief Send the second request, which takes the first one's ID
+ *
+ * @param[in,out] u     the case's requests
+ * @param[in]     read  whether the request is a read
+ * @returns 0, 4 where it did not go out under that ID, or 5 where the first
+ *          request was not dropped as one timed out
+ */
+static int under_way_take(struct reply_under_way *u, int read)
+{
+    struct dsi_header head;
+    struct dsi_header got;
+    /* The counter stands one below the ID the first request holds. */
+    u->s.server->lastrequestid = 10;
+    afpc_dsi_setup_header(u->s.server, &head, DSI_DSICommand);
+
+    if (afpc_dsi_send_async(u->s.server, &u->requests[1], (char *) &head,
+                            sizeof(head), 5,
+                            read ? afpReadExt : afpGetVolParms,
+                            under_way_other(u, 1, read),
+                            read ? NULL : &record_reply) != 0
+            || recv(u->s.peer, &got, sizeof(got), MSG_WAITALL)
+            != (ssize_t) sizeof(got) || ntohs(got.requestid) != 11) {
+        return 4;
+    }
+
+    return u->requests[0].done_waiting
+           && u->requests[0].return_code == ETIMEDOUT ? 0 : 5;
+}
+
+/*!
+ * @brief Have the rest of the dropped request's reply arrive
+ *
+ * The rest goes the way of a reply to no request: logged at the information
+ * level, counted, and given to neither request.
+ *
+ * @param[in,out] u        the case's requests
+ * @param[in]     payload  the reply's payload
+ * @returns 0, or the step that failed: 6 the receiver, 7 a request given the
+ *          rest, 8 its log line or its count
+ */
+static int under_way_rest(struct reply_under_way *u, const char *payload)
+{
+    const unsigned int held = u->rx[0].size;
+    const uint64_t runts = u->s.server->stats.runt_packets;
+    __atomic_store_n(&logged_stray_reply_level, -1, __ATOMIC_RELEASE);
+
+    if (write(u->s.peer, payload + REPLY_PART, REPLY_WHOLE - REPLY_PART)
+            != REPLY_WHOLE - REPLY_PART || receive_all(u->s.server) != 0) {
+        return 6;
+    }
+
+    if (u->requests[1].done_waiting || u->rx[0].size != held
+            || u->rx[1].size != 0 || u->replies[0] != 0
+            || u->replies[1] != 0) {
+        return 7;
+    }
+
+    return u->s.server->stats.runt_packets > runts
+           && __atomic_load_n(&logged_stray_reply_level, __ATOMIC_ACQUIRE)
+           == LOG_INFO ? 0 : 8;
+}
+
+/*!
+ * @brief Send the second request's own reply
+ *
+ * @param[in,out] u     the case's requests
+ * @param[in]     read  whether the request is a read
+ * @returns 0, or the step that failed: 9 the receiver, 10 no answer, 11 not
+ *          the reply's, 12 a frame left in the buffer
+ */
+static int under_way_answer(struct reply_under_way *u, int read)
+{
+    char payload[300];
+    memset(payload, 'q', sizeof(payload));
+
+    if (send_frame(u->s.peer, DSI_REPLY, DSI_DSICommand, 11, payload,
+                   read ? sizeof(payload) : 4) != 0
+            || receive_all(u->s.server) != 0) {
+        return 9;
+    }
+
+    if (!u->requests[1].done_waiting || u->requests[1].return_code != 0) {
+        return 10;
+    }
+
+    if (read ? u->rx[1].size != sizeof(payload)
+            || memcmp(u->data[1], payload, sizeof(payload)) != 0
+            : u->replies[1] != 1) {
+        return 11;
+    }
+
+    return u->s.server->data_read == 0 && buffer_kept(&u->s) ? 0 : 12;
+}
+
+/*!
+ * @brief Drop a request mid-reply, and answer the one that took its ID
+ *
+ * @param[in] first_read   whether the dropped request is a read
+ * @param[in] second_read  whether the request that takes its ID is a read
+ * @returns 0, or the number of the step that failed
+ */
+static int drop_a_request_under_way(int first_read, int second_read)
+{
+    struct reply_under_way u;
+    char payload[REPLY_WHOLE];
+    int ret;
+
+    if (under_way_open(&u) != 0) {
+        return 1;
+    }
+
+    memset(payload, 'p', sizeof(payload));
+    ret = under_way_begin(&u, first_read, payload);
+
+    if (ret == 0) {
+        ret = under_way_take(&u, second_read);
+    }
+
+    if (ret == 0) {
+        ret = under_way_rest(&u, payload);
+    }
+
+    if (ret == 0) {
+        ret = under_way_answer(&u, second_read);
+    }
+
+    session_close_given_up(&u.s);
+    return ret;
+}
+
+/*!
+ * @brief The rest of a dropped request's reply is dropped
+ *
+ * Part of a reply has arrived when another request takes its request's ID.
+ * The rest reaches no request, and the second's own reply answers it.
+ *
+ * @returns 0, or the step that failed and twenty for each pairing before it:
+ *          neither request a read, the dropped one, the other one, both
+ */
+static int utest_rest_of_a_dropped_requests_reply_is_dropped(void)
+{
+    int ret = 0;
+
+    for (int round = 0; round < 4 && ret == 0; round++) {
+        ret = drop_a_request_under_way(round & 1, round >> 1);
+
+        if (ret != 0) {
+            ret += 20 * round;
+        }
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Have a reply arrive in two parts, its request left alone
+ *
+ * @param[in] read  whether the request is a read
+ * @returns 0, or the number of the step that failed
+ */
+static int reply_in_two_parts(int read)
+{
+    struct reply_under_way u;
+    char payload[REPLY_WHOLE];
+    int ret;
+
+    if (under_way_open(&u) != 0) {
+        return 1;
+    }
+
+    memset(payload, 'p', sizeof(payload));
+    ret = under_way_begin(&u, read, payload);
+
+    if (ret == 0
+            && (write(u.s.peer, payload + REPLY_PART, REPLY_WHOLE - REPLY_PART)
+                != REPLY_WHOLE - REPLY_PART || receive_all(u.s.server) != 0)) {
+        ret = 4;
+    }
+
+    if (ret == 0 && (!u.requests[0].done_waiting
+                     || u.requests[0].return_code != 0)) {
+        ret = 5;
+    }
+
+    if (ret == 0 && (read ? u.rx[0].size != REPLY_WHOLE
+                     || memcmp(u.data[0], payload, REPLY_WHOLE) != 0
+                     : u.replies[0] != 1)) {
+        ret = 6;
+    }
+
+    session_close_given_up(&u.s);
+    return ret;
+}
+
+/*!
+ * @brief A reply that arrives in two parts answers its request
+ *
+ * The receiver finds the request again at the second part, the first taken.
+ *
+ * @returns 0, the number of the step that failed for a request that is no
+ *          read, or that number and ten for a read
+ */
+static int utest_reply_in_two_parts_answers_its_request(void)
+{
+    int ret = reply_in_two_parts(0);
+
+    if (ret == 0) {
+        ret = reply_in_two_parts(1);
+
+        if (ret != 0) {
+            ret += 10;
+        }
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A request that leaves unanswered moves no deadline behind it
+ *
+ * Two requests share a deadline. The first is given up 1.1 s later, and the
+ * second keeps the deadline it had.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_unanswered_request_leaves_the_deadlines_behind_it(void)
+{
+    static const int waits[2] = { 5, 5 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec before;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_apart(&s, requests, heads, got, waits, 2, &replies) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    before = requests[1].deadline;
+    sleep_ms(1100);
+
+    if (afpc_dsi_abandon(s.server, &requests[0]) != ETIMEDOUT) {
+        ret = 3;
+    } else if (requests[1].deadline.tv_sec != before.tv_sec
+               || requests[1].deadline.tv_nsec != before.tv_nsec) {
+        ret = 4;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A connection's awaited requests wait the reply wait, or longer
+ *
+ * On a server with a reply wait of 100 s, requests with waits of 1, 300 and
+ * 1 s have 100 s; a reply gives 300 s while the one that asks for it waits.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_awaited_requests_wait_the_reply_wait_or_longer(void)
+{
+    static const int waits[3] = { 1, 300, 1 };
+    struct session s;
+    struct dsi_header heads[3];
+    struct dsi_header got[3];
+    struct dsi_request requests[3];
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->reply_wait = 100;
+    gettimeofday(&now, NULL);
+
+    if (send_apart(&s, requests, heads, got, waits, 2, &replies) != 0) {
+        ret = 2;
+    } else if (requests[0].deadline.tv_sec < now.tv_sec + 100
+               || requests[0].deadline.tv_sec > now.tv_sec + 101
+               || requests[1].deadline.tv_sec != requests[0].deadline.tv_sec
+               || requests[1].deadline.tv_nsec
+               != requests[0].deadline.tv_nsec) {
+        ret = 3;
+    } else if (answer(&s, &got[0], &now) != 0) {
+        ret = 4;
+    } else if (requests[1].deadline.tv_sec < now.tv_sec + 299
+               || requests[1].deadline.tv_sec > now.tv_sec + 300) {
+        ret = 5;
+    } else if (send_apart(&s, &requests[2], &heads[2], &got[2], &waits[2], 1,
+                          &replies) != 0) {
+        ret = 6;
+    } else if (requests[2].deadline.tv_sec != requests[1].deadline.tv_sec
+               || requests[2].deadline.tv_nsec
+               != requests[1].deadline.tv_nsec) {
+        ret = 7;
+    } else if (answer(&s, &got[1], &now) != 0) {
+        ret = 8;
+    } else if (requests[2].deadline.tv_sec < now.tv_sec + 99
+               || requests[2].deadline.tv_sec > now.tv_sec + 100) {
+        ret = 9;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A reply that no request waits for restarts the waits
+ *
+ * A given-up request's reply finds no request: the second request has its
+ * wait from that moment, and the reply is logged as information.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_reply_to_no_request_restarts_the_waits(void)
+{
+    static const int waits[2] = { 5, 5 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    struct timespec before;
+    struct timeval now;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_apart(&s, requests, heads, got, waits, 2, &replies) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    before = requests[1].deadline;
+
+    if (afpc_dsi_abandon(s.server, &requests[0]) != ETIMEDOUT) {
+        ret = 3;
+    }
+
+    sleep_ms(1100);
+    __atomic_store_n(&logged_stray_reply_level, -1, __ATOMIC_RELEASE);
+
+    if (ret == 0 && answer(&s, &got[0], &now) != 0) {
+        ret = 4;
+    } else if (ret == 0 && (!later_than(&requests[1].deadline, &before)
+                            || requests[1].deadline.tv_sec
+                            < now.tv_sec + waits[1] - 1
+                            || requests[1].deadline.tv_sec
+                            > now.tv_sec + waits[1] || replies != 0)) {
+        ret = 5;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_stray_reply_level, __ATOMIC_ACQUIRE)
+               != LOG_INFO) {
+        ret = 6;
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request timed out logs the seconds its call waited
+ *
+ * A request with a wait of 9 s joins a wait 2 s old and times out 3 s on:
+ * its message names the seconds its call waited.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_timed_out_request_logs_the_seconds_it_waited(void)
+{
+    static const int waits[2] = { 1, 9 };
+    struct session s;
+    struct dsi_header heads[2];
+    struct dsi_header got[2];
+    struct dsi_request requests[2];
+    int replies = 0;
+    int timeouts;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->reply_wait = 5;
+    timeouts = __atomic_load_n(&logged_timeouts, __ATOMIC_ACQUIRE);
+
+    if (send_apart(&s, requests, heads, got, waits, 1, &replies) != 0) {
+        session_close_given_up(&s);
+        return 2;
+    }
+
+    sleep_ms(2000);
+
+    if (send_apart(&s, &requests[1], &heads[1], &got[1], &waits[1], 1,
+                   &replies) != 0) {
+        ret = 3;
+    } else if (afpc_dsi_wait(s.server, &requests[1]) != ETIMEDOUT) {
+        ret = 4;
+    } else if (__atomic_load_n(&logged_timeouts, __ATOMIC_ACQUIRE)
+               != timeouts + 1) {
+        ret = 5;
+    } else {
+        /* Three seconds, less the sleep's overrun and plus the wake's. */
+        const long seconds = __atomic_load_n(&logged_timeout_seconds,
+                                             __ATOMIC_ACQUIRE);
+
+        if (seconds < 1 || seconds > 4) {
+            ret = 6;
+        }
+    }
+
+    session_close_given_up(&s);
+    return ret;
+}
+
+/*!
+ * @brief A reply out of order keeps the request before it waiting
+ *
+ * A reply to a request sent behind the thread's own gives that one its wait
+ * again: its reply, past the deadline the three shared, is its result.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_reply_out_of_order_keeps_the_request_before_it_waiting(void)
+{
+    struct session s;
+    struct sender first;
+    struct dsi_header heads[2];
+    struct dsi_header got[3];
+    struct dsi_request ahead;
+    struct dsi_request behind;
+    pthread_t thread;
+    int written;
+    int replies = 0;
+    int ret = 0;
+
+    if (limited_session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    afpc_dsi_setup_header(s.server, &heads[0], DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s.server, &ahead, (char *) &heads[0],
+                            sizeof(heads[0]), 4, afpGetVolParms, &replies,
+                            record_reply) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    first.server = s.server;
+    first.wait = 4;
+    first.result = 1;
+
+    if (pthread_create(&thread, NULL, send_and_wait, &first) != 0) {
+        session_close_given_up(&s);
+        return 3;
+    }
+
+    /* The thread's request is written before the third, or the test
+     * fails. */
+    written = wait_for_deadline(s.server, 1);
+    afpc_dsi_setup_header(s.server, &heads[1], DSI_DSICommand);
+
+    if (!written
+            || afpc_dsi_send_async(s.server, &behind, (char *) &heads[1],
+                                   sizeof(heads[1]), 4, afpGetVolParms,
+                                   &replies, record_reply) != 0) {
+        fail_until_ended(s.server, &first.result, thread);
+        session_close_given_up(&s);
+        return 4;
+    }
+
+    if (recv(s.peer, got, sizeof(got), MSG_WAITALL) != (ssize_t) sizeof(got)) {
+        ret = 5;
+    }
+
+    sleep_ms(2000);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[2].requestid), 0) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 6;
+    }
+
+    sleep_ms(2500);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 ntohs(got[1].requestid), 0) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 7;
+    }
+
+    /* The sender's wait ends with its reply, or 4 s after the last one. */
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (first.result != 0 || first.replies != 1)) {
+        ret = 8;
+    }
+
+    if (afpc_dsi_abandon(s.server, &behind) != 0 && ret == 0) {
+        ret = 9;
+    } else if (ret == 0 && replies != 1) {
+        ret = 10;
+    }
+
+    session_close_given_up(&s);
     return ret;
 }
 
@@ -5146,6 +7478,60 @@ int main(int argc, char **argv)
              "a request carries an ID of its own connection's sequence");
     TEST_int(utest_write_waits_by_its_size(), 0,
              "a write waits by its size, and gives up after it");
+    TEST_int(utest_requests_sent_apart_wait_apart(), 0,
+             "two requests sent apart are answered in the other order");
+    TEST_int(utest_requests_after_an_unanswered_one_are_given_up(), 0,
+             "the requests after one that goes unanswered are given up");
+    TEST_int(utest_wait_all_keeps_the_answers_before_a_timeout(), 0,
+             "a wait for requests sent together keeps the answers before a "
+             "timeout");
+    TEST_int(utest_unanswered_request_leaves_the_deadlines_behind_it(), 0,
+             "a request that leaves unanswered moves no deadline behind it");
+    TEST_int(utest_answer_moves_a_waiting_requests_deadline(), 0,
+             "an answer moves the deadline of a request that already waits");
+    TEST_int(utest_answer_counts_uncollected(), 0,
+             "an answer counts before it is collected");
+    TEST_int(utest_connections_requests_wait_apart(), 0,
+             "a connection's requests wait apart from another connection's");
+    TEST_int(utest_request_beside_awaited_ones_joins_their_deadline(), 0,
+             "a request written beside awaited ones joins their deadline");
+    TEST_int(utest_reply_gives_the_awaited_the_longest_wait(), 0,
+             "a reply gives every awaited request the longest wait among "
+             "them");
+    TEST_int(utest_unlimited_request_takes_no_part_in_the_waits(), 0,
+             "a request without a limit takes no part in the waits");
+    TEST_int(utest_request_given_up_leaves_at_once(), 0,
+             "a request given up leaves the queue without a wait");
+    TEST_int(utest_answered_request_lends_no_deadline(), 0,
+             "an answered request lends no deadline");
+    TEST_int(utest_passed_deadline_is_not_joined(), 0,
+             "a request whose deadline has passed lends no deadline");
+    TEST_int(utest_reply_after_the_deadline_restarts_the_queued(), 0,
+             "a reply after the deadline restarts the queued requests' waits");
+    TEST_int(utest_request_under_a_taken_id_is_dropped(), 0,
+             "a request unanswered when its ID is taken again is dropped");
+    TEST_int(utest_rest_of_a_dropped_requests_reply_is_dropped(), 0,
+             "the rest of a dropped request's reply is dropped");
+    TEST_int(utest_reply_in_two_parts_answers_its_request(), 0,
+             "a reply that arrives in two parts answers its request");
+    TEST_int(utest_awaited_requests_wait_the_reply_wait_or_longer(), 0,
+             "a connection's awaited requests wait the reply wait, or longer");
+    TEST_int(utest_reply_to_no_request_restarts_the_waits(), 0,
+             "a reply that no request waits for restarts the waits");
+    TEST_int(utest_timed_out_request_logs_the_seconds_it_waited(), 0,
+             "a request timed out logs the seconds its call waited");
+    TEST_int(utest_reply_out_of_order_keeps_the_request_before_it_waiting(),
+             0, "a reply out of order keeps the request before it waiting");
+    TEST_int(utest_full_replay_cache_keeps_a_later_request_back(), 0,
+             "a full replay cache has no place for a thread's later request");
+    TEST_int(utest_only_request_passes_a_full_replay_cache(), 0,
+             "a thread's only request sent apart passes a full replay cache");
+    TEST_int(utest_ended_threads_request_is_no_later_threads(), 0,
+             "a request of a thread that has ended is no later thread's own");
+    TEST_int(utest_request_given_up_gives_its_place_back(), 0,
+             "a request given up gives its place in the replay cache back");
+    TEST_int(utest_single_request_passes_a_full_replay_cache(), 0,
+             "a thread's single request is written at a full replay cache");
     TEST_int(utest_default_wait_is_the_servers(), 0,
              "a request with the default wait gives up after the server's");
     TEST_int(utest_mapid_reads_the_name(), 0,

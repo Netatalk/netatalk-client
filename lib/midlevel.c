@@ -434,6 +434,29 @@ int ml_entry(struct afp_volume *volume, const char *path, int how,
 }
 
 /*!
+ * @brief Give the entries the cache counts for a resolved directory
+ *
+ * The count holds as long as the directory's other parameters: a change the
+ * client makes in the directory ends them.
+ *
+ * @param[in] volume  volume of the directory
+ * @param[in] t       the resolved path
+ * @returns the count, AFP's 65 535 at most, or -1 while the cache holds no
+ *          parameters of the directory
+ */
+static int held_count(struct afp_volume *volume, const struct ml_target *t)
+{
+    struct afp_dirent e;
+
+    if ((dir_cache_lookup(volume, t->did, t->name, &e) & DIR_CACHE_STAT)
+            && e.isdir && (e.valid & kFPOffspringCountBit)) {
+        return e.offspring;
+    }
+
+    return -1;
+}
+
+/*!
  * @brief List the directory at a UNIX path
  *
  * A listing refused under cached IDs is retried once if a fresh walk finds
@@ -459,7 +482,7 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
     }
 
     sent = dir_cache_changes(volume);
-    ret = ll_readdir(volume, t.did, t.afp_name, l);
+    ret = ll_readdir(volume, t.did, t.afp_name, held_count(volume, &t), l);
 
     if (ret == -ENOENT) {
         refused_did = t.did;
@@ -473,7 +496,8 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
             ret = -ENOENT;
         } else {
             sent = dir_cache_changes(volume);
-            ret = ll_readdir(volume, t.did, t.afp_name, l);
+            ret = ll_readdir(volume, t.did, t.afp_name,
+                             held_count(volume, &t), l);
         }
     }
 

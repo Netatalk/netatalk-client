@@ -256,6 +256,23 @@ static unsigned char *put32(unsigned char *p, uint32_t value)
 }
 
 /*!
+ * @brief Give the name of a file FPEnumerateExt2 lists
+ *
+ * @param[out] name  receives e and the file's number in five digits, then x
+ *                   up to len bytes, and a NUL
+ * @param[in]  file  the file, from 1 to 99999
+ * @param[in]  len   the name's bytes, 6 to 100
+ */
+void afp_fake_server_listed_name(char name[101], uint32_t file, uint16_t len)
+{
+    char number[16];
+    snprintf(number, sizeof(number), "e%05u", (unsigned int) file);
+    memset(name, 'x', len);
+    memcpy(name, number, 6);
+    name[len] = '\0';
+}
+
+/*!
  * @brief Append a Pascal string, its length byte first
  *
  * @param[out] p     where the string goes
@@ -347,7 +364,7 @@ static size_t status_block(const struct afp_fake_server *fake,
 }
 
 /*!
- * @brief Record the command, length and first bytes of the first 32 requests
+ * @brief Record the command, length and first bytes of the first 64 requests
  *
  * @param[in,out] fake     the fake server
  * @param[in]     payload  the request's AFP bytes
@@ -370,6 +387,54 @@ static void record(struct afp_fake_server *fake, const unsigned char *payload,
 }
 
 /*!
+ * @brief Keep an answer until batch_count wait, then send them in order
+ *
+ * @param[in,out] fake      the fake server
+ * @param[in]     fd        the connection to answer on
+ * @param[in]     header    the answer's DSI header
+ * @param[in]     body      the answer's bytes
+ * @param[in]     body_len  their length
+ * @returns 0, or -1 when an answer cannot be kept or sent
+ */
+static int batch_answer(struct afp_fake_server *fake, int fd,
+                        const struct dsi_header *header, const void *body,
+                        uint32_t body_len)
+{
+    unsigned int i = fake->batched;
+    int ret = 0;
+
+    if ((fake->batch_bodies[i] = malloc(body_len ? body_len : 1)) == NULL) {
+        return -1;
+    }
+
+    fake->batch_headers[i] = *header;
+    memcpy(fake->batch_bodies[i], body, body_len);
+    fake->batch_lens[i] = body_len;
+    fake->batched++;
+
+    if (fake->batched < fake->batch_count
+            && fake->batched < AFP_FAKE_SERVER_BATCH) {
+        return 0;
+    }
+
+    for (i = 0; i < fake->batched; i++) {
+        if (ret == 0
+                && (send_reply(fake, fd, &fake->batch_headers[i],
+                               sizeof(fake->batch_headers[i])) < 0
+                    || (fake->batch_lens[i]
+                        && send_reply(fake, fd, fake->batch_bodies[i],
+                                      fake->batch_lens[i]) < 0))) {
+            ret = -1;
+        }
+
+        free(fake->batch_bodies[i]);
+    }
+
+    fake->batched = 0;
+    return ret;
+}
+
+/*!
  * @brief Answer a request by its AFP command
  *
  * @param[in,out] fake     the fake server, which counts the forks it opens
@@ -385,8 +450,10 @@ static int answer(struct afp_fake_server *fake, int fd,
 {
     struct dsi_header header;
     unsigned char data[256];
+    unsigned char *listing = NULL;
     const void *body = data;
     uint32_t body_len = 0;
+    int ret;
     int32_t result = kFPNoErr;
     uint64_t offset;
     uint64_t count;
@@ -394,6 +461,8 @@ static int answer(struct afp_fake_server *fake, int fd,
     uint16_t access = 0;
     uint16_t bitmap = 0;
     int refused = 0;
+    int batched;
+    int counts;
 
     if (payload[0] == afpOpenFork && length >= 12) {
         memcpy(&value, payload + 10, sizeof(value));
@@ -405,6 +474,12 @@ static int answer(struct afp_fake_server *fake, int fd,
         memcpy(&value, payload + 8, sizeof(value));
         bitmap = ntohs(value);
     }
+
+    /* The listed directory's entries, asked for by that bit alone. */
+    counts = payload[0] == afpGetFileDirParms && fake->listing_entries
+             && length >= 12 && bitmap == 0
+             && payload[10] == (kFPOffspringCountBit >> 8)
+             && payload[11] == (kFPOffspringCountBit & 0xff);
 
     if ((payload[0] == afpSetFileDirParms || payload[0] == afpSetDirParms)
             && length >= 10) {
@@ -465,6 +540,18 @@ static int answer(struct afp_fake_server *fake, int fd,
         /* A soft create refuses a name taken; afpd's hard create empties
          * the file the name holds. */
         result = kFPObjectExists;
+    } else if (counts) {
+        if (fake->listing_counted == 0) {
+            result = kFPObjectNotFound;
+        } else {
+            value = htons(kFPOffspringCountBit);
+            memset(data, 0, 6);
+            memcpy(data + 2, &value, sizeof(value));
+            data[4] = 0x80;
+            value = htons(fake->listing_counted);
+            memcpy(data + 6, &value, sizeof(value));
+            body_len = 8;
+        }
     } else if (payload[0] == afpGetFileDirParms && fake->file_params
                && length >= 12) {
         /* An object the session owns, of mode 0644 or 0755 unless params_mode
@@ -478,8 +565,9 @@ static int answer(struct afp_fake_server *fake, int fd,
                              & 1U;
         uint32_t mode = is_dir ? 040755 : 0100644;
         uint32_t privs[4];
-        const uint32_t cnid = htonl(fake->params_cnid);
+        uint32_t cnid = fake->params_cnid;
         const uint16_t cnid_bit = fake->params_cnid ? kFPNodeIDBit : 0;
+        uint32_t directory;
         const uint32_t data_length = is_empty ? 0 : fake->data_length;
         const uint32_t resource_length = is_empty ? 0 : fake->resource_length;
         const uint32_t data_length32 = htonl(data_length);
@@ -509,6 +597,17 @@ static int answer(struct afp_fake_server *fake, int fd,
         privs[3] = htonl(fake->params_access ? fake->params_access
                          : kUserIsOwner);
         fake->params_answers++;
+        memcpy(&directory, payload + 4, sizeof(directory));
+
+        if (fake->params_chain && ntohl(directory) != AFP_ROOT_DID) {
+            cnid = ntohl(directory) + 1U;
+        }
+
+        if (fake->params_answers == fake->params_moved) {
+            cnid += 100U;
+        }
+
+        cnid = htonl(cnid);
 
         if (is_dir) {
             memcpy(&value, payload + 10, sizeof(value));
@@ -519,6 +618,10 @@ static int answer(struct afp_fake_server *fake, int fd,
                       | kFPDataForkLenBit | kFPRsrcForkLenBit
                       | kFPExtDataForkLenBit | kFPExtRsrcForkLenBit
                       | kFPUnixPrivsBit;
+        }
+
+        if (fake->params_answers == fake->params_no_id) {
+            bitmap &= (uint16_t) ~kFPNodeIDBit;
         }
 
         value = htons(bitmap);
@@ -534,8 +637,15 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (bitmap & kFPModDateBit) {
-            memcpy(data + body_len, &fake->params_date, 4);
-            body_len += 4;
+            uint32_t date = fake->params_date;
+
+            if (fake->params_later
+                    && fake->params_answers >= fake->params_later) {
+                date = htonl(ntohl(date) + 1U);
+            }
+
+            memcpy(data + body_len, &date, sizeof(date));
+            body_len += sizeof(date);
         }
 
         if (bitmap & kFPNodeIDBit) {
@@ -568,6 +678,109 @@ static int answer(struct afp_fake_server *fake, int fd,
         if (bitmap & kFPUnixPrivsBit) {
             memcpy(data + body_len, privs, sizeof(privs));
             body_len += sizeof(privs);
+        }
+    } else if ((payload[0] == afpEnumerateExt2
+                || payload[0] == afpEnumerateExt) && fake->listing_entries
+               && length >= (payload[0] == afpEnumerateExt2 ? 22U : 18U)) {
+        /* The files e00001 on, in replies of listing_page short names'
+         * bytes; a request is placed as afpd up to 4.6.1 places it. */
+        const uint32_t names = fake->listing_entries
+                               + (fake->listing_unlisted != 0);
+        const uint32_t budget = 6U + fake->listing_page * 30U;
+        const uint32_t path = payload[0] == afpEnumerateExt2 ? 22U : 18U;
+        /* An empty UTF-8 path names the directory of the request's ID. */
+        const uint32_t listed = length >= path + 7U && payload[path + 5U] == 0
+                                && payload[path + 6U] == 0
+                                ? AFP_ROOT_DID : AFP_FAKE_SERVER_LISTED_DID;
+        uint16_t reqcount;
+        uint32_t start;
+        uint64_t at;
+        memcpy(&reqcount, payload + 12, sizeof(reqcount));
+        reqcount = ntohs(reqcount);
+
+        if (payload[0] == afpEnumerateExt2) {
+            memcpy(&start, payload + 14, sizeof(start));
+            start = ntohl(start);
+        } else {
+            uint16_t index;
+            memcpy(&index, payload + 14, sizeof(index));
+            start = ntohs(index);
+        }
+
+        if (start == 1 || fake->listing_next == 0) {
+            fake->listing_first = 1U + (fake->listing_reads++
+                                        ? fake->listing_gone : 0U);
+            fake->listing_next = 1;
+            fake->listing_at = fake->listing_first;
+        }
+
+        at = start < fake->listing_next
+             ? (uint64_t) fake->listing_first + start - 1U
+             : (uint64_t) fake->listing_at + (start - fake->listing_next);
+
+        if (start == 0 || at > names) {
+            result = kFPObjectNotFound;
+            fake->listing_next = 0;
+        } else {
+            uint32_t used = 6;
+            uint16_t n = 0;
+            unsigned char *p;
+
+            if ((listing = malloc(budget)) == NULL) {
+                return -1;
+            }
+
+            p = put16(listing, kFPParentDirIDBit | kFPNodeIDBit
+                      | kFPUTF8NameBit);
+            p = put16(p, kFPParentDirIDBit | kFPNodeIDBit | kFPUTF8NameBit);
+            p = put16(p, 0);
+
+            for (; n < reqcount + fake->listing_over && at <= names; at++) {
+                const uint32_t file = (uint32_t) at
+                                      - (fake->listing_unlisted
+                                         && at > fake->listing_unlisted);
+                const uint32_t named = file == fake->listing_same ? 1U : file;
+                const uint16_t len = fake->listing_long
+                                     && named >= fake->listing_long ? 100 : 6;
+                const uint16_t size = file == fake->listing_fat
+                                      ? 1200 : 24U + len;
+                char name[101];
+
+                if (at == fake->listing_unlisted) {
+                    continue;
+                }
+
+                if (used + size > budget) {
+                    break;
+                }
+
+                afp_fake_server_listed_name(name, named, len);
+                p = put16(p, size);
+                *p++ = 0;
+                *p++ = 0;
+                p = put32(p, listed);
+                p = put32(p, 1000U + (file == fake->listing_twin ? 1U : file));
+                p = put16(p, 14);
+                p = put32(p, 0);
+                p = put32(p, 0x08000103);
+                p = put16(p, len);
+                memcpy(p, name, len);
+                memset(p + len, 0, size - 24U - len);
+                p += size - 24U;
+                used += size;
+                n++;
+            }
+
+            if (n == 0) {
+                result = kFPObjectNotFound;
+                fake->listing_next = 0;
+            } else {
+                put16(listing + 4, n);
+                fake->listing_next = start + n;
+                fake->listing_at = (uint32_t) at;
+                body = listing;
+                body_len = (uint32_t)(p - listing);
+            }
         }
     } else if (payload[0] == afpAddComment && length >= 15) {
         /* The comment's length and bytes follow the UTF-8 path, from an even
@@ -782,12 +995,54 @@ static int answer(struct afp_fake_server *fake, int fd,
     header.requestid = request->requestid;
     header.return_code.error_code = (int) htonl((uint32_t) result);
     header.length = htonl(body_len);
+    batched = payload[0] == fake->batch
+              && fake->batch_seen++ >= fake->batch_after
+              && fake->batch_seen <= (unsigned int) fake->batch_after
+              + fake->batch_count;
 
-    if (send_reply(fake, fd, &header, sizeof(header)) < 0) {
-        return -1;
+    if (fake->listing_beside == 1 && payload[0] == afpEnumerateExt2
+            && !batched) {
+        /* The first page's answer waits for the count's request. */
+        fake->listing_kept_body = malloc(body_len ? body_len : 1);
+
+        if (fake->listing_kept_body == NULL) {
+            ret = -1;
+        } else {
+            memcpy(fake->listing_kept_body, body, body_len);
+            fake->listing_kept_header = header;
+            fake->listing_kept_len = body_len;
+            fake->listing_beside = 2;
+            ret = 0;
+        }
+    } else if (fake->listing_beside == 2 && counts) {
+        /* The count's request lets the page go; any other lookup is
+         * answered alone. */
+        fake->listing_beside = 0;
+
+        if (send_reply(fake, fd, &fake->listing_kept_header,
+                       sizeof(fake->listing_kept_header)) < 0
+                || (fake->listing_kept_len
+                    && send_reply(fake, fd, fake->listing_kept_body,
+                                  fake->listing_kept_len) < 0)
+                || send_reply(fake, fd, &header, sizeof(header)) < 0
+                || (body_len && send_reply(fake, fd, body, body_len) < 0)) {
+            ret = -1;
+        } else {
+            ret = 0;
+        }
+
+        free(fake->listing_kept_body);
+        fake->listing_kept_body = NULL;
+    } else if (batched) {
+        ret = batch_answer(fake, fd, &header, body, body_len);
+    } else if (send_reply(fake, fd, &header, sizeof(header)) < 0) {
+        ret = -1;
+    } else {
+        ret = body_len ? send_reply(fake, fd, body, body_len) : 0;
     }
 
-    return body_len ? send_reply(fake, fd, body, body_len) : 0;
+    free(listing);
+    return ret;
 }
 
 /*!
@@ -919,6 +1174,27 @@ static void hold_until_released(struct afp_fake_server *fake)
     }
 
     pthread_mutex_unlock(&fake->hold_mutex);
+}
+
+/*!
+ * @brief Hold an answer until the replay cache was found full hold_full times
+ *
+ * @param[in] fake  the fake server
+ */
+static void hold_until_full(const struct afp_fake_server *fake)
+{
+    for (int waited = 0; waited < 5000; waited++) {
+        uint64_t full;
+        pthread_mutex_lock(&fake->server->request_queue_mutex);
+        full = fake->server->stats.replay_cache_full;
+        pthread_mutex_unlock(&fake->server->request_queue_mutex);
+
+        if (full >= fake->hold_full) {
+            return;
+        }
+
+        poll(NULL, 0, 1);
+    }
 }
 
 /*!
@@ -1065,6 +1341,8 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
         if (fake->hold && payload[0] == fake->hold) {
             if (fake->hold_skip) {
                 fake->hold_skip--;
+            } else if (fake->hold_full) {
+                hold_until_full(fake);
             } else {
                 hold_until_released(fake);
             }
@@ -1234,6 +1512,14 @@ static void release(struct afp_fake_server *fake)
     pthread_mutex_destroy(&fake->hold_mutex);
     pthread_cond_destroy(&fake->hold_cond);
     dir_cache_destroy(&fake->volume);
+
+    for (unsigned int i = 0; i < fake->batched; i++) {
+        free(fake->batch_bodies[i]);
+    }
+
+    fake->batched = 0;
+    free(fake->listing_kept_body);
+    fake->listing_kept_body = NULL;
 }
 
 /*!
@@ -1267,6 +1553,8 @@ int afp_fake_server_start(struct afp_fake_server *fake)
     fake->server->using_version = &afp34;
     fake->server->fd = fds[0];
     fake->server->connect_state = SERVER_STATE_CONNECTED;
+    /* The cases' requests wait by their own waits. */
+    fake->server->reply_wait = 0;
     fake->peer = fds[1];
     dir_cache_init(&fake->volume);
     pthread_mutex_init(&fake->volume.open_forks_mutex, NULL);
@@ -1385,7 +1673,7 @@ void afp_fake_server_stop_listening(struct afp_fake_server *fake)
 }
 
 /*!
- * @brief Count the requests of one command, of the first 32 received
+ * @brief Count the requests of one command, of the first 64 received
  *
  * @param[in] fake     the fake server
  * @param[in] command  the AFP command
@@ -1394,8 +1682,27 @@ void afp_fake_server_stop_listening(struct afp_fake_server *fake)
 unsigned int afp_fake_server_count(struct afp_fake_server *fake,
                                    uint8_t command)
 {
-    unsigned int count = 0;
+    unsigned int count;
     pthread_mutex_lock(&fake->lock);
+    count = afp_fake_server_received(fake, command);
+    pthread_mutex_unlock(&fake->lock);
+    return count;
+}
+
+/*!
+ * @brief Count the requests of a command a stopped server received
+ *
+ * A stopped server has read all its client wrote, which a running one may
+ * not have yet, and its lock is gone.
+ *
+ * @param[in] fake     the fake server, after afp_fake_server_stop()
+ * @param[in] command  the AFP command
+ * @returns how many of the first 64 requests carried the command
+ */
+unsigned int afp_fake_server_received(const struct afp_fake_server *fake,
+                                      uint8_t command)
+{
+    unsigned int count = 0;
 
     for (unsigned int i = 0; i < fake->ncommands; i++) {
         if (fake->commands[i] == command) {
@@ -1403,7 +1710,6 @@ unsigned int afp_fake_server_count(struct afp_fake_server *fake,
         }
     }
 
-    pthread_mutex_unlock(&fake->lock);
     return count;
 }
 

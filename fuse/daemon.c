@@ -721,7 +721,7 @@ static void reap_children(void)
     }
 }
 
-/* A daemon's exit unmounts and logs out, each a request of up to 5 s */
+/* A daemon's exit unmounts and logs out; a silent server outlasts this wait */
 #define EXIT_WAIT_MS 10000
 
 /*!

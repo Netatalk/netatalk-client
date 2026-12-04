@@ -15,6 +15,7 @@
 typedef int (*afpc_dsi_reply_handler)(struct afp_server *server, char *buffer,
                                       unsigned int size, void *context);
 
+/* A queued request, in its sender's storage until it is off the queue */
 struct dsi_request {
     unsigned short requestid;
     unsigned char subcommand;
@@ -24,8 +25,12 @@ struct dsi_request {
     int wait;
     struct timespec deadline;
     int done_waiting;
+    /*! its sending thread's number, which no later thread takes */
+    uint64_t sender;
     /*! whether the receiver holds the request, which its sender then keeps */
     int receiving;
+    /*! whether the receiver has found a reply to be the request's */
+    int replying;
     pthread_cond_t waiting_cond;
     pthread_mutex_t waiting_mutex;
     struct dsi_request *next;
@@ -55,8 +60,6 @@ unsigned short afpc_dsi_fork(const struct afp_server *server,
 int afpc_dsi_fork_unsent(void);
 int afpc_dsi_transfer_wait(const struct afp_server *server, uint64_t bytes,
                            unsigned int bytes_per_second);
-void afpc_dsi_set_deadline(struct afp_server *server,
-                           struct dsi_request *request);
 int afpc_dsi_send_with_reply(struct afp_server *server, char *msg, int size,
                              int wait, unsigned char subcommand, void *other,
                              afpc_dsi_reply_handler reply_handler,
@@ -64,6 +67,15 @@ int afpc_dsi_send_with_reply(struct afp_server *server, char *msg, int size,
 int afpc_dsi_send_data(struct afp_server *server, char *msg, int size,
                        const char *data, size_t data_len, int wait,
                        unsigned char subcommand, void *other);
+int afpc_dsi_send_async(struct afp_server *server,
+                        struct dsi_request *request, char *msg, int size,
+                        int wait, unsigned char subcommand, void *other,
+                        afpc_dsi_reply_handler reply_handler);
+int afpc_dsi_wait(struct afp_server *server, struct dsi_request *request);
+int afpc_dsi_abandon(struct afp_server *server, struct dsi_request *request);
+void afpc_dsi_wait_all(struct afp_server *server,
+                       struct dsi_request *requests, unsigned int count,
+                       int *results);
 int afpc_dsi_recv(struct afp_server *server);
 void afpc_dsi_incoming_closesession(struct afp_server *server);
 
@@ -78,7 +90,9 @@ void afpc_dsi_incoming_closesession(struct afp_server *server);
 #define DSI_OPENVOLUME_TIMEOUT 20
 #define DSI_LOGIN_TIMEOUT 20
 #define DSI_TIMECAPSULE_DEFAULT_TIMEOUT 30
-/* The most a reply's wait grows with its bytes, far inside a 32-bit time_t */
+/* The seconds a connection's awaited requests wait for any reply, at least */
+#define DSI_REPLY_WAIT 120
+/* The most a request's wait grows with its bytes, far inside a 32-bit time_t */
 #define DSI_MAX_TRANSFER_WAIT (7 * 24 * 3600)
 /* A wait for a request's or reply's data allows for a link this slow */
 #define AFP_DATA_BYTES_PER_SECOND (32U * 1024U)

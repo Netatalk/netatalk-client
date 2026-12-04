@@ -35,3 +35,13 @@ foreach tool : [vfs_lantest, vfs_speedtest]
         timeout: 300,
     )
 endforeach
+
+executable(
+    'afp_pipeline',
+    sources: ['afp_pipeline.c'],
+    c_args: cflags,
+    include_directories: incdir,
+    link_with: [libafpclient, vfs_common],
+    dependencies: root_dependencies,
+    install: false,
+)
