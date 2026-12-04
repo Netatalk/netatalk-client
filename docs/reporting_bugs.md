@@ -6,100 +6,55 @@ Thank you for contributing to the project by submitting a bug report!  This
 software's quality is heavily influenced by reported bugs.  We will help
 you as best we can.
 
-Before we start:
-
-- be aware of sending confidential information over the wire and saving it in your logs
-- more information may be required, but this is a good start
-
 When ready, file an issue ticket in this project with a description
-of the problem.
+of the problem, the command you ran and what it printed.
 
-## A. Problems with afpcmd
+## A slow or stuck client
 
-This should be the first thing to try.
+Run `netatalk-client-diag` as root on the machine that mounts the volume,
+while the client is slow:
 
-### Start a network dump for afpcmd
+    sudo netatalk-client-diag -m /path/to/mountpoint
 
-You can run the following on Mac OS X, Linux or other systems.  You can do this
-on either the client, server, or a system that sits in between the client and
-server.  You'll need root access.
+Do what is slow, then press Enter.  To capture one command, give it after
+`--`, and it runs as you:
 
-Run:
+    sudo netatalk-client-diag -m /path/to/mountpoint -- ls -l /path/to/mountpoint/folder
 
-    tcpdump -s0 -w my_network_capture port 548
+For `afpcmd`, leave `-m` out; the capture covers its daemon too.  Where
+`afpcmd` has not run yet and nothing is mounted, no client daemon runs for
+the tool to find: add `-l`, which starts the capture before the first
+connection:
 
-There are other tools to do this, like wireshare/ethereal.  Use those if it is
-easier, but save it in a tcpdump format.
+    sudo netatalk-client-diag -l -- afpcmd afp://server/volume
 
-Keep this running in a window until after you've shown the bug.
+The tool captures the AFP traffic, reads the client daemons' counters before
+and after, and writes reports of where the time went.  It prints the name of
+one file to attach to the issue, `netatalk-client-diagnostics-<date>.tar.gz`.
 
-### Perform your operation
+- The reports hold no file, folder, volume, server, user or host name and no
+  address: names read as tokens or numbers, and the tool checks the reports
+  for any it missed before it packs them.
+- The raw capture and the daemons' status stay on your machine, in a folder
+  that only root can read.
 
-Use afpcmd to connect, authenticate, transfer, etc.
+With `-t` the tool also traces the client daemon it follows, on Linux with
+`bpftrace` and on FreeBSD with DTrace.  See
+[netatalk-client-diag](netatalk-client-diag.8.html) for the options, and for
+marking the phases of a longer run.
 
-Save the console contents to a file called my_command.txt.
+## A debug log
 
-### Mail a copy of the console and network capture
+A problem that is not about speed may need the daemons' debug log.  A
+daemon's log level is set when it starts, so stop the daemons, start the
+manager in debug mode, then mount again:
 
-Tar up all the relevant files with something like:
-
-	tar -czf my_afpfsd_bug.tar.gz \
-		my_network_capture my_debug_log my_status my_command.txt
-
-## B. For problems with the FUSE client
-
-### Kill off any lingering versions of afpfsd
-
-By default, a process called afpfsd runs in the background, you may have one
-lingering.
-
-The most graceful way to stop it is to run:
-
-    fusermount -u /path/to/mountpoint
+    afpc fs unmount /path/to/mountpoint
     afpc fs exit
+    afpfsd --debug --manager > my_debug_log 2>&1 &
+    afpc fs mount ...
 
-If this doesn't work, try:
+Repeat what causes the problem, then stop the manager with `afpc fs exit`.
 
-    killall afpfsd
-
-If the process still exists (use 'ps aux |grep afpfsd' to check), be
-rutheless:
-
-    killall -9 afpfsd
-
-### Rerun afpfsd in debug mode
-
-Run:
-
-    afpfsd -d > my_debug_log
-
-This will record lots of logging output to a file.  Keep this running in a
-window.
-
-### Start a network dump for afpfsd
-
-(as above)
-
-### Setup the mount
-
-How you setup the mount is dependent on your environment.  Run your
-'afpc fs mount ...' command and copy it into a file called my_command.txt
-
-### Grab the status output
-
-Get the status with:
-
-    afpc fs status > my_status
-
-This will exit quickly.
-
-### Rerun whatever causes the problem
-
-### Send off a bug report
-
-Kill the tcpdump and afpfsd processes.
-
-Tar up all the relevant files with something like:
-
-	tar -czf my_afpfsd_bug.tar.gz \
-		my_network_capture my_debug_log my_status my_command.txt
+The debug log holds file names, the server's name and your user name.  Read
+it before you send it, and remove what you do not want to share.

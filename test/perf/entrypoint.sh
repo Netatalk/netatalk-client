@@ -27,6 +27,8 @@
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
 #   AFP_VERSION_LABEL    AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
+#   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
+#                        (default none; needs the host's sch_netem)
 #   TEST_FLAGS           flags placed before the benchmark's own
 #   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             smbd port (default 445)
@@ -66,15 +68,8 @@ stop_profiling() {
     wait "$PERF_PID" 2> /dev/null || true
     sync
     [ -f /tmp/perf.data ] || fatal "perf record left no data"
-    # perf 7.1 keeps one libdw session per process and binds it to the first
-    # thread it unwinds, so every other thread of the multithreaded afpfsd
-    # would come out as a bare comm with no user frames (ESRCH; mainline perf
-    # attaches by pid). One perf script per thread gives each its own session.
-    for tid in $(perf script -i /tmp/perf.data -F tid | sort -un); do
-        perf script -i /tmp/perf.data --tid "$tid"
-    done > /tmp/perf.script
+    perf script -i /tmp/perf.data > /tmp/perf.script
     "$FLAMEGRAPH_DIR/stackcollapse-perf.pl" /tmp/perf.script > /tmp/perf.folded
-    perl -pi -e 's/;__clone(?:;__clone)+/;__clone/g' /tmp/perf.folded
     "$FLAMEGRAPH_DIR/flamegraph.pl" \
         --title "Netatalk Client afpfsd flamegraph, $TESTSUITE on the Netatalk (AFP) FUSE mount, $(date -u '+%Y-%m-%d %H:%M UTC')" \
         --subtitle "release build with -g, perf @ ${PERF_FREQ} Hz, DWARF unwinding" \
@@ -216,6 +211,14 @@ TESTSUITE="" /entrypoint.sh >&2 &
 # shellcheck source=/dev/null
 . /integration/lib.sh
 wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
+
+# Both mounts reach their server over loopback, and so would a CNID daemon:
+# the delay is the link's alone with the CNID store in afpd.
+if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
+    tc qdisc add dev lo root netem delay "${AFP_TEST_DELAY_MS}ms" \
+        || fatal "no delay on the loopback link; the host kernel needs the sch_netem module"
+    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way" >&2
+fi
 
 for m in ${MOUNTS:-afp}; do
     case "$m" in

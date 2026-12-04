@@ -4,7 +4,7 @@
 set -eu
 
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <mandoc> <input.1> <page-title>" >&2
+    echo "Usage: $0 <mandoc> <input.N> <page-title>" >&2
     exit 1
 fi
 
@@ -19,7 +19,7 @@ trap 'rm -f "${tmpfile}"' 0 HUP INT TERM
 awk -v title="${title}" '
     # mandoc adds a terminal-style title and footer.  The website supplies its
     # own chrome, so retain only the document body.
-    !started && / - General Commands Manual$/ {
+    !started && / - (General Commands|System Manager'"'"'s) Manual$/ {
         skip_blank = 1
         next
     }

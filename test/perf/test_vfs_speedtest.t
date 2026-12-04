@@ -28,7 +28,7 @@ my $row_8k   = qr/^8192,0\.008,(?:\d+\.\d\d,){4}\d+\.\d,\d+\.\d$/;
 my $row_1m   = qr/^1048576,1\.000,(?:\d+\.\d\d,){4}\d+\.\d,\d+\.\d$/;
 my $header   = "file_size_bytes,file_size_mb,mean_throughput_mbs,median_throughput_mbs,"
   . "min_throughput_mbs,max_throughput_mbs,stddev_ms,mean_time_ms\n";
-my @sweep = ('-c', '-D', '-n', '3', '-z', '0.0078125,1', '-f', 'Read,Write,Copy,ServerCopy', '-P', $dir);
+my @sweep = ('-c', '-n', '3', '-z', '0.0078125,1', '-f', 'Read,Write,Copy,ServerCopy', '-P', $dir);
 
 # Run the tool and return its stdout lines and exit code; stderr passes
 # through to the harness.
@@ -59,7 +59,7 @@ is($rc, 1, 'usage: unknown operation exits 1');
 # -----------------------------------------------------------------------
 # single: one size, Write only, two measured runs after the warmup
 # -----------------------------------------------------------------------
-($out, $rc) = run_tool('-c', '-D', '-d', '1', '-n', '2', '-P', $dir);
+($out, $rc) = run_tool('-c', '-d', '1', '-n', '2', '-P', $dir);
 is($rc, 0, 'single: run exits 0');
 is($out->[0], "test_name,iteration,file_size_mb,microseconds,throughput_mbs\n",
    'single: the CSV header is the first line');

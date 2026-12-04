@@ -16,17 +16,16 @@
 
 /* Name printed in front of every diagnostic */
 extern const char *vfs_progname;
-/* O_DIRECT, or 0 after -D */
-extern int vfs_data_flags;
 /* Runs before a fatal exit; removes what the tool created */
 extern void (*vfs_cleanup)(void);
 
 _Noreturn void vfs_fatal(const char *what, const char *path);
 _Noreturn void vfs_fatal_msg(const char *msg);
 long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void));
-char *vfs_aligned_zeroed(size_t len);
+char *vfs_zeroed(size_t len);
 void vfs_join(char *dst, const char *dir, const char *name);
 int vfs_open(const char *path, int flags);
+void vfs_uncache(int fd, const char *path);
 void vfs_close(int fd, const char *path);
 void vfs_mkdir(const char *path);
 void vfs_rmdir(const char *path);

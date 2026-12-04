@@ -26,7 +26,6 @@
 #include "vfs_common.h"
 
 const char *vfs_progname = "vfs_bench";
-int vfs_data_flags = O_DIRECT;
 void (*vfs_cleanup)(void);
 static struct timespec t_start;
 
@@ -38,14 +37,8 @@ static struct timespec t_start;
  */
 _Noreturn void vfs_fatal(const char *what, const char *path)
 {
-    int err = errno;
     fprintf(stderr, "%s: %s '%s': %s\n", vfs_progname, what, path,
-            strerror(err));
-
-    if (err == EINVAL && vfs_data_flags != 0) {
-        fprintf(stderr, "%s: O_DIRECT refused here; use -D for buffered I/O\n",
-                vfs_progname);
-    }
+            strerror(errno));
 
     if (vfs_cleanup != NULL) {
         vfs_cleanup();
@@ -97,21 +90,20 @@ long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void))
 }
 
 /*!
- * @brief Allocate a page-aligned zeroed buffer for O_DIRECT transfers
+ * @brief Allocate a zeroed buffer for the data transfers
  *
  * @param[in] len  bytes
  *
  * @returns the buffer
  */
-char *vfs_aligned_zeroed(size_t len)
+char *vfs_zeroed(size_t len)
 {
-    void *p;
+    char *p = calloc(1, len);
 
-    if (posix_memalign(&p, 4096, len) != 0) {
+    if (p == NULL) {
         vfs_fatal_msg("cannot allocate a data buffer");
     }
 
-    memset(p, 0, len);
     return p;
 }
 
@@ -146,6 +138,21 @@ int vfs_open(const char *path, int flags)
     }
 
     return fd;
+}
+
+/*!
+ * @brief Leave the kernel no cached page of an open file
+ *
+ * A read that follows asks the filesystem behind the mount for its bytes.
+ */
+void vfs_uncache(int fd, const char *path)
+{
+    int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+
+    if (rc != 0) {
+        errno = rc;
+        vfs_fatal("posix_fadvise", path);
+    }
 }
 
 /*!
