@@ -87,6 +87,84 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Cm readahead Ns = Ns Ar count
+How many requests a file's reads keep on their way to the server, from 1 to
+64 (default: 16).
+A request carries a quantum, the most bytes the server takes in one
+request, or what is left of the file.
+Each request waits a round trip for its reply, so a link with a longer
+round trip needs more of them on their way to stay busy.
+The count serves a mount that speaks AFP 3, where
+.Ic afpc fs status Ar mountpoint
+shows it; a mount that speaks AFP 2 reads as without it.
+Once a program reads 64 KiB of a file, in one read or in a row, the mount
+reads ahead of it: twice the quanta of
+.Cm prefetch
+at first, then as many bytes as the program has read in a row, up to the
+count of requests, and none past the file's end.
+Smaller reads here and there are asked for as they are.
+A file read ahead holds up to that many quanta in memory.
+Before it gives a program bytes it read ahead more than a second ago, it
+asks the server, once a second at most, whether the file has changed.
+.It Cm writebehind Ns = Ns Ar count
+How many requests a file's writes keep on their way to the server, from 1
+to 64 (default: 4), each of up to a quantum.
+The count serves a mount that speaks AFP 3, where
+.Ic afpc fs status Ar mountpoint
+shows it; a mount that speaks AFP 2 writes as without it.
+A write through the mount returns once its bytes have left the caller.
+Bytes the mount still holds go to the server when the file is closed,
+synced, read or looked at with
+.Xr stat 2 ,
+and before the mount is suspended or unmounted.
+A
+.Dv SIGTERM
+or
+.Dv SIGINT ,
+as a shutdown sends, ends a mount's daemon without sending them: unmount
+first.
+Bytes the mount cannot send, as while the server is out of reach, stay with
+it and count in the size
+.Xr stat 2
+shows;
+.Xr fsync 2
+tells whether the server has them.
+The mount holds up to a quantum of them.
+While they cannot be sent, a read, a rename or a change of the file, a
+write that cannot join them and
+.Xr close 2
+fail with
+.Er EIO ;
+bytes still held when the file is released are lost, and the daemon's log
+names the file.
+A write the server refuses or leaves unanswered fails the later writes,
+.Xr fsync 2
+and
+.Xr close 2
+of the open file that made it.
+While a file is open for writing more than once through the mount, and for
+a file opened with
+.Dv O_SYNC ,
+.Dv O_DSYNC ,
+.Dv O_DIRECT
+or, on Linux,
+.Dv O_APPEND ,
+each write waits for the server.
+.Fx
+and macOS do not pass these flags on to the mount: there
+.Xr fsync 2
+is the way to wait for the server.
+.It Cm prefetch Ns = Ns Ar quanta
+The length of the longest file that a read at its beginning reads whole, in
+quanta, from 1 to 128 (default: 1, about 1 MiB with Netatalk): the mount
+reads ahead to the file's end, as far as the requests of
+.Cm readahead
+reach, and the rest is ready when the program reads on.
+A longer file's read-ahead starts with twice as many quanta.
+For a program that reads only the start of many files, the mount fetches up
+to twice that much of each, which a slow link makes it wait for.
+.Ic afpc fs status Ar mountpoint
+shows the length.
 .It Cm group Ns = Ns Ar groupname
 Mount the volume as
 .Ar groupname .

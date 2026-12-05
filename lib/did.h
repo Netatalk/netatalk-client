@@ -40,6 +40,9 @@ int dir_cache_resolve_fresh(struct afp_volume *volume, const char *path,
                             unsigned int *parent_did, char *name);
 
 uint64_t dir_cache_changes(struct afp_volume *volume);
+int dir_cache_changed_since(struct afp_volume *volume,
+                            unsigned int parent_did, const char *name,
+                            uint64_t sent);
 void dir_cache_upsert(struct afp_volume *volume, unsigned int parent_did,
                       const char *name, const struct afp_dirent *e,
                       uint64_t sent);

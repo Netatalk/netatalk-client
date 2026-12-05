@@ -23,8 +23,12 @@ void flush_dirty_forks_for_file(struct afp_volume * volume,
                                 struct afp_file_info * fp);
 int other_fork_open(struct afp_volume * volume, struct afp_file_info * fp);
 int other_writer_open(struct afp_volume * volume, struct afp_file_info * fp);
+int other_writer_of_file(struct afp_volume *volume,
+                         const struct afp_file_info *fp);
 int fork_is_listed(struct afp_volume *volume, const struct afp_file_info *fp);
-void remove_fork_list(struct afp_volume * volume);
+int fork_named(const struct afp_file_info *p, unsigned int did,
+               const char *name, unsigned int cnid);
+int remove_fork_list(struct afp_volume * volume);
 void forget_open_forks(struct afp_volume * volume);
 void forget_unclosed_forks(struct afp_server *server);
 unsigned short fork_number(const struct afp_volume *volume,

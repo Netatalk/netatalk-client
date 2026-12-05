@@ -23,11 +23,14 @@ SRP is supported by Time Capsule, also known as "account based authentication".
 ## B. Connect, disconnect
 
 After a dropped connection, a FUSE mount continues its session through a
-session token, and open files stay open. The server must announce reconnects
-or be Netatalk on AFP 3 or later. Any other server gives a new session, as
-does one that dropped the session or does not hand it over within two minutes.
-In a new session, a file kept open fails its reads and writes with an I/O
-error until the application opens it again.
+session token, and open files stay open. A file whose write was on its way
+when the connection dropped fails its later writes, fsync(2) and close(2)
+with an I/O error. The server must announce reconnects or be Netatalk on
+AFP 3 or later. Any other server gives a new session, as does one that
+dropped the session or does not hand it over within two minutes. In a new
+session, a file kept open fails its reads and writes with an I/O error until
+the application opens it again, and the bytes written to it that the server
+had not acknowledged are lost.
 
 Server disconnect and reconnect can be done with the FUSE client,
 with the afpc fs suspend and resume commands.

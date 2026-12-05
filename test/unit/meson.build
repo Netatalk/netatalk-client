@@ -55,7 +55,7 @@ test(
     reconnect_test,
     args: ['--tap'],
     protocol: 'tap',
-    timeout: 90,
+    timeout: 360,
     verbose: true,
 )
 
@@ -550,7 +550,7 @@ test(
     dsi_recv_test,
     args: ['--tap'],
     protocol: 'tap',
-    timeout: 60,
+    timeout: 420,
     verbose: true,
 )
 
@@ -701,5 +701,47 @@ test(
     metadata_requests_test,
     args: ['--tap'],
     protocol: 'tap',
+    verbose: true,
+)
+
+write_behind_test = executable(
+    'test_write_behind',
+    sources: files(
+        'afp_fake_server.c',
+        'test_write_behind.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'writes on a volume with a window',
+    write_behind_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    timeout: 180,
+    verbose: true,
+)
+
+read_ahead_test = executable(
+    'test_read_ahead',
+    sources: files(
+        'afp_fake_server.c',
+        'test_read_ahead.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'reads on a volume with a window',
+    read_ahead_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )

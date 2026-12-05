@@ -31,11 +31,11 @@ lookups through libafpclient.
 - `entrypoint.sh`: starts the server, delays the loopback link when asked,
   mounts over AFP and, when asked, over SMB, runs one tool per mount into
   `/results`, profiles `afpfsd` when asked; the pipeline suite mounts
-  nothing.
+  nothing, and the window suite mounts the share once per window.
 - `afp_pipeline.c`: lookups through libafpclient with a window of requests
   in flight, for the pipeline suite; built with the tools, not installed.
-- `run_perftest.sh`: builds the images and runs the pipeline suite over
-  shaped links.
+- `run_perftest.sh`: builds the images and runs the pipeline or the window
+  suite over shaped links.
 - `.github/workflows/perf.yml`: the dashboard. One build job, four
   benchmark jobs (latency charts, the throughput charts on loopback as it
   is and at a 2 ms round trip, flamegraph), one job that merges the metrics
@@ -87,7 +87,7 @@ and once per pass otherwise.
 | afp_lantest test | POSIX calls in the timed region | Count | Netatalk FUSE client path |
 | --- | --- | --- | --- |
 | Writing one large file | `pwrite` per 1 MiB chunk, `close` | 101 | one `FPWriteExt` per chunk (`max_write` is the server quantum), and `FPCloseFork` at close |
-| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per request of the kernel's read-ahead, 128 KiB each |
+| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per quantum, asked ahead of the kernel's reads of 128 KiB |
 | Creating 2000 files | `mknod`, `stat` | 4,000 | `FPCreateFile`, `FPOpenFork`, `FPSetFileDirParms` for the mode, `FPCloseFork` and about three `FPGetFileDirParms`: libfuse turns `mknod` into create plus release; the `stat` is served by the kernel |
 | Create 2000 dirs tree | `mkdir` | 2,000 | `FPCreateDir` and `FPSetFileDirParms` for the mode, plus a lookup |
 | Open, write 1024 bytes, close | `open`, `pwrite`, `close` | 6,000 | `FPOpenFork`, `FPWriteExt`, `FPCloseFork` |
@@ -297,3 +297,34 @@ environment variables (`RATE`, `DELAY`, `MTU`, `AFP_TEST_ITERATIONS`,
 `AFP_TEST_WINDOWS`; `TEST_FLAGS` is the mounts' suites') and needs
 `--privileged`, a `/results` mount and the host kernel's `sch_netem`. No
 workflow job runs this suite.
+
+## Windows of quanta over a shaped link
+
+`TESTSUITE=window` measures what the requests a mount keeps on their way
+buy a sequential read or write. It shapes the same link as the pipeline suite,
+starts the client's manager in the client namespace, joined for the
+network alone with `nsenter`, so its mounts are the container's, and for
+every rate of `RATE` and delay of `DELAY` mounts the share once per window
+of `AFP_TEST_WINDOWS` with that count as `--readahead` and `--writebehind`.
+For each block size of
+`AFP_TEST_CHUNKS`, `dd` writes a file of `AFP_TEST_SIZE` MiB of random
+bytes through the mount and reads it back, buffered; each `dd`, its open
+and close included, is timed, and the bytes read are compared with those
+written.
+
+- `sh test/perf/run_perftest.sh TESTSUITE=window`
+- `sh test/perf/run_perftest.sh TESTSUITE=window RATE=400mbit DELAY=2ms CHUNKS=32`
+
+| Option    | Default        | Meaning                                  |
+| --------- | -------------- | ---------------------------------------- |
+| `RATE`    | `1gbit`        | tc netem rate; comma-separated to sweep  |
+| `DELAY`   | `1ms,5ms`      | one-way delay; comma-separated to sweep  |
+| `WINDOWS` | `1,2,4,8,16`   | the windows run                          |
+| `CHUNKS`  | `32,256,1024`  | dd's block sizes in KiB                  |
+| `SIZE`    | `64`           | the file's MiB                           |
+
+Each run writes `window-<rate>-<delay>.csv`
+(`window,chunk_kib,operation,mib,microseconds,throughput_mbs`), and the
+runner prints the MB/s of every row. A block size whose `dd` fails, or
+whose bytes read differ from those written, leaves no rows and fails the
+run. No workflow job runs this suite.

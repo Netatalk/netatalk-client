@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
@@ -40,6 +41,30 @@ struct afp_path_header_unicode {
     uint32_t hint;
     uint16_t unicode;
 }  __attribute__((__packed__));
+
+/*!
+ * @brief Read a clock that only goes forward, for the age of what is kept
+ *
+ * Linux's CLOCK_BOOTTIME counts a suspend, which its CLOCK_MONOTONIC skips;
+ * FreeBSD's CLOCK_BOOTTIME stops in one.
+ *
+ * @returns milliseconds since a fixed moment
+ */
+int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+
+    /* A kernel older than the header knows no such clock. */
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 int afp_parse_version(const char *text, int *version_out)
 {
