@@ -69,6 +69,7 @@ struct afp_fake_server {
     pthread_cond_t hold_cond;
     uint8_t read_only;      /*!< whether to answer as a read-only filesystem */
     uint8_t name_taken;     /*!< whether a soft create finds the name taken */
+    uint8_t opens_missing;  /*!< first FPOpenForks that find no file */
     uint8_t file_params;    /*!< whether FPGetFileDirParms answers an object */
     uint8_t params_dir;     /*!< whether it is a directory, not a file */
     /*! the answers that are directories too, bit 0 for the first */
@@ -85,6 +86,8 @@ struct afp_fake_server {
     unsigned int params_moved;
     /*! the answer, from 1, that carries no node ID, or 0 */
     unsigned int params_no_id;
+    /*! the answer, from 1, that ends behind its node ID, or 0 */
+    unsigned int params_cut;
     uint32_t params_mode;   /*!< its mode, or 0 for 0644 and 0755 */
     uint32_t params_access; /*!< the user's rights, or 0 for ownership alone */
     uint32_t params_date;   /*!< its modification date, in network order */
@@ -138,7 +141,9 @@ struct afp_fake_server {
     uint16_t set_bitmaps;   /*!< every bit those sets carried */
     uint32_t set_uid;       /*!< the owner the last set of ids carried */
     uint32_t set_gid;       /*!< and the group */
-    uint8_t echo_ids;       /*!< whether a read answers those ids once set */
+    uint32_t set_mode;      /*!< and the permissions */
+    /*! whether a read shows the ids and permissions the sets carried */
+    uint8_t echo_ids;
     /*! whether a comment keeps every byte, not AFP's 199 and afpd's 128 read */
     uint8_t whole_comment;
     char comment[255];      /*!< the Finder comment */

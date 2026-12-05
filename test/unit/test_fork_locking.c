@@ -291,6 +291,20 @@ int main(int argc, char **argv)
                 0, 0, O_RDWR,
                 AFP_OPENFORK_ALLOWREAD | AFP_OPENFORK_ALLOWWRITE
             },
+            {
+                VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, O_RDWR | O_CREAT,
+                AFP_OPENFORK_ALLOWREAD | AFP_OPENFORK_ALLOWWRITE
+                | AFP_OPENFORK_DENYWRITE
+            },
+            {
+                0, 1, O_RDWR | O_CREAT,
+                AFP_OPENFORK_ALLOWREAD | AFP_OPENFORK_ALLOWWRITE
+                | AFP_OPENFORK_DENYWRITE
+            },
+            {
+                0, 0, O_RDWR | O_CREAT,
+                AFP_OPENFORK_ALLOWREAD | AFP_OPENFORK_ALLOWWRITE
+            },
         };
 
         for (size_t i = 0; i < sizeof(opens) / sizeof(opens[0]); i++) {
@@ -324,6 +338,7 @@ int main(int argc, char **argv)
             unsigned int tries;
         } refusals[] = {
             { VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, WRITER, O_RDWR, 10 },
+            { VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, WRITER, O_RDWR | O_CREAT, 10 },
             { VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, NONE, O_RDWR, 1 },
             { VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, READER, O_RDWR, 1 },
             { VOLUME_EXTRA_FLAGS_DENY_WRITE, 0, RESOURCE_WRITER, O_RDWR, 1 },

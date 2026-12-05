@@ -219,8 +219,9 @@ network interruptions and reconnections.
    sends it after a reply to one of its own, and may get `-EAGAIN` again. A request given up
    (`afpc_dsi_abandon()`) leaves the queue and the count at once. A thread's only request is
    written at once, and a session whose server names no replay cache has no bound. A walk's first
-   lookup or a listing's first page that finds no place has no request of its own to wait for: it
-   is sent and waited for in one call (`afpc_dsi_send()`), which the bound never keeps back.
+   lookup, a listing's first page, a create, or the set of a created file's mode that finds no
+   place has no earlier request of its call to wait for: it is sent and waited for in one call
+   (`afpc_dsi_send()`), which the bound never keeps back.
 
 ----
 

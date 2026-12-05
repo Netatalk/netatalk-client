@@ -20,6 +20,9 @@ int ll_fetch_entry(struct afp_volume *volume, unsigned int parent_did,
 int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
                      const char *const *names, unsigned int count,
                      struct afp_dirent *entries, int *results);
+int ll_set_privs_read(struct afp_volume *volume, unsigned int did,
+                      const char *afp_name, const struct afp_dirent *privs,
+                      struct afp_dirent *e);
 int ll_readdir(struct afp_volume * volume, unsigned int dirid,
                const char *afp_name, int held, struct afp_listing *l);
 

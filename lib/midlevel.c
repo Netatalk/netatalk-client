@@ -626,7 +626,8 @@ static int open_reading_truncated(struct afp_volume *volume, const char *path,
 }
 
 /*!
- * @brief Open a file's data fork, or an AppleDouble pseudo-file, at path
+ * @brief Open a file's data fork, or an AppleDouble pseudo-file, into a new
+ *        record
  *
  * An open of a fork for reading with O_TRUNC truncates the file through a
  * second fork, as open_reading_truncated() says.
@@ -634,28 +635,22 @@ static int open_reading_truncated(struct afp_volume *volume, const char *path,
  * @param[in]  volume  volume of the file
  * @param[in]  path    UTF-8 path of the file
  * @param[in]  flags   open(2) flags
+ * @param[in]  mode    the mode a file the open creates takes, or NULL
  * @param[out] newfp   receives the open record of an open that succeeds,
  *                     which the caller frees after ml_close()
- * @returns 0, or a negative errno: -EROFS for a write open of a read-only
- *          volume, the lookup's errno, or the open's, which for an open for
- *          reading with O_TRUNC is open_reading_truncated()'s
+ * @returns 0, or a negative errno: -ENOMEM, the lookup's or the open's
  */
-int ml_open(struct afp_volume * volume, const char *path, int flags,
-            struct afp_file_info **newfp)
+static int open_record(struct afp_volume *volume, const char *path,
+                       int flags, const mode_t *mode,
+                       struct afp_file_info **newfp)
 {
-    struct afp_file_info * fp;
+    struct afp_file_info *fp = calloc(1, sizeof(*fp));
     int ret;
 
-    if (volume_is_readonly(volume) &&
-            (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND | O_CREAT))) {
-        return -EROFS;
-    }
-
-    if ((fp = malloc(sizeof(*fp))) == NULL) {
+    if (fp == NULL) {
         return -ENOMEM;
     }
 
-    memset(fp, 0, sizeof(*fp));
     ret = appledouble_open(volume, path, flags, fp);
 
     if (ret == 0) {
@@ -668,15 +663,45 @@ int ml_open(struct afp_volume * volume, const char *path, int flags,
               : ll_open(volume, path, flags, fp);
     }
 
+    if (ret >= 0) {
+        write_behind_start(volume, fp, flags);
+        read_ahead_start(volume, fp, flags);
+    }
+
+    /* An open fork writes whatever mode the file then takes. */
+    if (mode != NULL && fp->created) {
+        ml_set_created_mode(volume, path, *mode);
+    }
+
     if (ret < 0) {
         free(fp);
         return ret;
     }
 
-    write_behind_start(volume, fp, flags);
-    read_ahead_start(volume, fp, flags);
     *newfp = fp;
     return 0;
+}
+
+/*!
+ * @brief Open a file's data fork, or an AppleDouble pseudo-file, at path
+ *
+ * @param[in]  volume  volume of the file
+ * @param[in]  path    UTF-8 path of the file
+ * @param[in]  flags   open(2) flags
+ * @param[out] newfp   receives the open record of an open that succeeds,
+ *                     which the caller frees after ml_close()
+ * @returns 0, or a negative errno: -EROFS for a write open of a read-only
+ *          volume, or open_record()'s
+ */
+int ml_open(struct afp_volume * volume, const char *path, int flags,
+            struct afp_file_info **newfp)
+{
+    if (volume_is_readonly(volume) &&
+            (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND | O_CREAT))) {
+        return -EROFS;
+    }
+
+    return open_record(volume, path, flags, NULL, newfp);
 }
 
 
@@ -689,7 +714,6 @@ int ml_open(struct afp_volume * volume, const char *path, int flags,
  * @param[in]  volume   volume of the path
  * @param[in]  path     UTF-8 path of the new file
  * @param[in]  mode     unused; the caller gives it with ml_set_created_mode()
- *                      after the open, so a read-only mode still writes
  * @param[out] created  set to 1 when this call made the file, or NULL
  * @returns 0, -EEXIST for a file or a directory at the path, or another
  *          negative errno
@@ -750,14 +774,17 @@ static int takes_created_mode(const struct afp_volume * volume)
  * Netatalk keeps ids of -1, so the mode goes without reading them first; a
  * mode the server cannot set stays the server's.
  *
- * @param[in] volume  volume of the object
- * @param[in] t       its resolved path
- * @param[in] mode    the mode asked for
+ * @param[in] volume     volume of the object
+ * @param[in] t          its resolved path
+ * @param[in] mode       the mode asked for
+ * @param[in] with_read  1 to send a read of the object with the set, 0 not
  */
 static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
-                             mode_t mode)
+                             mode_t mode, int with_read)
 {
     struct afp_dirent fp;
+    struct afp_dirent now;
+    uint64_t sent = 0;
     int ret;
 
     if (!takes_created_mode(volume)) {
@@ -765,6 +792,7 @@ static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
     }
 
     memset(&fp, 0, sizeof(fp));
+    memset(&now, 0, sizeof(now));
     fp.unixprivs.uid = UINT32_MAX;
     fp.unixprivs.gid = UINT32_MAX;
     ret = afp_server_keeps_unset_ids(volume->server) ? 0
@@ -772,8 +800,15 @@ static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
 
     if (ret == 0) {
         fp.unixprivs.permissions = mode & ~S_IFMT;
-        ret = set_parameters(volume, t->did, t->afp_name, kFPUnixPrivsBit,
-                             &fp);
+
+        if (with_read) {
+            sent = dir_cache_changes(volume);
+            ret = ll_set_privs_read(volume, t->did, t->afp_name, &fp, &now)
+                  == kFPNoErr ? 0 : -EIO;
+        } else {
+            ret = set_parameters(volume, t->did, t->afp_name, kFPUnixPrivsBit,
+                                 &fp);
+        }
     }
 
     if (ret != 0) {
@@ -781,7 +816,15 @@ static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
                        "%s keeps the server's mode", t->name);
     }
 
-    dir_cache_invalidate(volume, t->did, t->name, 0);
+    /* A read the server refused, or one not sent, leaves no valid bit, and
+     * one that shows another mode may have gone before the set. */
+    if ((now.valid & kFPNodeIDBit) && (now.valid & kFPUnixPrivsBit)
+            && (now.unixprivs.permissions & ~S_IFMT) == (mode & ~S_IFMT)) {
+        dir_cache_refresh(volume, t->did, t->name, &now, sent);
+    } else {
+        /* A read that is not kept still tells the object's node ID, or 0. */
+        dir_cache_invalidate(volume, t->did, t->name, now.cnid);
+    }
 }
 
 /*!
@@ -797,10 +840,45 @@ void ml_set_created_mode(struct afp_volume * volume, const char *path,
     struct ml_target t;
 
     if (takes_created_mode(volume) && ml_resolve(volume, path, &t) == 0) {
-        set_created_mode(volume, &t, mode);
+        set_created_mode(volume, &t, mode, 1);
         /* afpd dates the folder of a file whose privileges a set changes. */
         dir_cache_forget_dir(volume, t.did);
     }
+}
+
+/*!
+ * @brief Create and open a file at path for open(2) with O_CREAT
+ *
+ * A file this call made takes the mode asked for after the open, also where
+ * a failed open leaves the file standing.
+ *
+ * @param[in]  volume  volume of the file
+ * @param[in]  path    UTF-8 path of the file
+ * @param[in]  mode    the mode asked for
+ * @param[in]  flags   open(2) flags
+ * @param[out] newfp   receives the open record of an open that succeeds,
+ *                     which the caller frees after ml_close()
+ * @returns 0, or a negative errno: -EROFS on a read-only volume, -EEXIST for
+ *          a file's name taken under O_EXCL, or the open's
+ */
+int ml_create(struct afp_volume *volume, const char *path, mode_t mode,
+              int flags, struct afp_file_info **newfp)
+{
+    int ret;
+
+    if (volume_is_readonly(volume)) {
+        return -EROFS;
+    }
+
+    ret = appledouble_creat(volume, path, mode);
+
+    /* A pseudo-file comes with its file, so it only opens. */
+    if (ret) {
+        return ret < 0 ? ret
+               : ml_open(volume, path, flags & ~(O_CREAT | O_EXCL), newfp);
+    }
+
+    return open_record(volume, path, flags | O_CREAT, &mode, newfp);
 }
 
 
@@ -1278,7 +1356,7 @@ int ml_mkdir(struct afp_volume * vol, const char *path, mode_t mode)
     }
 
     if (ret == 0) {
-        set_created_mode(vol, &t, mode);
+        set_created_mode(vol, &t, mode, 0);
     }
 
     return -ret;
