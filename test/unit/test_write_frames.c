@@ -2,6 +2,7 @@
  * test_write_frames.c: the frames the AFP commands hand the DSI send
  *
  * Copyright (C) 2026 Andy Lemin (andylemin)
+ * Copyright (C) 2026 Daniel Markstedt <daniel@mindani.net>
  *
  * This program can be distributed under the terms of the GNU GPL.
  * See the file COPYING.
@@ -22,6 +23,8 @@
 #include "lib/afp_protocol.h"
 #include "lib/dsi.h"
 #include "lib/dsi_protocol.h"
+#include "lib/uam_registry.h"
+#include "lib/uams.h"
 #include "lib/utils.h"
 #include "tap.h"
 
@@ -33,6 +36,13 @@ static const char *sent_data;
 static size_t sent_data_len;
 static unsigned char sent_subcommand;
 static int sent_wait;
+
+static int suppress_expected_warning(void *priv, int level)
+{
+    (void)priv;
+    (void)level;
+    return 0;
+}
 
 /*!
  * @brief Keep what a send was given: its head's start, data, wait and command
@@ -115,7 +125,7 @@ int main(int argc, char **argv)
     };
     /* FPLogin with the guest UAM, which has no info. */
     static const unsigned char login_parameters[24] = {
-        afpLogin, 6, 'A', 'F', 'P', '3', '.', '4',
+        afpLogin, 6, 'A', 'F', 'P', '2', '.', '2',
         15, 'N', 'o', ' ', 'U', 's', 'e', 'r', ' ',
         'A', 'u', 't', 'h', 'e', 'n', 't',
     };
@@ -131,6 +141,29 @@ int main(int argc, char **argv)
         afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
         3, 'S', 'R', 'P', 3, 0, 4, 't', 'e', 's', 't', 3, 0, 0, 0, 1, 2,
     };
+    /* FPLoginExt for the guest UAM: empty username, path and auth info. */
+    static const unsigned char loginext_guest_parameters[] = {
+        afpLoginExt, 0, 0, 0, 6, 'A', 'F', 'P', '3', '.', '4',
+        15, 'N', 'o', ' ', 'U', 's', 'e', 'r', ' ',
+        'A', 'u', 't', 'h', 'e', 'n', 't',
+        3, 0, 0, 3, 0, 0, 0,
+    };
+    static const unsigned char passwd_ascii_parameters[] = {
+        afpChangePassword, 0,
+        16, 'C', 'l', 'e', 'a', 'r', 't', 'x', 't', ' ',
+        'P', 'a', 's', 's', 'w', 'r', 'd', 0,
+        3, 'b', 'o', 'b', 0,
+        'o', 'l', 'd', 0, 0, 0, 0, 0,
+        'n', 'e', 'w', 0, 0, 0, 0, 0,
+    };
+    static const unsigned char passwd_macroman_parameters[] = {
+        afpChangePassword, 0,
+        16, 'C', 'l', 'e', 'a', 'r', 't', 'x', 't', ' ',
+        'P', 'a', 's', 's', 'w', 'r', 'd', 0,
+        1, 0x8e, 0,
+        'o', 'l', 'd', 0, 0, 0, 0, 0,
+        'n', 'e', 'w', 0, 0, 0, 0, 0,
+    };
     /* FPSetExtAttr of "n" on "f" in directory 2, 1 MiB: the name leaves
      * the value's size at an odd offset. */
     static const unsigned char setextattr_parameters[33] = {
@@ -139,8 +172,14 @@ int main(int argc, char **argv)
         3, 0x08, 0, 1, 3, 0, 1, 'f',
         0, 1, 'n', 0, 0x10, 0, 0,
     };
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
     static struct afp_versions afp34 = { "AFP3.4", 34 };
     char auth_info[2] = { 1, 2 };
+    char legacy_max_utf8[(AFP_LEGACY_MAX_USERNAME_BYTES * 2U) + 1U];
+    char legacy_too_many_utf8[((AFP_LEGACY_MAX_USERNAME_BYTES + 1U) * 2U)
+                              + 1U];
+    char legacy_too_many[AFP_LEGACY_MAX_USERNAME_BYTES + 2U];
+    int (*saved_log_enabled)(void *, int);
     struct afp_volume volume;
     test_tap_init(argc, argv);
     memset(&volume, 0, sizeof(volume));
@@ -177,18 +216,82 @@ int main(int argc, char **argv)
     CHECK(afp_setextattr(&volume, 2, 0, 0, "f", 1, "n", sizeof(data) - 33,
                          data) == 0 && sent_subcommand == afpSetExtAttr);
     volume.server->quantum = 0;
-    volume.server->using_version = &afp34;
-    CHECK(afp_login(volume.server, "No User Authent", NULL, 0, NULL) == 0);
+    volume.server->using_version = &afp22;
+    CHECK(afp_login_initial(volume.server, "No User Authent", NULL, 0,
+                            NULL, 0, NULL) == 0);
     CHECK(sent_subcommand == afpLogin && sent_size == 40);
     CHECK(memcmp(sent_head + 16, login_parameters, 24) == 0);
-    CHECK(afp_loginext(volume.server, "DHX2", "abc", auth_info,
-                       sizeof(auth_info), NULL) == 0);
-    CHECK(sent_subcommand == afpLoginExt && sent_size == 44
-          && memcmp(sent_head + 16, loginext_odd_parameters, 28) == 0);
-    CHECK(afp_loginext(volume.server, "SRP", "test", auth_info,
-                       sizeof(auth_info), NULL) == 0);
-    CHECK(sent_subcommand == afpLoginExt && sent_size == 44);
-    CHECK(memcmp(sent_head + 16, loginext_parameters, 28) == 0);
+    CHECK(init_uams() == 0);
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       "bob", "old", "new") == 0);
+    CHECK(sent_subcommand == afpChangePassword
+          && sent_size == 16 + sizeof(passwd_ascii_parameters));
+    CHECK(memcmp(sent_head + 16, passwd_ascii_parameters,
+                 sizeof(passwd_ascii_parameters)) == 0);
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       "\xc3\xa9", "old", "new") == 0);
+    CHECK(sent_subcommand == afpChangePassword
+          && sent_size == 16 + sizeof(passwd_macroman_parameters));
+    CHECK(memcmp(sent_head + 16, passwd_macroman_parameters,
+                 sizeof(passwd_macroman_parameters)) == 0);
+
+    for (size_t i = 0; i < AFP_LEGACY_MAX_USERNAME_BYTES; i++) {
+        legacy_max_utf8[2U * i] = '\xc3';
+        legacy_max_utf8[2U * i + 1U] = '\xa9';
+    }
+
+    legacy_max_utf8[sizeof(legacy_max_utf8) - 1U] = '\0';
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       legacy_max_utf8, "old", "new") == 0);
+    CHECK(sent_subcommand == afpChangePassword && sent_size == 309
+          && sent_head[36] == AFP_LEGACY_MAX_USERNAME_BYTES
+          && sent_head[37] == 0x8e);
+
+    for (size_t i = 0; i < AFP_LEGACY_MAX_USERNAME_BYTES + 1U; i++) {
+        legacy_too_many_utf8[2U * i] = '\xc3';
+        legacy_too_many_utf8[2U * i + 1U] = '\xa9';
+    }
+
+    legacy_too_many_utf8[sizeof(legacy_too_many_utf8) - 1U] = '\0';
+    memset(legacy_too_many, 'a', sizeof(legacy_too_many) - 1U);
+    legacy_too_many[sizeof(legacy_too_many) - 1U] = '\0';
+    saved_log_enabled = libafpclient->log_enabled;
+    libafpclient->log_enabled = suppress_expected_warning;
+    sent_subcommand = 0;
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       legacy_too_many, "old", "new") == -1
+          && sent_subcommand == 0);
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       legacy_too_many_utf8, "old", "new") == -1
+          && sent_subcommand == 0);
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       "\xe2\x98\x83", "old", "new") == -1
+          && sent_subcommand == 0);
+    libafpclient->log_enabled = saved_log_enabled;
+    volume.server->using_version = &afp34;
+    CHECK(afp_dopasswd(volume.server, UAM_CLEARTXTPASSWRD,
+                       "\xc3\xa9", "old", "new") == 0);
+    CHECK(sent_subcommand == afpChangePassword && sent_size == 54
+          && sent_head[36] == 0 && sent_head[37] == 0
+          && sent_head[38] == 'o');
+    CHECK(afp_login_initial(volume.server, "DHX2", "abc", 1, auth_info,
+                            sizeof(auth_info), NULL) == 0);
+    CHECK(sent_subcommand == afpLoginExt
+          && sent_size == 16 + sizeof(loginext_odd_parameters)
+          && memcmp(sent_head + 16, loginext_odd_parameters,
+                    sizeof(loginext_odd_parameters)) == 0);
+    CHECK(afp_login_initial(volume.server, "SRP", "test", 0, auth_info,
+                            sizeof(auth_info), NULL) == 0);
+    CHECK(sent_subcommand == afpLoginExt
+          && sent_size == 16 + sizeof(loginext_parameters));
+    CHECK(memcmp(sent_head + 16, loginext_parameters,
+                 sizeof(loginext_parameters)) == 0);
+    CHECK(afp_login_initial(volume.server, "No User Authent", NULL, 0,
+                            NULL, 0, NULL) == 0);
+    CHECK(sent_subcommand == afpLoginExt
+          && sent_size == 16 + sizeof(loginext_guest_parameters));
+    CHECK(memcmp(sent_head + 16, loginext_guest_parameters,
+                 sizeof(loginext_guest_parameters)) == 0);
     /* A wait goes to the send as given, the sentinel of the default too. */
     CHECK(afp_getsrvrmsg(volume.server, AFPMESG_LOGIN, 1, DSI_DEFAULT_TIMEOUT,
                          NULL) == 0 && sent_subcommand == afpGetSrvrMsg
