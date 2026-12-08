@@ -25,7 +25,6 @@
 #include <string.h>
 
 #include "afp_internal.h"
-#include "dsi.h"
 
 /* These are the model prefixes of the Macs that serve AFP, VMware's virtual
  * one included. */
@@ -146,14 +145,12 @@ int server_version_at_least(const struct afpc_server_version *version,
  * @brief Identify a server from the machine type FPGetSrvrInfo reported
  *
  * Sets the server type and the version a Netatalk server appends to its
- * machine type, all zero when it appends none. Also sets the reply timeout,
- * which is longer for a Time Capsule.
+ * machine type, all zero when it appends none.
  *
  * @param[in,out] s  server with its machine_type set
  */
 void afp_server_identify(struct afp_server * s)
 {
-    s->dsi_default_timeout = DSI_SERVER_DEFAULT_TIMEOUT;
     s->server_type = afp_identify_machine_type(s->machine_type);
     memset(&s->server_version, 0, sizeof(s->server_version));
 
@@ -184,7 +181,6 @@ void afp_server_identify(struct afp_server * s)
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "Identified server %s as Time Capsule",
                        s->server_name_printable);
-        s->dsi_default_timeout = DSI_TIMECAPSULE_DEFAULT_TIMEOUT;
         break;
 
     case AFPC_SERVER_TYPE_WINDOWS:

@@ -40,29 +40,37 @@ static void send_odd_frame(void)
     char *frame = (char *) frame_storage + 1;
     char sent[sizeof(struct dsi_header) + 1];
     struct afp_server *server = afp_server_init(NULL);
+    struct dsi_outgoing out;
     /* A read of a frame cut short gives up after 10 s. */
     struct timeval limit = { 10, 0 };
     int fds[2];
     CHECK(server != NULL && socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
           && setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &limit,
                         sizeof(limit)) == 0);
+    /* Generation 0 is the ring's ended one, which takes no request. */
+    afpc_dsi_next_generation(server);
     server->fd = fds[0];
     server->connect_state = SERVER_STATE_CONNECTED;
     memset(frame, 0, sizeof(sent));
     frame[offsetof(struct dsi_header, command)] = DSI_DSICommand;
     frame[sizeof(struct dsi_header)] = afpGetSrvrParms;
-    CHECK(afpc_dsi_send(server, frame, (int) sizeof(sent), DSI_DONT_WAIT,
-                        afpGetSrvrParms, NULL) == 0);
+    CHECK(afpc_dsi_send_no_reply(server, frame, (int) sizeof(sent),
+                                 afpGetSrvrParms) == 0);
     CHECK(recv(fds[1], sent, sizeof(sent), MSG_WAITALL)
           == (ssize_t) sizeof(sent));
     CHECK(memcmp(sent + offsetof(struct dsi_header, length), "\0\0\0\x01", 4)
           == 0 && sent[sizeof(struct dsi_header)] == afpGetSrvrParms);
     CHECK(server->stats.commands[afpGetSrvrParms] == 1);
-    /* With the peer gone, a frame let through would fail with -EIO. */
+    /* With the peer gone, no frame can leave whole. */
     close(fds[1]);
-    CHECK(afpc_dsi_send_data(server, frame, (int) sizeof(sent), frame,
-                             UINT32_MAX, DSI_DONT_WAIT, afpSetExtAttr,
-                             NULL) == -EINVAL);
+    memset(&out, 0, sizeof(out));
+    out.head = frame;
+    out.head_len = sizeof(sent);
+    out.data = frame;
+    out.data_len = UINT32_MAX;
+    out.command = afpSetExtAttr;
+    out.wait = DSI_REPLY_WAIT;
+    CHECK(afpc_dsi_call_send(server, NULL, &out) == -EINVAL);
     close(fds[0]);
     afp_server_release(server);
 }

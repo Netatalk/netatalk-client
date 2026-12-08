@@ -13,16 +13,17 @@
  * @brief A session token's requests, FPGetSessionToken and
  *        FPDisconnectOldSession
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: session.
  * Northbound: the session layer.
  * Southbound: the DSI layer.
  */
 
-#include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #include "afp_internal.h"
+#include "afp_replies.h"
 #include "compat.h"
 #include "dsi.h"
 #include "dsi_protocol.h"
@@ -37,8 +38,8 @@
  * @param[in]  timestamp       the time the client made its ID
  * @param[in]  outgoing_token  the client's ID
  * @param[out] incoming_token  receives the server's token
- * @returns afpc_dsi_send()'s result, or -1 for a type this client does not
- *          send or a request that cannot be allocated
+ * @returns the server's AFP result, -1 for a type this client does not send,
+ *          -ENAMETOOLONG past AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_getsessiontoken(struct afp_server * server, int type,
                         unsigned int timestamp, struct afp_token *outgoing_token,
@@ -51,28 +52,19 @@ int afp_getsessiontoken(struct afp_server * server, int type,
         uint16_t type;
         uint32_t  idlength;
     } __attribute__((__packed__)) * request;
-    int ret = 0;
+    char frame[AFP_FRAME_MAX];
     int offset = 0;
     int datalen = 0;
     char *data;
     int timelen = 0;
     datalen = outgoing_token->length;
-    request = malloc(sizeof(*request) + AFP_TOKEN_MAX_LEN + sizeof(timestamp));
-
-    if (!request) {
-        return -1;
-    }
 
     switch (type) {
     case kLoginWithTimeAndID:
-    case kReconnWithTimeAndID: {
-        uint32_t *p = (void *)(((unsigned long) request) +
-                               sizeof(*request));
+    case kReconnWithTimeAndID:
         offset = sizeof(timestamp);
-        *p = timestamp;
         timelen = sizeof(timestamp);
-    }
-    break;
+        break;
 
     case kRecon1Login:
         break;
@@ -87,12 +79,21 @@ int afp_getsessiontoken(struct afp_server * server, int type,
     case kReconnWithID:/* Deprecated. */
     case kLoginWithID: /* Deprecated. */
     default:
-        ret = -1;
-        free(request);
-        goto error;
+        return -1;
     }
 
-    data = (void *)(((unsigned long) request) + sizeof(*request) + offset);
+    if (sizeof(*request) + (size_t) timelen + (size_t) datalen
+            > sizeof(frame)) {
+        return -ENAMETOOLONG;
+    }
+
+    request = (void *) frame;
+
+    if (timelen) {
+        memcpy(frame + sizeof(*request), &timestamp, sizeof(timestamp));
+    }
+
+    data = frame + sizeof(*request) + offset;
     request->idlength = htonl(datalen);
     request->pad = 0;
     request->type = htons(type);
@@ -101,14 +102,9 @@ int afp_getsessiontoken(struct afp_server * server, int type,
     memcpy(&request->header, &hdr, sizeof(struct dsi_header));
     request->command = afpGetSessionToken;
     memcpy(data, outgoing_token->data, datalen);
-    ret = afpc_dsi_send(server, (char *)request,
-                        sizeof(*request) + datalen + timelen,
-                        DSI_DEFAULT_TIMEOUT, afpGetSessionToken,
-                        (void *) incoming_token);
-    free(request);
-    return ret;
-error:
-    return ret;
+    return afpc_dsi_send(server, frame,
+                         (int) sizeof(*request) + datalen + timelen,
+                         afpGetSessionToken, (void *) incoming_token);
 }
 
 /*!
@@ -160,9 +156,8 @@ int afp_getsessiontoken_reply(struct afp_server *server _U_,
  * @param[in] server  the server, logged in over the new connection
  * @param[in] type    the token's type, 0
  * @param[in] token   the token of the session to continue
- * @returns the AFP result, ETIMEDOUT or a negative errno as afpc_dsi_send()
- *          gives them, or -1 for a token over AFP_TOKEN_MAX_LEN or a request
- *          that cannot be allocated
+ * @returns the server's AFP result, -1 for a token over AFP_TOKEN_MAX_LEN,
+ *          or afpc_dsi_send()'s error
  */
 int afp_disconnectoldsession(struct afp_server * server, int type,
                              struct afp_token * token)
@@ -174,34 +169,27 @@ int afp_disconnectoldsession(struct afp_server * server, int type,
         uint16_t type;
         uint32_t  idlength;
     } __attribute__((__packed__)) * request;
+    char frame[AFP_FRAME_MAX];
     char *token_data;
-    int ret;
-
-    if ((request = malloc(sizeof(*request) + AFP_TOKEN_MAX_LEN)) == NULL) {
-        return -1;
-    }
-
-    token_data  = (char *)request + sizeof(*request);
-    request->type = htons(type);
+    _Static_assert(sizeof(*request) + AFP_TOKEN_MAX_LEN <= AFP_FRAME_MAX,
+                   "a token's FPDisconnectOldSession fits a frame");
 
     if (token->length > AFP_TOKEN_MAX_LEN) {
-        free(request);
         return -1;
     }
 
+    request = (void *) frame;
+    token_data  = frame + sizeof(*request);
+    request->type = htons(type);
     struct dsi_header hdr;
-
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request->header, &hdr, sizeof(struct dsi_header));
     request->command = afpDisconnectOldSession;
     request->pad = 0;
     request->idlength = htonl(token->length);
     memcpy(token_data, token->data, token->length);
-    /* afpd takes five seconds to refuse a token no session holds. */
-    ret = afpc_dsi_send(server, (char *)request,
-                        sizeof(*request) + token->length,
-                        DSI_LOGIN_TIMEOUT, afpDisconnectOldSession, NULL);
-    free(request);
-    return ret;
+    return afpc_dsi_send(server, frame,
+                         (int)(sizeof(*request) + token->length),
+                         afpDisconnectOldSession, NULL);
 }
 

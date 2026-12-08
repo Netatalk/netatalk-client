@@ -16,7 +16,7 @@
  * The status text, outside libafpclient's layers.
  * Lane: control.
  * Northbound: the front ends.
- * Southbound: none.
+ * Southbound: the DSI layer.
  */
 
 #include <string.h>
@@ -93,7 +93,8 @@ static void status_advance(int *pos, int len, int written)
 static void print_volume_status(struct afp_volume *v, struct afp_server *s,
                                 char *text, int *pos_p, int *len)
 {
-    int mounted = v->mounted == AFP_VOLUME_MOUNTED;
+    int mounted = __atomic_load_n(&v->mounted, __ATOMIC_ACQUIRE)
+                  == AFP_VOLUME_MOUNTED;
     struct dir_cache_counts k;
     uint32_t entries;
     int n;
@@ -105,7 +106,7 @@ static void print_volume_status(struct afp_volume *v, struct afp_server *s,
                  mounted && volume_is_readonly(v) ? " (read only)" : "");
     status_advance(pos_p, *len, n);
 
-    if (v->attached == AFP_VOLUME_ATTACHED) {
+    if (__atomic_load_n(&v->attached, __ATOMIC_ACQUIRE) == AFP_VOLUME_ATTACHED) {
         entries = dir_cache_counts(v, &k);
         n = snprintf(text + *pos_p, (size_t)(*len - *pos_p),
                      "    cache: %u entries, %lu hits, %lu misses, %lu stat "
@@ -128,8 +129,8 @@ static void print_volume_status(struct afp_volume *v, struct afp_server *s,
 /*!
  * @brief Write a server's status text
  *
- * Lists the connection, session, transfer counts, and request counts by
- * command, then the attached volumes; every line stops at len.
+ * Lists the connection, session, the DSI layer's request lines, transfer and
+ * command counts, then the attached volumes; every line stops at len.
  *
  * @param[in]     s     server to describe, or NULL
  * @param[out]    text  receives the text
@@ -144,7 +145,6 @@ int afp_status_server(struct afp_server * s, char *text, int *len)
     char signature_string[AFP_SIGNATURE_LEN * 2 + 1];
     int pos = 0;
     int firsttime = 0;
-    struct dsi_request * request;
     char ip_addr[64];
     int port = 0;
     int n;
@@ -251,24 +251,12 @@ int afp_status_server(struct afp_server * s, char *text, int *len)
                  "\n"
                  "    signature: %s\n"
                  "    transmit delay: %ums\n"
-                 "    quantum: %u\n"
-                 "    last request id: %d in queue: %" PRIu64 "\n",
+                 "    quantum: %u\n",
                  signature_string,
                  s->tx_delay,
-                 s->quantum,
-                 s->lastrequestid, s->stats.requests_pending);
+                 s->quantum);
     status_advance(&pos, *len, n);
-    pthread_mutex_lock(&s->request_queue_mutex);
-
-    for (request = s->command_requests; request; request = request->next) {
-        n = snprintf(text + pos, (size_t)(*len - pos),
-                     "         request %d, %s\n",
-                     request->requestid,
-                     afp_get_command_name(request->subcommand));
-        status_advance(&pos, *len, n);
-    }
-
-    pthread_mutex_unlock(&s->request_queue_mutex);
+    pos += afpc_dsi_status(s, text + pos, (size_t)(*len - pos));
     n = snprintf(text + pos, (size_t)(*len - pos),
                  "    transfer: %" PRIu64 "(rx) %" PRIu64 "(tx)\n"
                  "    runt packets: %" PRIu64 "\n",
@@ -290,7 +278,8 @@ int afp_status_server(struct afp_server * s, char *text, int *len)
         v = &s->volumes[j];
 
         /* Only show status for attached volumes */
-        if (v->attached == AFP_VOLUME_ATTACHED) {
+        if (__atomic_load_n(&v->attached, __ATOMIC_ACQUIRE)
+                == AFP_VOLUME_ATTACHED) {
             print_volume_status(v, s, text, &pos, len);
         }
     }

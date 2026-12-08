@@ -28,7 +28,6 @@
 #include "afp_internal.h"
 #include "client.h"
 #include "codepage.h"
-#include "dsi.h"
 #include "uam_registry.h"
 #include "users.h"
 #include "utils.h"

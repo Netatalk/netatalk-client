@@ -90,7 +90,10 @@ long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void))
 }
 
 /*!
- * @brief Allocate a zeroed buffer for the data transfers
+ * @brief Allocate a zeroed, page-aligned buffer for the data transfers
+ *
+ * The kernel cuts a FUSE write where a page of an unaligned buffer is
+ * absent, so the first write through one goes in pieces.
  *
  * @param[in] len  bytes
  *
@@ -98,12 +101,13 @@ long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void))
  */
 char *vfs_zeroed(size_t len)
 {
-    char *p = calloc(1, len);
+    void *p;
 
-    if (p == NULL) {
+    if (posix_memalign(&p, (size_t)sysconf(_SC_PAGESIZE), len) != 0) {
         vfs_fatal_msg("cannot allocate a data buffer");
     }
 
+    memset(p, 0, len);
     return p;
 }
 

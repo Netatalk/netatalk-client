@@ -151,7 +151,7 @@ int main(int argc, char **argv)
         CHECK(connected->using_uam == UAM_CLEARTXTPASSWRD);
         CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
         CHECK(afp_fake_server_count(&fake, afpLoginExt) == 0);
-        afp_logout(connected, 1);
+        afp_logout(connected);
         afp_server_remove(connected);
         /* -f 2.2 with explicit AUTH=srp refuses before login with
          * EPROTONOSUPPORT and an AFP 3.0+ message. */

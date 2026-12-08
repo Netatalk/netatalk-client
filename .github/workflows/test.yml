@@ -110,7 +110,7 @@ jobs:
     name: Run integration tests
     needs: build-container-tests
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     if: ${{ github.actor != 'dependabot[bot]' }}
     steps:
       - name: Create image name

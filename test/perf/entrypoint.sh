@@ -13,25 +13,31 @@
 # names smb, exports the same directory through Samba and mounts it with the
 # kernel CIFS client. One benchmark runs over each mount in turn and writes
 # its CSV into the /results directory the caller mounts:
-#   TESTSUITE=lan     vfs_lantest    -> /results/lantest-<mount>.csv
-#   TESTSUITE=speed   vfs_speedtest  -> /results/speedtest-<mount>.csv
+#   TESTSUITE=lan      vfs_lantest   -> /results/lantest-<mount>.csv
+#   TESTSUITE=speed    vfs_speedtest -> /results/speedtest-<mount>.csv
+#   TESTSUITE=pipeline afp_pipeline  -> /results/pipeline-<delay>.csv, -net.csv
+# The pipeline suite mounts nothing: afp_pipeline runs in a client namespace over
+# a veth pair that netem delays (needs --privileged and the host's sch_netem).
 # With FLAMEGRAPH set, perf samples the afpfsd processes during the AFP run
 # and writes /results/flamegraph.svg.
 #
 # Environment, beyond the server variables the testsuite entrypoint takes
 # (AFP_USER, AFP_PASS, AFP_GROUP, SHARE_NAME, the afp.conf knobs and
 # AFP_SERVER_CPUS, which pins smbd as well):
-#   TESTSUITE            lan | speed (required)
-#   MOUNTS               afp, smb, or both in run order (default afp)
-#   AFP_TEST_ITERATIONS  iterations, or measured runs per size (default 10)
+#   TESTSUITE            lan | speed | pipeline (required)
+#   MOUNTS               lan, speed: afp, smb, or both in run order (default afp)
+#   AFP_TEST_ITERATIONS  iterations, or measured runs per size (default 10);
+#                        pipeline: lookups per window (default 1024)
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
-#   AFP_VERSION_LABEL    AFP version the mount requests (default 3.4)
+#   AFP_VERSION_LABEL    lan, speed: AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
-#   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
-#                        (default none; needs the host's sch_netem)
-#   TEST_FLAGS           flags placed before the benchmark's own
-#   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
-#   SMB_PORT             smbd port (default 445)
+#   AFP_TEST_DELAY_MS    lan, speed: ms each packet waits on loopback, decimals
+#                        allowed (default none; needs the host's sch_netem)
+#   TEST_FLAGS           lan, speed: flags placed before the benchmark's own
+#   FLAMEGRAPH           lan, speed: profile afpfsd; PERF_FREQ sets the rate (907 Hz)
+#   SMB_PORT             lan, speed: smbd port (default 445)
+#   DELAY                pipeline: the one-way delays asked of netem, comma-separated (default 1ms)
+#   AFP_TEST_WINDOWS     pipeline: the windows run (default 1,2,4,8,16,32)
 
 set -eu
 
@@ -45,6 +51,8 @@ SERVER_PIN=""
 PIN=""
 PERF_PID=""
 RC=0
+# netem's queue, in packets: its default of 1000 can drop packets in flight
+NETEM_LIMIT=100000
 
 fatal() {
     echo "FATAL: $*" >&2
@@ -189,10 +197,89 @@ run_suite() {
     [ "$rc" -eq 0 ] || RC=$rc
 }
 
+# The pipeline suite's link: a veth pair into a client namespace.
+SRV_IP=10.99.0.1
+CLI_IP=10.99.0.2
+NS=perfcli
+FILES=64
+
+# Without segmentation offloads the link carries packets of its MTU, as a wire
+# does, and the network statistics count those, not the stack's buffers.
+make_link() {
+    ip netns add "$NS" || fatal "no network namespace could be made; run with --privileged"
+    ip link add v-srv type veth peer name v-cli
+    ip link set v-cli netns "$NS"
+    ip addr add "$SRV_IP/24" dev v-srv
+    ip link set v-srv up
+    ip netns exec "$NS" ip addr add "$CLI_IP/24" dev v-cli
+    ip netns exec "$NS" ip link set v-cli up
+    ip netns exec "$NS" ip link set lo up
+    ethtool -K v-srv tso off gso off gro off > /dev/null
+    ip netns exec "$NS" ethtool -K v-cli tso off gso off gro off > /dev/null
+}
+
+# netem only delays: with no rate, and a queue that holds any burst, the round
+# trip alone limits the throughput.
+delay_link() {
+    link_delay="$1"
+    tc qdisc replace dev v-srv root netem limit "$NETEM_LIMIT" delay "$link_delay" \
+        || fatal "tc refused netem delay $link_delay on the server's end; netem needs the host's sch_netem"
+    ip netns exec "$NS" tc qdisc replace dev v-cli root netem limit "$NETEM_LIMIT" delay "$link_delay" \
+        || fatal "tc refused netem delay $link_delay on the client's end"
+}
+
+remove_link() {
+    ip netns del "$NS" 2> /dev/null || true
+}
+
+# One afp_pipeline run at delay $1, every window in one session.
+run_pipeline_at() {
+    delay="$1"
+    name="pipeline-$delay"
+    delay_link "$delay"
+    rc=0
+    # shellcheck disable=SC2086
+    ip netns exec "$NS" $PIN afp_pipeline -n "$lookups" -k "$FILES" \
+        -w "${AFP_TEST_WINDOWS:-1,2,4,8,16,32}" -N "$RESULTS/$name-net.csv" \
+        -u "$AFP_USER" -p "$AFP_PASS" "$SRV_IP" "$SHARE_NAME" pipeline \
+        > "$RESULTS/$name.csv" 2> "$RESULTS/$name-stderr.log" || rc=$?
+    echo "==== pipeline at $delay one way asked completed (exit code: $rc) ====" >&2
+    [ "$rc" -eq 0 ] || RC=$rc
+}
+
+# The pipeline suite: each DELAY, on one link delayed again per run.
+run_pipeline() {
+    lookups="${AFP_TEST_ITERATIONS:-1024}"
+
+    case "$lookups" in
+        '' | *[!0-9]*) lookups=0 ;;
+        *) ;;
+    esac
+
+    [ "$lookups" -gt 0 ] || fatal "AFP_TEST_ITERATIONS must be a count above 0"
+    share="${NETATALK_SHARE_DIR:-/mnt/afpshare}"
+    mkdir -p "$share/pipeline"
+    i=0
+
+    while [ "$i" -lt "$FILES" ]; do
+        : > "$share/pipeline/f$i"
+        i=$((i + 1))
+    done
+
+    make_link
+    trap remove_link EXIT
+    trap 'exit 130' INT TERM
+
+    for delay in $(echo "${DELAY:-1ms}" | tr ',' ' '); do
+        run_pipeline_at "$delay"
+    done
+}
+
 case "${TESTSUITE:-}" in
     lan) STEM=lantest ;;
     speed) STEM=speedtest ;;
-    *) fatal "TESTSUITE must be lan or speed" ;;
+    pipeline) ;;
+    *) fatal "TESTSUITE must be lan, speed or pipeline" ;;
 esac
 
 [ -n "${AFP_USER:-}" ] && [ -n "${AFP_PASS:-}" ] && [ -n "${SHARE_NAME:-}" ] \
@@ -215,10 +302,15 @@ TESTSUITE="" /entrypoint.sh >&2 &
 . /integration/lib.sh
 wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
 
+if [ "$TESTSUITE" = pipeline ]; then
+    run_pipeline
+    exit "$RC"
+fi
+
 # Both mounts reach their server over loopback, and so would a CNID daemon:
 # the delay is the link's alone with the CNID store in afpd.
 if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
-    tc qdisc add dev lo root netem delay "${AFP_TEST_DELAY_MS}ms" \
+    tc qdisc add dev lo root netem limit "$NETEM_LIMIT" delay "${AFP_TEST_DELAY_MS}ms" \
         || fatal "no delay on the loopback link; the host kernel needs the sch_netem module"
     echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way" >&2
 fi
@@ -248,5 +340,11 @@ for m in ${MOUNTS:-afp}; do
             ;;
     esac
 done
+
+# The delayed run's log ends with netem's counters, its drops among them.
+if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
+    echo "*** loopback link's netem counters:" >&2
+    tc -s qdisc show dev lo >&2
+fi
 
 exit "$RC"

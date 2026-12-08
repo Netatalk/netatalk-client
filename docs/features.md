@@ -25,7 +25,7 @@ SRP is supported by Time Capsule, also known as "account based authentication".
 After a dropped connection, a FUSE mount continues its session through a
 session token, and open files stay open. The server must announce reconnects
 or be Netatalk on AFP 3 or later. Any other server gives a new session, as
-does one that dropped the session or does not hand it over within 20 seconds.
+does one that dropped the session or does not hand it over within two minutes.
 In a new session, a file kept open fails its reads and writes with an I/O
 error until the application opens it again.
 
@@ -295,9 +295,8 @@ It can also be used as a general purpose AFP file server,
 which has been tested with Netatalk Client.
 It has one notable quirk: it can take up to 20 seconds
 for the server to respond when the hard drive is spun down.
-For this purpose, Netatalk Client applies a 30 second timeout
-for AFP connections when a Time Capsule is detected,
-instead of the default 5 second timeout.
+Once connected, Netatalk Client fails a request only after two minutes
+without a reply from the server, which allows for this.
 
 Tested against AirPort Time Capsule A1470 with firmware 7.9.1.
 
