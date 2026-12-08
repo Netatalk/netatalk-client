@@ -42,10 +42,9 @@
 #endif
 
 #include "lib/afp_internal.h"
+#include "lib/client.h"
 #include "lib/codepage.h"
 #include "lib/compat.h"
-#include "lib/dsi.h"
-#include "lib/client.h"
 #include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/mapping.h"
@@ -422,6 +421,23 @@ static void release_volume_handles(struct afp_volume *volume)
 }
 
 /*!
+ * @brief Whether a server has a live connection
+ *
+ * The loop and reconnects change its state and descriptor under the list
+ * lock, which the caller need not hold.
+ *
+ * @param[in] server  the server, or NULL
+ * @returns 1 when it has
+ */
+static int server_is_connected(const struct afp_server *server)
+{
+    return server
+           && __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+           == SERVER_STATE_CONNECTED
+           && __atomic_load_n(&server->fd, __ATOMIC_ACQUIRE) >= 0;
+}
+
+/*!
  * @brief Whether a volume's server has a live connection
  *
  * @param[in] volume  the volume, or NULL
@@ -429,25 +445,30 @@ static void release_volume_handles(struct afp_volume *volume)
  */
 static int volume_server_is_connected(const struct afp_volume *volume)
 {
-    return volume && volume->server
-           && volume->server->connect_state == SERVER_STATE_CONNECTED
-           && volume->server->fd >= 0;
+    return volume && server_is_connected(volume->server);
 }
 
 /*!
  * @brief Map a desktop database request's result to a negative errno
  *
- * @param[in] ret      the AFP result, or a negative errno from the send
+ * @param[in] ret      the AFP result, or the send's failure: AFP_NEVER_LEFT,
+ *                     ETIMEDOUT at the expiry, or a negative errno
  * @param[in] comment  1 for a comment request, whose kFPItemNotFound is
  *                     AFP_SL_DESKTOP_COMMENT_MISSING
- * @returns 0, or a negative errno
+ * @returns 0, or a negative errno: -EIO for a request that never left
  */
 static int desktop_error(int ret, int comment)
 {
-    /* AFP result codes occupy their own negative range.  Transport and
-     * session failures from afpc_dsi_send() are already -errno values and
-     * must reach the public desktop API unchanged.  The reply parsers still
-     * use -1 for malformed replies, which remains an AFP protocol error. */
+    /* AFP results have their own negative range; the send's other -errno
+     * values pass through, while -1 is a malformed reply, a protocol error. */
+    if (ret == AFP_NEVER_LEFT) {
+        return -EIO;
+    }
+
+    if (ret > 0) {
+        return -ret;
+    }
+
     if (ret < 0 && ret != -1 && ret > kFPNoMoreSessions) {
         return ret;
     }
@@ -782,7 +803,7 @@ static unsigned char process_changepw(struct daemon_client * c)
 
     /* A disconnect or a drop that the change waited behind leaves no
      * session to change. */
-    if (server->connect_state != SERVER_STATE_CONNECTED || server->fd < 0) {
+    if (!server_is_connected(server)) {
         pthread_mutex_unlock(&server->op_mutex);
         response.header.result = AFPSL_IPC_RESULT_NOTCONNECTED;
         goto done;
@@ -818,11 +839,8 @@ done:
 /*!
  * @brief Answer an afpsld disconnect request by ending a server's session
  *
- * The handles of the open forks of the server's volumes go first, since the
- * unmount frees the records they name; the logout then goes out without a
- * wait, and the server is removed. A server that no connect has handed to a
- * client, a probe at the address of a session freed meanwhile or a session
- * whose connect still runs, is another thread's, and is left alone.
+ * The dispatcher has run afp_server_prepare_end(). A server no connect has
+ * handed to a client belongs to another thread.
  *
  * @param[in,out] c  the client, whose complete packet holds the request
  * @returns 0, the response carrying the result
@@ -862,7 +880,7 @@ static unsigned char process_disconnect(struct daemon_client * c)
     }
 
     afp_unmount_all_volumes(server);
-    afp_server_logout(server, DSI_DONT_WAIT);
+    afp_server_logout(server);
     response.header.result = AFPSL_IPC_RESULT_OK;
 done:
     response.header.len = sizeof(struct afpsl_ipc_disconnect_response);
@@ -918,7 +936,7 @@ static unsigned char process_getvolid(struct daemon_client * c)
     req->url.volpassword[AFP_VOLPASS_LEN] = '\0';
     s = find_server_by_pointer((struct afp_server *)req->serverid);
 
-    if (!s || s->connect_state != SERVER_STATE_CONNECTED || s->fd < 0) {
+    if (!server_is_connected(s)) {
         ret = AFPSL_IPC_RESULT_NOTCONNECTED;
         goto done;
     }
@@ -991,7 +1009,9 @@ static unsigned char process_serverinfo(struct daemon_client * c)
         }
     }
 
-    if (tmpserver && tmpserver->connect_state == SERVER_STATE_CONNECTING) {
+    if (tmpserver && __atomic_load_n(&tmpserver->connect_state,
+                                     __ATOMIC_ACQUIRE)
+            == SERVER_STATE_CONNECTING) {
         afp_server_release(tmpserver);
         tmpserver = NULL;
     }
@@ -1074,8 +1094,7 @@ static unsigned char process_getvols(struct daemon_client * c)
     request->url.volpassword[AFP_VOLPASS_LEN] = '\0';
     server = find_server_by_pointer((struct afp_server *)request->serverid);
 
-    if (!server || server->connect_state != SERVER_STATE_CONNECTED
-            || server->fd < 0) {
+    if (!server_is_connected(server)) {
         result = AFPSL_IPC_RESULT_NOTCONNECTED;
         goto error;
     }
@@ -3237,16 +3256,18 @@ static int reconnect_disconnected_server(void *priv,
 {
     char mesg[MAX_ERROR_LEN];
     unsigned int len = 0;
+    int state;
     int ret;
     memset(mesg, 0, sizeof(mesg));
     pthread_mutex_lock(&server->op_mutex);
-
     /* A disconnect that held the lock first has removed the server, and a
      * request that sent to it first has restarted its session. */
-    if (server->connect_state == SERVER_STATE_DESTROYED) {
+    state = __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE);
+
+    if (state == SERVER_STATE_DESTROYED) {
         freeaddrinfo(address);
         ret = 1;
-    } else if (server->connect_state == SERVER_STATE_CONNECTED) {
+    } else if (state == SERVER_STATE_CONNECTED) {
         freeaddrinfo(address);
         ret = 0;
     } else {
@@ -3484,7 +3505,7 @@ static int process_attach(struct daemon_client * c)
                    (char *) req->url.servername);
     s = find_server_by_pointer((struct afp_server *)req->serverid);
 
-    if (!s || s->connect_state != SERVER_STATE_CONNECTED || s->fd < 0) {
+    if (!server_is_connected(s)) {
         log_for_client((void *) c, AFPFSD, LOG_ERR,
                        "Attach request with invalid or disconnected server %p",
                        (void *)req->serverid);
@@ -3961,8 +3982,8 @@ static pthread_mutex_t *command_gate(const struct daemon_client * c,
 /*!
  * @brief Run one command of a client on a worker thread
  *
- * The command runs under the lock command_gate() names, and one that fails
- * ends the connection.
+ * A disconnect makes the session end's first steps before the gate's lock:
+ * they bound the wait of a command that holds it on a stuck server.
  *
  * @param[in,out] other  the client, whose complete packet holds the command
  * @returns NULL
@@ -3986,6 +4007,11 @@ static void *process_command_thread(void *other)
                    (unsigned char)req->command);
     gate = command_gate(c, &server);
     ll_set_thread_deny_write(c->deny_write);
+
+    if (server && req->command == AFPSL_IPC_COMMAND_DISCONNECT
+            && __atomic_load_n(&server->daemon_session, __ATOMIC_ACQUIRE)) {
+        afp_server_prepare_end(server);
+    }
 
     if (gate) {
         pthread_mutex_lock(gate);

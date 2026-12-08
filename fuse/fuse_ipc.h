@@ -11,6 +11,8 @@
 #ifndef NETATALK_CLIENT_FUSE_IPC_H
 #define NETATALK_CLIENT_FUSE_IPC_H
 
+#include <sys/types.h>
+
 #include <limits.h>
 #include <stddef.h>
 #include <string.h>
@@ -81,6 +83,9 @@ struct afpfsd_ipc_response {
 /* Read or write an entire IPC message, retrying interrupted syscalls. */
 int afpfsd_ipc_write_all(int fd, const void *buffer, size_t length);
 int afpfsd_ipc_read_all(int fd, void *buffer, size_t length);
+
+/* The user the listener on a connected socket runs as. */
+int afpfsd_ipc_peer_uid(int fd, uid_t *uid);
 
 /* field must be the array itself: its sizeof bounds the search. */
 #define AFPFSD_IPC_FIELD_ENDS(field) \

@@ -1,0 +1,69 @@
+/*!
+ * @file
+ * @brief A request's call record, and the DSI layer's calls on it
+ *
+ * The DSI layer's call interface, apart from dsi.h.
+ * Lane: DSI.
+ * Northbound: the protocol layer and the public transport's raw command.
+ */
+
+#ifndef AFPCLIENT_DSI_CALL_H
+#define AFPCLIENT_DSI_CALL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct afp_rx_buffer;
+struct afp_server;
+
+typedef int (*afpc_dsi_reply_handler)(struct afp_server *server, char *buffer,
+                                      unsigned int size, void *context);
+
+/* The seconds a request may lead its connection unanswered before the server
+ * counts as stuck: the same as afpd's limit for a silent client */
+#define DSI_REPLY_WAIT 120
+/* The wait of a no-limit command: no deadline */
+#define DSI_NO_LIMIT 0
+
+/*! @brief A caller's record of one request, in the caller's own storage */
+struct dsi_call {
+    void *other;                          /*!< where the reply goes */
+    /*! the reply's parser, or NULL for its AFP command's own */
+    afpc_dsi_reply_handler reply_handler;
+    struct afp_rx_buffer *stream_buffer;  /*!< a read's data, or NULL */
+    uint64_t turn;                        /*!< its slot's turn */
+    unsigned int generation;              /*!< the connection it went on */
+    /* Under the state lock */
+    int result;  /*!< the reply's result, or the failure that ended it */
+    int done;    /*!< 1 once result is final */
+};
+
+/*! @brief One request a send puts on the wire, and where its reply goes */
+struct dsi_outgoing {
+    /*! DSI header first, at any address; the send sets its length and ID */
+    char *head;
+    size_t head_len;         /*!< bytes of head */
+    const char *data;        /*!< bytes sent after head, or NULL */
+    size_t data_len;         /*!< bytes of data */
+    /*! the AFP command, or the DSI command of DSI's own exchanges */
+    unsigned char command;
+    /*! seconds it may lead its connection unanswered, or DSI_NO_LIMIT */
+    unsigned short wait;
+    void *other;             /*!< where the reply goes */
+    /*! the reply's parser, or NULL for its AFP command's own */
+    afpc_dsi_reply_handler reply_handler;
+    struct afp_rx_buffer *stream_buffer;  /*!< a read's data, or NULL */
+};
+
+unsigned short afpc_dsi_command_wait(unsigned char command);
+
+/* A send waits for a place, never on a timer; a NULL call sends with no
+ * wait, which takes a slot and starts no reconnect */
+int afpc_dsi_call_send(struct afp_server *server, struct dsi_call *call,
+                       const struct dsi_outgoing *out);
+int afpc_dsi_call_wait(struct afp_server *server, struct dsi_call *call);
+int afpc_dsi_call_done(struct afp_server *server,
+                       const struct dsi_call *call);
+void afpc_dsi_call_give_up(struct afp_server *server, struct dsi_call *call);
+
+#endif

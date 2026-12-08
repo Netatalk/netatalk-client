@@ -1836,10 +1836,14 @@ sub test_mounts_and_daemons {
 }
 
 sub test_log {
+    my $server = "host afpfsd[123]: Server 'hilltop':";
+
     my $text = join(
                     "\n",
-                    'Nov 28 10:00:01 host afpfsd[123]: Timed out waiting 5 second(s) for request 7, afpReadExt',
-                    'Nov 28 10:00:07 host afpfsd[123]: Timed out waiting 5 second(s) for request 9, afpReadExt',
+                    "Nov 28 10:00:01 $server request 7 (afpReadExt) unanswered for 5 s; the connection ends",
+                    'Nov 28 10:00:02 host afpsld[7]: Not reconnecting to hilltop: no password is held for its login',
+                    'Nov 28 10:00:03 host afpsld[7]: Not reconnecting to hilltop: its session is ending or suspending',
+                    "Nov 28 10:00:07 $server the logged-out session did not end in 5 s; the connection ends",
                     'Nov 28 10:00:08 host afpfsd[123]: New session on hilltop; open files fail until reopened',
                     'Nov 28 10:00:09 host afpfsd[123]: Mounted hilltop',
                     'Nov 28 10:00:09 host sshd[9]: Accepted publickey for alice'
@@ -1847,10 +1851,12 @@ sub test_log {
     my @out;
     NetatalkClientDiag::log_report($text, \@out);
     my $report = join("\n", @out);
-    ok(has($report, "the daemons' log lines of the run: 4"), "the daemons' lines are counted, another program's not");
+    ok(has($report, "the daemons' log lines of the run: 6"), "the daemons' lines are counted, another program's not");
     ok(
-          $report =~ /requests timed out\s+2$/m
+          $report =~ /requests timed out\s+1$/m
+       && $report =~ /logged-out sessions that did not end\s+1$/m
        && $report =~ /new sessions, whose open files fail\s+1$/m
+       && $report =~ /reconnects that failed\s+2$/m
        && $report =~ /other lines\s+1$/m,
        'each kind has its count'
     ) or diag($report);
@@ -2468,6 +2474,25 @@ sub test_programs {
            'copyin(self->open_f', 'printa("OPT '
        ),
        'the D program names every call and lets the missing ones go'
+    );
+    ok(
+       has(
+           $plain, "uprobe:$lib:afpc_dsi_call_send,\n", "uprobe:$lib:afpc_dsi_call_wait\n",
+           "uretprobe:$lib:afpc_dsi_call_send,\n", "uretprobe:$lib:afpc_dsi_call_wait\n"
+       )
+       && has(
+              $d, 'pid$target:libafpclient*:afpc_dsi_call_send:entry',
+              'pid$target:libafpclient*:afpc_dsi_call_wait:entry'
+       ),
+       "main's calls and the D program hold the send and the wait of the pipelined operations' calls"
+    );
+    my $listed = join("\n", map {"0000000000012340 T $_"} qw(afpc_dsi_send afpc_dsi_call_wait afp_readext ml_read));
+    my $piped = NetatalkClientDiag::program('operations.bt', lib => $lib,
+                                            symbols => NetatalkClientDiag::library_calls($listed));
+    ok(
+       has($piped, "uprobe:$lib:afpc_dsi_call_wait\n", "uretprobe:$lib:afpc_dsi_call_wait\n")
+       && !has($piped, 'afpc_dsi_wait'),
+       'a program for a library whose calls wait in afpc_dsi_call_wait probes it, and no wait it lacks'
     );
 
     # dtrace refuses a thread-local variable that a predicate reads before

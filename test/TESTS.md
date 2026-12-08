@@ -190,4 +190,5 @@ On macOS with macFUSE, use:
 issued as POSIX file operations on any mounted filesystem, and the container the performance dashboard
 runs them in, on a FUSE mount of a Netatalk volume and on a CIFS mount of a Samba share of the same
 directory; see [test/perf/README.md](perf/README.md). On Linux with `-Dwith-testsuite=true`, `meson test` runs both
-tools against a temporary directory to check their CSV layouts and cleanup.
+tools against a temporary directory to check their CSV layouts and cleanup. `afp_pipeline`, built with them, times
+lookups with a window of requests in flight over a shaped link, in that container's pipeline suite.

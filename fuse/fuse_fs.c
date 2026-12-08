@@ -54,7 +54,6 @@
 #include "lib/afp_protocol.h"
 #include "lib/codepage.h"
 #include "lib/compat.h"
-#include "lib/dsi.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "lib/xattr.h"
@@ -1421,7 +1420,10 @@ static int fuse_utime(const char *path, struct utimbuf *timebuf)
 #endif
 
 /*!
- * @brief Unmount the volume at FUSE's destroy, unless an unmount is under way
+ * @brief Clear the FUSE handle, and unmount the volume unless one is under way
+ *
+ * It never joins the FUSE thread: on Linux it runs on that thread, and on
+ * FreeBSD and macFUSE on a worker that the FUSE thread joins.
  *
  * @param[in] ignore  unused
  */
@@ -1434,32 +1436,36 @@ static void afp_destroy(void *ignore _U_)
         return;
     }
 
+    pthread_mutex_lock(&volume->startup_mutex);
     mounted = __atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE);
 
     if (mounted == AFP_VOLUME_UNMOUNTED) {
+        pthread_mutex_unlock(&volume->startup_mutex);
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "Volume %s already unmounted", volume->volume_name_printable);
         return;
     }
 
-    /* If volume is currently unmounting, afp_destroy() was called from within
-     * fuse_unmount() (during the FUSE shutdown sequence). In this case, we
-     * must NOT call afp_unmount_volume() again as it would create a nested
-     * unmount. */
+    volume->priv = NULL;
+
+    /* The unmount under way stops FUSE itself, and a second unmount from
+     * here would nest in it. */
     if (mounted == AFP_VOLUME_UNMOUNTING) {
+        volume->destroyed_while_unmounting = 1;
+        pthread_mutex_unlock(&volume->startup_mutex);
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "Volume %s is already unmounting - skipping destroy callback",
                        volume->volume_name_printable);
         return;
     }
 
+    pthread_mutex_unlock(&volume->startup_mutex);
     /* afp_destroy() is being called for an externally-initiated unmount
      * (e.g., via umount command). The kernel has unmounted the filesystem,
      * so we need to do AFP-side cleanup only. */
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "FUSE destroy callback - external unmount of %s",
                    volume->volume_name_printable);
-    volume->priv = NULL;
     afp_unmount_volume(volume);
 }
 
@@ -1873,11 +1879,17 @@ static int fuse_getattr(const char *path, struct stat *stbuf)
 /*!
  * @brief Tell the mount command waiting on a volume that its mount runs
  *
- * @param[in,out] vol  the volume
+ * The volume is marked mounted at its FPOpenVol, not here: a mark as the
+ * start ends would admit a second unmount beside one already under way.
+ *
+ * @param[in,out] vol     the volume
+ * @param[in]     handle  the mount's FUSE handle, or NULL
  */
-static void mount_started(struct afp_volume *vol)
+static void mount_started(struct afp_volume *vol, void *handle)
 {
     pthread_mutex_lock(&vol->startup_mutex);
+    vol->priv = handle;
+    vol->destroyed_while_unmounting = 0;
     vol->starting = 0;
     pthread_cond_signal(&vol->startup_condition_cond);
     pthread_mutex_unlock(&vol->startup_mutex);
@@ -1938,18 +1950,14 @@ static void *afp_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
                    conn ? conn->capable : 0,
                    conn ? conn->want : 0);
 
-    if (ctx && ctx->fuse) {
-        vol->priv = ctx->fuse;
-    } else {
-        vol->priv = NULL;
+    if (!ctx || !ctx->fuse) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
                        "FUSE handle not available in context for %s",
                        vol->volume_name_printable);
     }
 
     /* Trigger the daemon that we've started */
-    vol->mounted = 1;
-    mount_started(vol);
+    mount_started(vol, ctx ? ctx->fuse : NULL);
     return (void *) vol;
 }
 
@@ -1967,7 +1975,6 @@ static void *afp_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 static void *afp_init(struct fuse_conn_info *conn)
 {
     struct afp_volume * vol = fuse_get_context()->private_data;
-    vol->priv = fuse_get_context()->fuse;
 #ifdef FUSE_CAP_ATOMIC_O_TRUNC
 
     if (conn && (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC)) {
@@ -1977,13 +1984,8 @@ static void *afp_init(struct fuse_conn_info *conn)
 #else
     (void) conn;
 #endif
-
     /* Trigger the daemon that we've started */
-    if (vol->priv) {
-        vol->mounted = 1;
-    }
-
-    mount_started(vol);
+    mount_started(vol, fuse_get_context()->fuse);
     return (void *) vol;
 }
 

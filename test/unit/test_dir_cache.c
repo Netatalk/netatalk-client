@@ -202,6 +202,28 @@ static void *fetch_in_thread(void *arg)
     return NULL;
 }
 
+/* A path's walk on a thread of its own, and what it gives */
+struct walk_call {
+    struct afp_volume *volume;
+    const char *path;
+    unsigned int did;
+    char name[AFPC_MAX_NAME_BYTES];
+    int result;
+};
+
+/*!
+ * @brief Resolve a path, whose lookups the fake server may hold
+ *
+ * @param[in,out] arg  the walk, which receives the resolution
+ * @returns NULL
+ */
+static void *walk_in_thread(void *arg)
+{
+    struct walk_call *w = arg;
+    w->result = dir_cache_resolve(w->volume, w->path, &w->did, w->name);
+    return NULL;
+}
+
 #ifdef __GLIBC__
 /* The lock two threads contend for, and the phase: 1 once the reader holds
  * it, 2 once the test lets it go */
@@ -1098,7 +1120,7 @@ int main(int argc, char **argv)
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
     /* An empty listing forgets the root's objects, and the objects of a
-     * folder whose identity the cache does not hold, read for its ID. */
+     * folder read for its ID, whose listing asks for its count too. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
     fake.refusal = kFPObjectNotFound;
@@ -1120,9 +1142,10 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 77, "z", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 3 && fake.commands[0] == afpEnumerateExt2
+    CHECK(fake.ncommands == 4 && fake.commands[0] == afpEnumerateExt2
           && fake.commands[1] == afpEnumerateExt2
-          && fake.commands[2] == afpGetFileDirParms);
+          && fake.commands[2] == afpGetFileDirParms
+          && fake.commands[3] == afpGetFileDirParms);
     /* A file on a path's way is no folder. */
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
@@ -1143,7 +1166,8 @@ int main(int argc, char **argv)
           && did == 79);
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
-    /* A listing that finds a file at the folder's name forgets the name. */
+    /* A listing that finds a file at the folder's name forgets the name;
+     * the count it asked for beside its page went out with it. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
     fake.refusal = kFPObjectTypeErr;
@@ -1157,7 +1181,8 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 60, "f", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 1 && fake.commands[0] == afpEnumerateExt2);
+    CHECK(fake.ncommands == 2 && fake.commands[0] == afpEnumerateExt2
+          && fake.commands[1] == afpGetFileDirParms);
     /* A listing the same parent refuses again forgets the folder's name. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
@@ -1175,8 +1200,9 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 60, "b", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 2 && fake.commands[0] == afpEnumerateExt2
-          && fake.commands[1] == afpGetFileDirParms);
+    CHECK(fake.ncommands == 3 && fake.commands[0] == afpEnumerateExt2
+          && fake.commands[1] == afpGetFileDirParms
+          && fake.commands[2] == afpGetFileDirParms);
     /* An open the server refuses for want of a file forgets the record
      * that sent the kernel there. */
     memset(&fake, 0, sizeof(fake));
@@ -1587,6 +1613,69 @@ int main(int argc, char **argv)
     CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "links", &e)
           == DIR_CACHE_DID);
     afp_fake_server_stop(&fake);
+    /* A parent dated later drops its child folders, a later request's record
+     * among them, and the walk stores the child's answer, which a removal or
+     * that record keeps out. Under a parent dated the same, an answer a
+     * removal overtook drops the later record it contradicts. */
+    {
+        struct walk_call w;
+        pthread_t walker;
+
+        for (int arm = 0; arm <= 3; arm++) {
+            memset(&fake, 0, sizeof(fake));
+            fake.file_params = 1;
+            fake.params_dir = 1;
+            fake.params_chain = 1;
+            fake.params_cnid = 210;
+            fake.hold = arm ? afpGetFileDirParms : 0;
+            fake.hold_skip = 1;
+            CHECK(afp_fake_server_start(&fake) == 0);
+            fake.volume.cache.clock = fake_clock;
+            fake.params_date = afp_date_from_unix(fake.server, fake_now
+                                                  - (arm == 3 ? 1000 : 999));
+            e = record(210, 1, fake_now - 1000);
+            dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "walked", &e,
+                             dir_cache_changes(&fake.volume));
+            dir_cache_insert_dir(&fake.volume, 210, "sub", 211,
+                                 dir_cache_changes(&fake.volume));
+            /* Both identities lapse, so the walk asks for both together. */
+            fake_now += DIR_CACHE_DID_TTL;
+            memset(&w, 0, sizeof(w));
+            w.volume = &fake.volume;
+            w.path = "/walked/sub/x";
+            CHECK(pthread_create(&walker, NULL, walk_in_thread, &w) == 0);
+
+            if (arm) {
+                CHECK(afp_fake_server_wait_held(&fake) == 0);
+
+                if (arm != 2) {
+                    dir_cache_remove(&fake.volume, 210, "other");
+                }
+
+                if (arm != 1) {
+                    e = record(212, 1, fake_now - 999);
+                    dir_cache_upsert(&fake.volume, 210, "sub", &e,
+                                     dir_cache_changes(&fake.volume));
+                }
+
+                afp_fake_server_release(&fake);
+            }
+
+            pthread_join(walker, NULL);
+            CHECK(w.result == 0 && w.did == 211 && strcmp(w.name, "x") == 0);
+            CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "walked", &e)
+                  & DIR_CACHE_DID);
+            CHECK(arm
+                  ? dir_cache_lookup(&fake.volume, 210, "sub", &e) == 0
+                  : (dir_cache_lookup(&fake.volume, 210, "sub", &e)
+                     & DIR_CACHE_DID) && e.cnid == 211U);
+            fake_now -= DIR_CACHE_DID_TTL;
+            afp_fake_server_stop(&fake);
+            CHECK(fake.ncommands == 2
+                  && fake.commands[0] == afpGetFileDirParms
+                  && fake.commands[1] == afpGetFileDirParms);
+        }
+    }
     pthread_rwlock_destroy(&volume.open_lock);
     pthread_mutex_destroy(&volume.open_forks_mutex);
     dir_cache_destroy(&volume);

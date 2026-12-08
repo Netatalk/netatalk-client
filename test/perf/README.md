@@ -7,6 +7,8 @@ same binaries measure the Netatalk FUSE client, a CIFS mount of a Samba share,
 an NFS mount or a local directory. The performance dashboard runs them in one
 privileged container on loopback, first against the Netatalk (AFP) FUSE mount
 and then against the Samba (SMB) CIFS mount of the same directory.
+`afp_pipeline`, for the pipeline suite below, mounts nothing: it sends its
+lookups through libafpclient.
 
 ## Pieces
 
@@ -16,17 +18,23 @@ and then against the Samba (SMB) CIFS mount of the same directory.
 - `vfs_speedtest.c`: the `afp_speedtest` Read, Write, Copy and ServerCopy
   sweeps as POSIX calls, same runs, warmup, statistics and CSV layout.
 - `vfs_common.[ch]`: checked file operations, zeroed buffers, the timer
-  and fatal-error cleanup, shared by both.
+  and fatal-error cleanup, shared by both; `afp_pipeline` takes its option
+  parsing, its timer and its exit codes.
 - `test_vfs_lantest.t`, `test_vfs_speedtest.t`: the `meson test` checks of
   the CSV layouts and of the cleanup, on a temporary directory.
 - `base.Dockerfile`: the Netatalk Debian testsuite image (server, entrypoint)
   plus the newest SQLite release, Samba, the CIFS mount helper, libfuse and
   the flamegraph tools, built once per pinned netatalk commit and content of
   this file.
-- `Dockerfile`: that base plus this tree's client and tools, built per PR.
+- `Dockerfile`: that base plus this tree's client and tools, and the
+  packages that make and shape the pipeline suite's link, built per PR.
 - `entrypoint.sh`: starts the server, delays the loopback link when asked,
   mounts over AFP and, when asked, over SMB, runs one tool per mount into
   `/results`, profiles `afpfsd` when asked.
+- `afp_pipeline.c`: lookups through libafpclient with a window of requests
+  in flight, for the pipeline suite.
+- `run_perftest.sh`: builds the images and runs the pipeline suite over
+  shaped links.
 - `.github/workflows/perf.yml`: the dashboard. One build job, four
   benchmark jobs (latency charts, the throughput charts on loopback as it
   is and at a 2 ms round trip, flamegraph), one job that merges the metrics
@@ -49,10 +57,10 @@ and then against the Samba (SMB) CIFS mount of the same directory.
   a chart as `<dir>/pr-<N>.<ext>` on `gh-pages`. The dashboard needs
   nothing from the netatalk repository beyond the server image.
 
-The tools are built by meson on Linux with `-Dwith-testsuite=true`, the flag
-the Netatalk server uses for its own test suite, and installed beside the other
-netatalk-client programs, with the manual pages `vfs_lantest(1)` and
-`vfs_speedtest(1)`.
+The tools, `afp_pipeline` with them, are built by meson on Linux with
+`-Dwith-testsuite=true`, the flag the Netatalk server uses for its own test
+suite, and installed beside the other netatalk-client programs, with the
+manual pages `vfs_lantest(1)`, `vfs_speedtest(1)` and `afp_pipeline(1)`.
 
 ## Data I/O
 
@@ -223,3 +231,56 @@ dashboard shows the server's effect. The base image tag carries the pin and
 a hash of `base.Dockerfile`, so a change to that file builds a new base the
 same way. The dashboard's 30-PR rolling average absorbs the step within
 weeks and its run-baseline column (`Adj Δ%`) cancels a uniform shift.
+
+## Pipelining over a shaped link
+
+`TESTSUITE=pipeline` measures what a window of requests in flight buys over
+a link with latency. It follows the server's `distrib/docker/perftest` rig.
+Inside one privileged container:
+
+1. afpd starts in the container's root network namespace with the usual
+   testsuite configuration.
+2. A client network namespace is created, joined to the root namespace by
+   a veth pair, with segmentation offloads turned off at both ends, so
+   netem shapes packets of the link's MTU, as a wire carries them.
+3. For every rate of `RATE` and delay of `DELAY`, both veth ends get a
+   `tc netem` qdisc applying the rate and the one-way delay, and
+   `afp_pipeline` runs once in the client namespace, in one session. It
+   looks up the files `pipeline/f0` to `f63` once each, then for each
+   window of `AFP_TEST_WINDOWS` makes `AFP_TEST_ITERATIONS` lookups with
+   `FPGetFileDirParms`, keeping up to the window of requests in flight,
+   and reads the session socket's `TCP_INFO` around each window.
+
+The runner builds the images, runs the container and draws one chart over
+the run's captures, for three delays or for two rates:
+
+- `sh test/perf/run_perftest.sh DELAY=1ms,2ms,5ms`
+- `sh test/perf/run_perftest.sh RATE=100mbit,1gbit DELAY=2ms ITER=4096`
+
+| Option         | Default            | Meaning                                                 |
+| -------------- | ------------------ | ------------------------------------------------------- |
+| `TESTSUITE`    | `pipeline`         | the suite; `pipeline` is the only one                   |
+| `RATE`         | `10gbit`           | tc netem rate; comma-separated to sweep rates           |
+| `DELAY`        | `1ms`              | one-way delay asked; comma-separated to sweep           |
+| `ITER`         | `1024`             | lookups per window                                      |
+| `WINDOWS`      | `1,2,4,8,16,32`    | the windows run                                         |
+| `OUTDIR`       | `perftest-results` | host output directory                                   |
+| `NETATALK_DIR` | `../netatalk`      | a netatalk checkout holding the commit perf.yml pins    |
+| `AFP_PASS`     | made for the run   | the test user's password, eight characters at most      |
+
+Each run writes `pipeline-<rate>-<delay>.csv`
+(`window,lookups,seconds,lookups_per_second`),
+`pipeline-<rate>-<delay>-net.csv` (each window's TCP segments and payload
+bytes, sent and received, in all and per lookup, and the round trip in
+milliseconds) and `pipeline-<rate>-<delay>-stderr.log`; the runner then
+renders `pipeline.png` with `contrib/scripts/plot_pipeline.pl` and prints
+the round trip and the segments and bytes per lookup of every run. The
+round trip is the smallest TCP measured on the session (`tcpi_min_rtt`),
+which on a virtual machine is longer than twice the delay asked for. The
+counts are the timed lookups' own, to the few segments by which TCP's
+acknowledgements differ between two windows. A window that fails ends its
+run, whose rows hold the windows before it. The container alone takes the
+same settings as environment variables (`RATE`, `DELAY`,
+`AFP_TEST_ITERATIONS`, `AFP_TEST_WINDOWS`; `TEST_FLAGS` is the mount
+suites') and needs `--privileged`, a `/results` mount and the host kernel's
+`sch_netem`. No workflow job runs this suite.

@@ -122,6 +122,22 @@ elif cc.has_function(
     cflags += '-DHAVE_MEMSET_EXPLICIT'
 endif
 
+# The user a daemon socket's listener runs as; Linux has SO_PEERCRED instead.
+# OpenBSD declares getpeereid() in sys/socket.h, the others in unistd.h.
+if cc.has_function(
+    'getpeereid',
+    prefix: '#include <sys/types.h>\n#include <sys/socket.h>\n#include <unistd.h>',
+    args: cflags,
+)
+    cflags += '-DHAVE_GETPEEREID'
+elif cc.has_function(
+    'getpeerucred',
+    prefix: '#include <ucred.h>',
+    args: cflags,
+)
+    cflags += '-DHAVE_GETPEERUCRED'
+endif
+
 gcrypt_dep = dependency('libgcrypt', version: '>=1.6.0', required: false)
 # Linux libfuse headers can trigger pedantic warnings (e.g. libfuse 3.17).
 # Preserve normal include precedence elsewhere: on macOS, -isystem lets

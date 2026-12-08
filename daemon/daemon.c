@@ -39,7 +39,6 @@
 
 #include "lib/afp_internal.h"
 #include "lib/compat.h"
-#include "lib/dsi.h"
 #include "lib/utils.h"
 #include "common/daemon_socket.h"
 
@@ -147,23 +146,49 @@ static void daemon_log_for_client(void *priv,
     }
 }
 
+/*!
+ * @brief End every connected server's session, then drop every client
+ *
+ * Each session end's first steps precede the server's lock: they bound the
+ * wait of a command that holds it on a stuck server.
+ */
 void daemon_forced_ending_hook(void)
 {
-    /* Disconnect from and clean up all client connections. */
-    for (struct afp_server * s = get_server_base(); s; s = s->next) {
-        if (s->connect_state == SERVER_STATE_CONNECTED) {
+    size_t count;
+    struct afp_server **held = afp_server_hold_listed(&count);
+
+    if (held == NULL) {
+        remove_all_clients();
+        return;
+    }
+
+    for (size_t n = 0; n < count; n++) {
+        struct afp_server *s = held[n];
+
+        if (__atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+                == SERVER_STATE_CONNECTED) {
+            afp_server_prepare_end(s);
+            pthread_mutex_lock(&s->op_mutex);
+
             for (int i = 0; i < s->num_volumes; i++) {
                 struct afp_volume * volume = &s->volumes[i];
 
-                if (volume->attached == AFP_VOLUME_ATTACHED) {
+                /* The first steps marked each attached volume detaching. */
+                if (volume->attached != AFP_VOLUME_DETACHED) {
                     log_for_client(NULL, AFPFSD, LOG_NOTICE,
                                    "Disconnecting from volume %s", volume->volume_name);
                     afp_unmount_volume(volume);
                 }
             }
+
+            afp_server_logout(s);
+            pthread_mutex_unlock(&s->op_mutex);
         }
+
+        afp_server_release(s);
     }
 
+    free(held);
     remove_all_clients();
 }
 

@@ -13,15 +13,14 @@
  * @file
  * @brief AFP Desktop database requests and the parsing of their replies
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: metadata.
  * Northbound: the mid level's .AppleDouble view.
  * Southbound: the DSI layer.
  */
 
-#include <limits.h>
+#include <errno.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
@@ -33,6 +32,19 @@
 
 /* closedt, addicon, geticoninfo, addappl, removeappl */
 
+/*!
+ * @brief Read an icon's bitmap from the desktop database with FPGetIcon
+ *
+ * @param[in]     volume       volume of the icon, with its desktop open
+ * @param[in]     filecreator  the creator the icon is for
+ * @param[in]     filetype     the file type the icon is for
+ * @param[in]     icontype     the icon's type
+ * @param[in]     length       bytes of the bitmap to ask for
+ * @param[in,out] icon         the reply's room, maxsize bytes, which receives
+ *                             the bitmap
+ * @returns the server's AFP result, -1 for a malformed reply or a bitmap
+ *          past maxsize, or afpc_dsi_send()'s error
+ */
 int afp_geticon(struct afp_volume * volume, unsigned int filecreator,
                 unsigned int filetype, unsigned char icontype,
                 unsigned short length, struct afp_icon * icon)
@@ -61,8 +73,7 @@ int afp_geticon(struct afp_volume * volume, unsigned int filecreator,
     request_packet.pad2 = 0;
     request_packet.length = htons(length);
     return afpc_dsi_send(volume->server, (char *)&request_packet,
-                         sizeof(request_packet), DSI_DEFAULT_TIMEOUT,
-                         afpGetIcon, (void *) icon);
+                         sizeof(request_packet), afpGetIcon, (void *) icon);
 }
 
 int afp_geticon_reply(struct afp_server *server _U_,
@@ -101,6 +112,17 @@ int afp_geticon_reply(struct afp_server *server _U_,
 }
 
 
+/*!
+ * @brief Set an object's Finder comment with FPAddComment
+ *
+ * @param[in] volume        volume of the object, with its desktop open
+ * @param[in] did           its directory
+ * @param[in] pathname      its AFP name in did
+ * @param[in] comment       the comment, or NULL with a size of 0
+ * @param[in] comment_size  bytes of comment, 255 at most
+ * @returns the server's AFP result, -1 for a bad argument, -ENAMETOOLONG for a
+ *          frame past AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
                          const char *pathname, const void *comment,
                          size_t comment_size)
@@ -114,8 +136,8 @@ int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
     } __attribute__((__packed__)) * request_packet;
     size_t path_size;
     size_t len;
-    char *msg, *p;
-    int rc;
+    char frame[AFP_FRAME_MAX];
+    char *p;
 
     if (!volume || !pathname || (!comment && comment_size != 0)
             || comment_size > UINT8_MAX) {
@@ -123,12 +145,6 @@ int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
     }
 
     path_size = strlen(pathname);
-
-    if (path_size > INT_MAX - sizeof(*request_packet)
-            - sizeof_path_header(volume) - 2U - comment_size) {
-        return -1;
-    }
-
     len = sizeof(*request_packet) + sizeof_path_header(volume)
           + path_size;
 
@@ -137,14 +153,14 @@ int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
     }
 
     len += 1U + comment_size;
-    msg = calloc(1, len);
 
-    if (!msg) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    p = msg + (sizeof(*request_packet));
-    request_packet = (void *) msg;
+    memset(frame, 0, len);
+    p = frame + (sizeof(*request_packet));
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -154,10 +170,10 @@ int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
     request_packet->dirid = htonl(did);
     copy_path(volume, p, pathname, path_size);
     unixpath_to_afppath(volume, p);
-    p = msg + sizeof(*request_packet) + sizeof_path_header(volume)
+    p = frame + sizeof(*request_packet) + sizeof_path_header(volume)
         + path_size;
 
-    if (((uintptr_t) p) & 0x1) {
+    if ((p - frame) & 0x1) {
         /* Make sure we're on an even boundary */
         p++;
     }
@@ -168,13 +184,21 @@ int afp_addcomment_sized(struct afp_volume *volume, unsigned int did,
         memcpy(p, comment, comment_size);
     }
 
-    rc = afpc_dsi_send(volume->server, msg, (int)len,
-                       DSI_DEFAULT_TIMEOUT,
-                       afpAddComment, NULL);
-    free(msg);
-    return rc;
+    return afpc_dsi_send(volume->server, frame, (int)len, afpAddComment,
+                         NULL);
 }
 
+/*!
+ * @brief Read an object's Finder comment with FPGetComment
+ *
+ * @param[in]     volume    volume of the object, with its desktop open
+ * @param[in]     did       its directory
+ * @param[in]     pathname  its AFP name in did
+ * @param[in,out] comment   the reply's room, maxsize bytes, which receives
+ *                          the comment
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_getcomment(struct afp_volume *volume, unsigned int did,
                    const char *pathname, struct afp_comment * comment)
 {
@@ -187,11 +211,15 @@ int afp_getcomment(struct afp_volume *volume, unsigned int did,
     } __attribute__((__packed__)) * request_packet;
     unsigned int len = sizeof(*request_packet) +
                        sizeof_path_header(volume) + strlen(pathname);
-    char *msg, *path;
-    int rc;
-    msg = malloc(len);
-    path = msg + (sizeof(*request_packet));
-    request_packet = (void *) msg;
+    char frame[AFP_FRAME_MAX];
+    char *path;
+
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
+    }
+
+    path = frame + (sizeof(*request_packet));
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -201,10 +229,8 @@ int afp_getcomment(struct afp_volume *volume, unsigned int did,
     request_packet->dirid = htonl(did);
     copy_path(volume, path, pathname, strlen(pathname));
     unixpath_to_afppath(volume, path);
-    rc = afpc_dsi_send(volume->server, (char *)msg, len, DSI_DEFAULT_TIMEOUT,
-                       afpGetComment, (void *) comment);
-    free(msg);
-    return rc;
+    return afpc_dsi_send(volume->server, frame, len, afpGetComment,
+                         (void *) comment);
 }
 
 int afp_getcomment_reply(struct afp_server *server _U_,
@@ -240,6 +266,13 @@ int afp_getcomment_reply(struct afp_server *server _U_,
     return 0;
 }
 
+/*!
+ * @brief Close a volume's desktop database with FPCloseDT
+ *
+ * @param[in] server  server of the desktop's session
+ * @param[in] refnum  the desktop's reference number, as FPOpenDT gave it
+ * @returns the server's AFP result, or afpc_dsi_send()'s error
+ */
 int afp_closedt(struct afp_server * server, unsigned short refnum)
 {
     struct {
@@ -255,11 +288,19 @@ int afp_closedt(struct afp_server * server, unsigned short refnum)
     request_packet.pad = 0;
     request_packet.refnum = htons(refnum);
     return afpc_dsi_send(server, (char *) &request_packet,
-                         sizeof(request_packet), DSI_DEFAULT_TIMEOUT, afpCloseDT, NULL);
+                         sizeof(request_packet), afpCloseDT, NULL);
 }
 
 
 
+/*!
+ * @brief Open a volume's desktop database with FPOpenDT
+ *
+ * @param[in]  volume  the volume
+ * @param[out] refnum  receives the desktop's reference number
+ * @returns the server's AFP result, -1 for a short reply, or
+ *          afpc_dsi_send()'s error
+ */
 int afp_opendt(struct afp_volume *volume, unsigned short *refnum)
 {
     struct {
@@ -275,8 +316,7 @@ int afp_opendt(struct afp_volume *volume, unsigned short *refnum)
     request_packet.pad = 0;
     request_packet.volid = htons(volume->volid);
     return afpc_dsi_send(volume->server, (char *) &request_packet,
-                         sizeof(request_packet), DSI_DEFAULT_TIMEOUT, afpOpenDT,
-                         (void *) refnum);
+                         sizeof(request_packet), afpOpenDT, (void *) refnum);
 }
 
 
@@ -303,6 +343,17 @@ int afp_opendt_reply(struct afp_server *server _U_,
     return 0;
 }
 
+/*!
+ * @brief Read the type and size of one of a creator's icons with FPGetIconInfo
+ *
+ * @param[in]  volume       volume of the icons, with its desktop open
+ * @param[in]  filecreator  the creator the icons are for
+ * @param[in]  index        which of its icons, from 1
+ * @param[out] info         receives the icon's tag, file type, icon type and
+ *                          size
+ * @returns the server's AFP result, -1 without a volume or info or for a
+ *          short reply, or afpc_dsi_send()'s error
+ */
 int afp_geticoninfo(struct afp_volume *volume, unsigned int filecreator,
                     unsigned short index, struct afp_icon_info *info)
 {
@@ -328,7 +379,7 @@ int afp_geticoninfo(struct afp_volume *volume, unsigned int filecreator,
     request.filecreator = htonl(filecreator);
     request.index = htons(index);
     return afpc_dsi_send(volume->server, (char *)&request, sizeof(request),
-                         DSI_DEFAULT_TIMEOUT, afpGetIconInfo, info);
+                         afpGetIconInfo, info);
 }
 
 int afp_geticoninfo_reply(struct afp_server *server _U_, char *buf,
@@ -361,6 +412,18 @@ int afp_geticoninfo_reply(struct afp_server *server _U_, char *buf,
     return 0;
 }
 
+/*!
+ * @brief Read one of a creator's applications with FPGetAPPL
+ *
+ * @param[in]  volume       volume of the database, with its desktop open
+ * @param[in]  filecreator  the creator the applications are for
+ * @param[in]  index        which of its applications, from 1
+ * @param[in]  bitmap       the application file's parameters to read
+ * @param[out] appl         receives the application's tag, parameters and
+ *                          name
+ * @returns the server's AFP result, -1 without a volume or appl or for a
+ *          malformed reply, or afpc_dsi_send()'s error
+ */
 int afp_getappl(struct afp_volume *volume, unsigned int filecreator,
                 unsigned short index, unsigned short bitmap,
                 struct afp_appl *appl)
@@ -389,7 +452,7 @@ int afp_getappl(struct afp_volume *volume, unsigned int filecreator,
     request.index = htons(index);
     request.bitmap = htons(bitmap);
     return afpc_dsi_send(volume->server, (char *)&request, sizeof(request),
-                         DSI_DEFAULT_TIMEOUT, afpGetAPPL, appl);
+                         afpGetAPPL, appl);
 }
 
 /*!

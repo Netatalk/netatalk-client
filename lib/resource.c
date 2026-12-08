@@ -30,7 +30,6 @@
 #include "codepage.h"
 #include "compat.h"
 #include "did.h"
-#include "dsi.h"
 #include "forklist.h"
 #include "lowlevel.h"
 #include "midlevel.h"
@@ -431,8 +430,7 @@ int appledouble_close(struct afp_volume * volume, struct afp_file_info * fp)
         ret = ml_close_flush(volume, fp);
 
         if (ret == 0 && fp->dirty && afp_server_is_apple(volume->server)
-                && afp_flushfork(volume, fork_number(volume, fp),
-                                 DSI_DEFAULT_TIMEOUT) != kFPNoErr) {
+                && afp_flushfork(volume, fork_number(volume, fp)) != kFPNoErr) {
             ret = -EIO;
         }
 

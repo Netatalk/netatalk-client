@@ -12,28 +12,59 @@
  * @brief Unit tests of a server's status text
  */
 
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
+#include "afp_fake_server.h"
 #include "lib/afp_internal.h"
+#include "lib/afp_protocol.h"
+#include "lib/client.h"
+#include "lib/dsi.h"
+#include "ring_helpers.h"
 #include "tap.h"
 
 static struct afp_versions afp34 = { "AFP3.4", 34 };
 
 /*!
+ * @brief Swallow a log line of the library
+ *
+ * @param[in] priv      unused
+ * @param[in] logtype   unused
+ * @param[in] loglevel  unused
+ * @param[in] message   unused
+ */
+static void discard_log(void *priv, enum logtypes logtype, int loglevel,
+                        const char *message)
+{
+    (void) priv;
+    (void) logtype;
+    (void) loglevel;
+    (void) message;
+}
+
+/* The library's log lines would otherwise land in the TAP stream. */
+static struct libafpclient quiet_client = {
+    .log_for_client = discard_log,
+};
+
+/*!
  * @brief Set up a server known by its name and nothing else yet
+ *
+ * Its ring is made, as the status text reads it.
  *
  * @param[out] server  receives the server
  */
 static void server_named(struct afp_server *server)
 {
     memset(server, 0, sizeof(*server));
-    pthread_mutex_init(&server->request_queue_mutex, NULL);
+    afpc_dsi_ring_init(server);
     snprintf(server->server_name_printable,
              sizeof(server->server_name_printable), "Netatalk File Server");
 }
@@ -267,6 +298,242 @@ static int utest_machine_type_arrives_terminated(void)
     return strncmp(info.machine_type, "Netatalk4.7.0de", 15) == 0 ? 0 : 2;
 }
 
+/* A request sent and waited for on a thread of its own. */
+struct asker {
+    struct afp_server *server;
+    int result; /*!< the send's result or the request's, 1 until known */
+};
+
+/*!
+ * @brief Send an FPGetVolParms of the test's own and wait for its reply
+ *
+ * @param[in,out] arg  the asker, whose result receives the request's
+ * @returns NULL
+ */
+static void *ask_once(void *arg)
+{
+    struct asker *a = arg;
+    struct dsi_call call;
+    int rc = ring_ask(a->server, &call, afpGetVolParms, DSI_REPLY_WAIT, NULL,
+                      NULL);
+
+    if (rc == 0) {
+        rc = afpc_dsi_call_wait(a->server, &call);
+    }
+
+    __atomic_store_n(&a->result, rc, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
+ * @brief Tell whether a server's status text holds a line
+ *
+ * @param[in] server  the server
+ * @param[in] line    the line, its newline included
+ * @returns 1 when it does, 0 otherwise
+ */
+static int status_holds(struct afp_server *server, const char *line)
+{
+    static char text[8192];
+    int len = sizeof(text);
+    return afp_status_server(server, text, &len) > 0
+           && strstr(text, line) != NULL;
+}
+
+/*!
+ * @brief The request lines and the place waits come from the ring
+ *
+ * A replay cache of one place makes a ring of one. The test holds the wire
+ * lock: the third sender has its place but no turn, and none is in queue.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_lines_follow_the_ring(void)
+{
+    struct afp_fake_server fake;
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    struct asker first = { NULL, 1 };
+    struct asker second = { NULL, 1 };
+    struct asker third = { NULL, 1 };
+    pthread_t first_thread;
+    pthread_t second_thread;
+    pthread_t third_thread;
+    char line[64];
+    int started = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.replay_cache = 1;
+    fake.replay_cache_size = 1;
+    fake.hold = afpGetVolParms;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    loopback_548(&ai, &sin);
+    fake.server->used_address = &ai;
+    first.server = fake.server;
+    second.server = fake.server;
+    third.server = fake.server;
+
+    if (afpc_dsi_opensession(fake.server) != 0
+            || ring_length(fake.server) != 1) {
+        ret = 2;
+    } else if (pthread_create(&first_thread, NULL, ask_once, &first) != 0) {
+        ret = 3;
+    } else {
+        started = 1;
+
+        if (afp_fake_server_wait_held(&fake) != 0) {
+            ret = 4;
+        } else if (pthread_create(&second_thread, NULL, ask_once, &second)
+                   != 0) {
+            ret = 5;
+        } else {
+            started = 2;
+            ring_await_place_waits(fake.server, 1);
+            snprintf(line, sizeof(line), "         request %u, %s\n",
+                     (unsigned int) fake.server->lastrequestid,
+                     afp_get_command_name(afpGetVolParms));
+
+            if (!status_holds(fake.server,
+                              "    last request id: 2 in queue: 1\n")
+                    || !status_holds(fake.server, line)
+                    || !status_holds(fake.server,
+                                     "    waited for a place: 1\n")) {
+                ret = 6;
+            }
+        }
+    }
+
+    afp_fake_server_release(&fake);
+
+    if (started > 0) {
+        pthread_join(first_thread, NULL);
+    }
+
+    if (started > 1) {
+        pthread_join(second_thread, NULL);
+    }
+
+    if (ret == 0 && (first.result != 0 || second.result != 0)) {
+        ret = 7;
+    } else if (ret == 0
+               && (!status_holds(fake.server,
+                                 "    last request id: 3 in queue: 0\n")
+                   || status_holds(fake.server, "         request ")
+                   || !status_holds(fake.server,
+                                    "    waited for a place: 1\n"))) {
+        ret = 8;
+    }
+
+    if (ret == 0) {
+        pthread_mutex_lock(&fake.server->send_mutex);
+
+        if (pthread_create(&third_thread, NULL, ask_once, &third) != 0) {
+            ret = 9;
+        } else {
+            started = 3;
+            ring_await_reserved(fake.server, 1);
+
+            if (!status_holds(fake.server,
+                              "    last request id: 3 in queue: 0\n")) {
+                ret = 9;
+            }
+        }
+
+        pthread_mutex_unlock(&fake.server->send_mutex);
+    }
+
+    if (started > 2) {
+        pthread_join(third_thread, NULL);
+
+        if (ret == 0 && third.result != 0) {
+            ret = 10;
+        }
+    }
+
+    fake.server->used_address = NULL;
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief The request lines list a reply in its pass, not those the end freed
+ *
+ * The end frees the two requests behind the held reply, which stay between
+ * the ring's head and its tail until that reply's pass ends.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_lines_skip_the_freed_requests(void)
+{
+    struct afp_fake_server fake;
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    struct loop_hold held;
+    struct dsi_call calls[3];
+    char lines[128];
+    unsigned int id = 0;
+    unsigned int sent = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&held, 0, sizeof(held));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    pthread_mutex_init(&held.lock, NULL);
+    pthread_cond_init(&held.cond, NULL);
+    loopback_548(&ai, &sin);
+    fake.server->used_address = &ai;
+
+    if (ring_ask(fake.server, &calls[0], afpGetVolParms, DSI_REPLY_WAIT,
+                 hold_the_loop, &held) == 0) {
+        id = fake.server->lastrequestid;
+        sent = 1;
+    }
+
+    while (sent > 0 && sent < 3
+            && ring_ask(fake.server, &calls[sent], afpGetVolParms,
+                        DSI_REPLY_WAIT, NULL, NULL) == 0) {
+        sent++;
+    }
+
+    if (sent < 3) {
+        ret = 2;
+    } else {
+        await_held_loop(&held);
+        loop_disconnect(fake.server);
+        snprintf(lines, sizeof(lines),
+                 "in queue: 3\n         request %u, %s\n"
+                 "    waited for a place: 0\n",
+                 id, afp_get_command_name(afpGetVolParms));
+
+        if (!status_holds(fake.server, lines)) {
+            ret = 3;
+        }
+    }
+
+    release_loop(&held);
+
+    for (unsigned int i = 0; i < sent; i++) {
+        const int result = afpc_dsi_call_wait(fake.server, &calls[i]);
+
+        if (ret == 0 && result != (i == 0 ? 0 : -EIO)) {
+            ret = 4;
+        }
+    }
+
+    fake.server->used_address = NULL;
+    afp_fake_server_stop(&fake);
+    pthread_cond_destroy(&held.cond);
+    pthread_mutex_destroy(&held.lock);
+    return ret;
+}
+
 /*!
  * @brief Run the status text checks as TAP
  *
@@ -291,5 +558,14 @@ int main(int argc, char **argv)
              "a connected server with no address reads as active");
     TEST_int(utest_machine_type_arrives_terminated(), 0,
              "a 16-character machine type arrives terminated");
+    /* A write to a server end that has gone must fail, not end the test. */
+    signal(SIGPIPE, SIG_IGN);
+    libafpclient_register(&quiet_client);
+    TEST_int(afp_main_quick_startup(NULL), 0, "the event loop starts");
+    TEST_int(utest_request_lines_follow_the_ring(), 0,
+             "the request lines and the place waits come from the ring");
+    TEST_int(utest_request_lines_skip_the_freed_requests(), 0,
+             "the request lines list a reply in its pass, not the requests "
+             "the end freed behind it");
     return test_tap_finish();
 }

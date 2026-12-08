@@ -246,14 +246,49 @@ static int start_manager_daemon(void)
 #define CONNECT_RETRY_LIMIT_MS 2000
 
 /*!
+ * @brief Tell the user that another user's socket holds a daemon's path
+ *
+ * A mount point's socket follows the mount point, so another mount point
+ * avoids it; a foreground mount needs no manager's socket.
+ *
+ * @param[in] path   the socket
+ * @param[in] known  1 when the kernel named the listener's user
+ * @param[in] peer   that user, when known
+ */
+static void report_foreign_socket(const char *path, int known, uid_t peer)
+{
+    char manager_socket[PATH_MAX];
+    char owner[48] = "has a listener of no known user";
+    const char *way_round = "Mount at another mount point.";
+    get_daemon_filename(manager_socket, sizeof(manager_socket), NULL);
+
+    if (known) {
+        snprintf(owner, sizeof(owner), "is user %lu's, not yours",
+                 (unsigned long) peer);
+    }
+
+    if (strcmp(path, manager_socket) == 0) {
+        way_round = "afpc fs mount --foreground mounts without the manager.";
+    }
+
+    fprintf(stderr, "Socket %s %s: refused. %s\n", path, owner, way_round);
+}
+
+/*!
  * @brief Connect to the socket of a daemon
  *
+ * A socket whose listener runs as another user is refused: afpc's commands
+ * carry a mount's password.
+ *
  * @param[in] path  the socket
- * @returns the connected socket, or -1 with errno set
+ * @returns the connected socket, or -1 with errno set, EPERM for another
+ *          user's listener
  */
 static int connect_socket(const char *path)
 {
     struct sockaddr_un servaddr;
+    uid_t peer = 0;
+    int known;
     int sock;
     int error;
     memset(&servaddr, 0, sizeof(servaddr));
@@ -277,6 +312,15 @@ static int connect_socket(const char *path)
         return -1;
     }
 
+    known = afpfsd_ipc_peer_uid(sock, &peer) == 0;
+
+    if (!known || peer != (uid_t) uid) {
+        close(sock);
+        report_foreign_socket(path, known, peer);
+        errno = EPERM;
+        return -1;
+    }
+
     return sock;
 }
 
@@ -285,15 +329,15 @@ static int connect_socket(const char *path)
  *
  * @param[in] path  the socket
  * @returns the connected socket, or -1 with errno set when the daemon does
- *          not listen within CONNECT_RETRY_LIMIT_MS
+ *          not listen within CONNECT_RETRY_LIMIT_MS or another user does
  */
 static int connect_starting_socket(const char *path)
 {
     const struct timespec step = { 0, CONNECT_RETRY_MS * 1000000L };
     int sock = connect_socket(path);
 
-    for (int waited = 0; sock < 0 && waited < CONNECT_RETRY_LIMIT_MS;
-            waited += CONNECT_RETRY_MS) {
+    for (int waited = 0; sock < 0 && errno != EPERM
+            && waited < CONNECT_RETRY_LIMIT_MS; waited += CONNECT_RETRY_MS) {
         nanosleep(&step, NULL);
         sock = connect_socket(path);
     }
@@ -312,7 +356,7 @@ static int manager_connect(void)
     int sock;
     get_daemon_filename(manager_socket, sizeof(manager_socket), NULL);
 
-    if ((sock = connect_socket(manager_socket)) >= 0) {
+    if ((sock = connect_socket(manager_socket)) >= 0 || errno == EPERM) {
         return sock;
     }
 
@@ -429,7 +473,7 @@ static int daemon_connect(const char *mountpoint, const char *volumename,
 
     get_daemon_filename(filename, sizeof(filename), mountpoint);
 
-    if ((sock = connect_socket(filename)) >= 0) {
+    if ((sock = connect_socket(filename)) >= 0 || errno == EPERM) {
         return sock;
     }
 
@@ -1372,7 +1416,7 @@ static int list_authenticated_volumes(
         }
     }
 
-    afp_server_logout(server, 1);
+    afp_server_logout(server);
     return 0;
 }
 
@@ -1666,62 +1710,31 @@ static int prepare_buffer(int argc, char *argv[])
 }
 
 
+/*!
+ * @brief Wait for a daemon's answer, as long as the daemon lives
+ *
+ * A daemon's exit ends the wait too: the read that follows sees the end.
+ *
+ * @param[in] sock  the connected socket of the daemon or the manager
+ * @returns 0 once the socket can be read, or -1 when the wait fails
+ */
 static int wait_readable(int sock)
 {
-    struct timespec deadline;
+    fd_set fds;
+    int ret;
 
-    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-        perror("Getting monotonic time");
+    do {
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        ret = select(sock + 1, &fds, NULL, NULL, NULL);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret < 0) {
+        perror("Waiting for afpfsd response");
         return -1;
     }
 
-    deadline.tv_sec += 30;
-
-    for (;;) {
-        fd_set fds;
-        struct timespec now;
-        struct timeval timeout;
-        int ret;
-
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            perror("Getting monotonic time");
-            return -1;
-        }
-
-        timeout.tv_sec = deadline.tv_sec - now.tv_sec;
-        timeout.tv_usec = (deadline.tv_nsec - now.tv_nsec) / 1000;
-
-        if (timeout.tv_usec < 0) {
-            timeout.tv_sec--;
-            timeout.tv_usec += 1000000;
-        }
-
-        if (timeout.tv_sec < 0
-                || (timeout.tv_sec == 0 && timeout.tv_usec == 0)) {
-            fputs("No response from server\n", stderr);
-            return -1;
-        }
-
-        FD_ZERO(&fds);
-        FD_SET(sock, &fds);
-        ret = select(sock + 1, &fds, NULL, NULL, &timeout);
-
-        if (ret < 0 && errno == EINTR) {
-            continue;
-        }
-
-        if (ret == 0) {
-            fputs("No response from server\n", stderr);
-            return -1;
-        }
-
-        if (ret < 0) {
-            perror("Waiting for afpfsd response");
-            return -1;
-        }
-
-        return 0;
-    }
+    return 0;
 }
 
 static int read_response_bytes(int sock, void *buffer, size_t length)
