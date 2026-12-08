@@ -32,49 +32,57 @@ static int sent_size;
 static const char *sent_data;
 static size_t sent_data_len;
 static unsigned char sent_subcommand;
-static int sent_wait;
+static int sent_reply;
 
 /*!
- * @brief Keep what a send was given: its head's start, data, wait and command
+ * @brief Keep what a send was given, and whether its caller awaits the reply
  *
  * @param[in] msg         the head
  * @param[in] size        bytes of msg
  * @param[in] data        the data, or NULL
  * @param[in] data_len    bytes of data
- * @param[in] wait        the send's wait
+ * @param[in] reply       1 when the caller waits for the reply, else 0
  * @param[in] subcommand  the AFP command
  * @returns 0, the send's success
  */
 static int keep_send(const char *msg, int size, const char *data,
-                     size_t data_len, int wait, unsigned char subcommand)
+                     size_t data_len, int reply, unsigned char subcommand)
 {
     memset(sent_head, 0, sizeof(sent_head));
     memcpy(sent_head, msg, min((size_t) size, sizeof(sent_head)));
     sent_size = size;
     sent_data = data;
     sent_data_len = data_len;
-    sent_wait = wait;
+    sent_reply = reply;
     sent_subcommand = subcommand;
     return 0;
 }
 
-/* Take a frame sent in one buffer. */
-int afpc_dsi_send(struct afp_server *server, char *msg, int size, int wait,
+/* Take a frame sent in one buffer, whose reply its caller waits for. */
+int afpc_dsi_send(struct afp_server *server, char *msg, int size,
                   unsigned char subcommand, void *other)
 {
     (void) server;
     (void) other;
-    return keep_send(msg, size, NULL, 0, wait, subcommand);
+    return keep_send(msg, size, NULL, 0, 1, subcommand);
 }
 
 /* Take a frame's head and its data apart. */
 int afpc_dsi_send_data(struct afp_server *server, char *msg, int size,
-                       const char *data, size_t data_len, int wait,
+                       const char *data, size_t data_len,
                        unsigned char subcommand, void *other)
 {
     (void) server;
     (void) other;
-    return keep_send(msg, size, data, data_len, wait, subcommand);
+    return keep_send(msg, size, data, data_len, 1, subcommand);
+}
+
+/* Take a frame sent without a wait for its reply. */
+int afpc_dsi_send_no_reply(struct afp_server *server, char *msg, int size,
+                           unsigned char subcommand)
+{
+    (void) server;
+    return keep_send(msg, size, NULL, 0, 0, subcommand);
 }
 
 /*!
@@ -92,7 +100,7 @@ static int write_header(uint32_t parameters)
 }
 
 /*!
- * @brief Check the frames and waits the AFP commands hand the DSI send
+ * @brief Check the frames the AFP commands send, and which await a reply
  *
  * A trapping build stops at a misaligned store, and at a null memcpy() source
  * where the C library declares memcpy() nonnull.
@@ -145,27 +153,24 @@ int main(int argc, char **argv)
     test_tap_init(argc, argv);
     memset(&volume, 0, sizeof(volume));
     volume.server = afp_server_init(NULL);
-    CHECK(volume.server != NULL && volume.server->dsi_default_timeout == 5);
+    CHECK(volume.server != NULL);
     CHECK(afp_writeext(&volume, 7, AFP_WRITE_FROM_END,
                        UINT64_C(0x0102030405060708), sizeof(data), data,
                        NULL) == 0);
     CHECK(sent_data == data && sent_data_len == sizeof(data));
     CHECK(sent_size == 36 && write_header(20));
     CHECK(memcmp(sent_head + 16, writeext_parameters, 20) == 0);
-    CHECK(sent_subcommand == afpWriteExt
-          && sent_wait == volume.server->dsi_default_timeout + 32);
+    CHECK(sent_subcommand == afpWriteExt && sent_reply);
     CHECK(afp_write(&volume, 7, 0, 0x01020304, 4096, data, NULL) == 0);
     CHECK(sent_data == data && sent_data_len == 4096);
     CHECK(sent_size == 28 && write_header(12));
     CHECK(memcmp(sent_head + 16, write_parameters, 12) == 0);
-    CHECK(sent_subcommand == afpWrite
-          && sent_wait == volume.server->dsi_default_timeout);
+    CHECK(sent_subcommand == afpWrite && sent_reply);
     volume.path_encoding = kFPUTF8Name;
     CHECK(afp_setextattr(&volume, 2, kXAttrCreate, 0, "f", 1, "n",
                          sizeof(data), data) == 0);
     CHECK(sent_data == data && sent_data_len == sizeof(data));
-    CHECK(sent_size == 49 && sent_subcommand == afpSetExtAttr
-          && sent_wait == volume.server->dsi_default_timeout + 32);
+    CHECK(sent_size == 49 && sent_subcommand == afpSetExtAttr && sent_reply);
     CHECK(memcmp(sent_head + 16, setextattr_parameters, 33) == 0);
     sent_subcommand = 0;
     CHECK(afp_setextattr(&volume, 2, 0, 0, "f", 1, "n", 8, NULL) == -1
@@ -189,16 +194,10 @@ int main(int argc, char **argv)
                        sizeof(auth_info), NULL) == 0);
     CHECK(sent_subcommand == afpLoginExt && sent_size == 44);
     CHECK(memcmp(sent_head + 16, loginext_parameters, 28) == 0);
-    /* A wait goes to the send as given, the sentinel of the default too. */
-    CHECK(afp_getsrvrmsg(volume.server, AFPMESG_LOGIN, 1, DSI_DEFAULT_TIMEOUT,
-                         NULL) == 0 && sent_subcommand == afpGetSrvrMsg
-          && sent_wait == DSI_DEFAULT_TIMEOUT);
-    CHECK(afp_logout(volume.server, DSI_DEFAULT_TIMEOUT) == 0
-          && sent_subcommand == afpLogout && sent_wait == DSI_DEFAULT_TIMEOUT);
-    CHECK(afp_getsrvrmsg(volume.server, AFPMESG_LOGIN, 1, 7, NULL) == 0
-          && sent_wait == 7);
-    CHECK(afp_logout(volume.server, DSI_DONT_WAIT) == 0
-          && sent_wait == DSI_DONT_WAIT);
+    CHECK(afp_logout(volume.server) == 0 && sent_subcommand == afpLogout
+          && !sent_reply);
+    CHECK(afp_getsrvrmsg(volume.server, AFPMESG_LOGIN, 1, NULL) == 0
+          && sent_subcommand == afpGetSrvrMsg && sent_reply);
     afp_server_release(volume.server);
     return test_tap_finish();
 }

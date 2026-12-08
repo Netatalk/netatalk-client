@@ -13,17 +13,17 @@
  * @file
  * @brief AFP volume requests: opening and closing volumes, volume parameters
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lanes: metadata, session.
  * Northbound: the session layer and the mid level.
  * Southbound: the DSI layer.
  */
 
 #include <string.h>
-#include <stdlib.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "afp_replies.h"
 #include "codepage.h"
 #include "compat.h"
 #include "dsi.h"
@@ -177,6 +177,12 @@ static int parse_volbitmap_reply(struct afp_server *server,
     return 0;
 }
 
+/*!
+ * @brief Close a volume with FPCloseVol
+ *
+ * @param[in] volume  the volume
+ * @returns the server's AFP result, or afpc_dsi_send()'s error
+ */
 int afp_volclose(struct afp_volume * volume)
 {
     struct {
@@ -192,7 +198,7 @@ int afp_volclose(struct afp_volume * volume)
     request.pad = 0;
     request.volid = htons(volume->volid);
     return afpc_dsi_send(volume->server, (char *) &request, sizeof(request),
-                         DSI_DEFAULT_TIMEOUT, afpCloseVol, NULL);
+                         afpCloseVol, NULL);
 }
 
 
@@ -234,6 +240,16 @@ int afp_volopen_reply(struct afp_server *server, char *buf, unsigned int size,
     return 0;
 }
 
+/*!
+ * @brief Open a volume with FPOpenVol
+ *
+ * @param[in,out] volume    the volume, by its name, which receives the
+ *                          parameters the reply carries
+ * @param[in]     bitmap    the volume parameters to read
+ * @param[in]     password  the volume's password, AFP_VOLPASS_LEN bytes at
+ *                          most, or NULL for none
+ * @returns the server's AFP result, or afpc_dsi_send()'s error
+ */
 int afp_volopen(struct afp_volume * volume,
                 unsigned short bitmap, char *password)
 {
@@ -243,11 +259,14 @@ int afp_volopen(struct afp_volume * volume,
         uint8_t pad;
         uint16_t bitmap;
     }  __attribute__((__packed__)) * afp_volopen_request;
-    char *msg, *volname, *password_ptr;
+    char frame[AFP_FRAME_MAX];
+    char *volname, *password_ptr;
     unsigned int len = sizeof(*afp_volopen_request) +
                        strnlen(volume->volume_name, sizeof(volume->volume_name)) + 1;
     unsigned char len2;
-    int ret;
+    _Static_assert(sizeof(*afp_volopen_request) + sizeof(volume->volume_name)
+                   + 1 + AFP_VOLPASS_LEN + 1 <= AFP_FRAME_MAX,
+                   "an FPOpenVol with its password fits a frame");
 
     if (password) {
         len += AFP_VOLPASS_LEN;
@@ -259,36 +278,31 @@ int afp_volopen(struct afp_volume * volume,
         }
     }
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
-    }
-
-    afp_volopen_request = (void *) msg;
+    /* The even-boundary pad and the password's tail go as zeros. */
+    memset(frame, 0, len);
+    afp_volopen_request = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&afp_volopen_request->dsi_header, &hdr, sizeof(hdr));
     afp_volopen_request->command = afpOpenVol;
     afp_volopen_request->pad = 0;
     afp_volopen_request->bitmap = htons(bitmap);
-    volname = msg + sizeof(*afp_volopen_request);
+    volname = frame + sizeof(*afp_volopen_request);
     copy_to_pascal(volname, volume->volume_name);
 
     if (password) {
-        password_ptr = msg + len - AFP_VOLPASS_LEN;
+        password_ptr = frame + len - AFP_VOLPASS_LEN;
         len2 = strnlen(password, AFP_VOLPASS_LEN);
 
         if (len2 > AFP_VOLPASS_LEN) {
             len2 = AFP_VOLPASS_LEN;
         }
 
-        memset(password_ptr, 0, AFP_VOLPASS_LEN);
         memcpy(password_ptr, password, len2);
     }
 
-    ret = afpc_dsi_send(volume->server, (char *) msg, len,
-                        DSI_OPENVOLUME_TIMEOUT, afpOpenVol, (void *) &volume);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(volume->server, frame, len, afpOpenVol,
+                         (void *) &volume);
 }
 
 
@@ -324,6 +338,15 @@ int afp_getvolparms_reply(struct afp_server *server, char *buf,
     return 0;
 }
 
+/*!
+ * @brief Read a volume's parameters with FPGetVolParms
+ *
+ * @param[in,out] volume  the volume, which receives the parameters the reply
+ *                        carries
+ * @param[in]     bitmap  the volume parameters to read
+ * @returns the server's AFP result, -1 for a malformed reply, or
+ *          afpc_dsi_send()'s error
+ */
 int afp_getvolparms(struct afp_volume * volume, unsigned short bitmap)
 {
     struct {
@@ -342,7 +365,7 @@ int afp_getvolparms(struct afp_volume * volume, unsigned short bitmap)
     afp_getvolparms_request.volid = htons(volume->volid);
     afp_getvolparms_request.bitmap = htons(bitmap);
     ret = afpc_dsi_send(volume->server, (char *) &afp_getvolparms_request,
-                        sizeof(afp_getvolparms_request), DSI_DEFAULT_TIMEOUT,
-                        afpGetVolParms, (void *) volume);
+                        sizeof(afp_getvolparms_request), afpGetVolParms,
+                        (void *) volume);
     return ret;
 }

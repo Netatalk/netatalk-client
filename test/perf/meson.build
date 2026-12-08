@@ -24,6 +24,17 @@ vfs_speedtest = executable(
     install: true,
 )
 
+executable(
+    'afp_pipeline',
+    sources: ['afp_pipeline.c'],
+    c_args: cflags,
+    include_directories: incdir,
+    link_with: [libafpclient, vfs_common],
+    dependencies: root_dependencies,
+    install: true,
+    install_rpath: install_runtime_path,
+)
+
 foreach tool : [vfs_lantest, vfs_speedtest]
     test(
         tool.name() + ' CSV layout',
