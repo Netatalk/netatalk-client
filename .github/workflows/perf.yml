@@ -24,7 +24,7 @@ env:
   # history and publish tooling is this repository's. A bump moves every
   # absolute figure; the dashboard's 30-PR rolling average absorbs the
   # step within weeks.
-  NETATALK_REF: 8cc6852d9687d0f81f6be8fcef63580a8cabd45a
+  NETATALK_REF: 903277bfb4fc92c9eba6fe639e3f59d15926da80
   # Server and client configuration shared by the benchmark jobs. The values
   # reach the container through an env file and the chart labels through
   # --meta, so the plot header always shows the real configuration. They
@@ -520,6 +520,8 @@ jobs:
               "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           fi
+          # Past netem, packets queue in the receive backlog, 1,000 by default.
+          sudo sysctl -w net.core.netdev_max_backlog=100000
           lscpu -e=CPU,CORE,SOCKET,ONLINE
           mkdir -p "$RUNNER_TEMP/results"
           env | grep -E '^(AFP_|SHARE_NAME=|INSECURE_AUTH=|TESTSUITE=|MOUNTS=|TEST_FLAGS=)' > "$RUNNER_TEMP/perf.env"

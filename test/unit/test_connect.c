@@ -16,11 +16,16 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "afp_fake_server.h"
 #include "lib/afp_internal.h"
@@ -89,24 +94,89 @@ static long elapsed_ms(const struct timespec *start)
            + (now.tv_nsec - start->tv_nsec) / 1000000;
 }
 
+/* The descriptors that push a case's next one past FD_SETSIZE */
+static int taken_fds[FD_SETSIZE];
+
+/*!
+ * @brief Take every free descriptor below FD_SETSIZE, the limit raised past it
+ *
+ * @param[out] saved  the limit before
+ * @returns how many were taken, or -1 when the limit cannot rise past it
+ */
+static int take_low_descriptors(struct rlimit *saved)
+{
+    struct rlimit limit;
+    int taken = 0;
+    int fd;
+
+    if (getrlimit(RLIMIT_NOFILE, saved) != 0) {
+        return -1;
+    }
+
+    limit = *saved;
+
+    /* Room for the status's and the session's connections, and the fake
+     * server's two accepts */
+    if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < FD_SETSIZE + 8) {
+        limit.rlim_cur = FD_SETSIZE + 8;
+
+        if (limit.rlim_max != RLIM_INFINITY
+                && limit.rlim_max < limit.rlim_cur) {
+            limit.rlim_max = limit.rlim_cur;
+        }
+
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return -1;
+        }
+    }
+
+    while ((fd = dup(STDERR_FILENO)) >= 0 && fd < FD_SETSIZE) {
+        taken_fds[taken++] = fd;
+    }
+
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    return taken;
+}
+
+/*!
+ * @brief Close the descriptors take_low_descriptors() took, restore the limit
+ *
+ * @param[in] taken  how many it took
+ * @param[in] saved  the limit before
+ */
+static void give_back_descriptors(int taken, const struct rlimit *saved)
+{
+    for (int i = 0; i < taken; i++) {
+        close(taken_fds[i]);
+    }
+
+    setrlimit(RLIMIT_NOFILE, saved);
+}
+
 /*!
  * @brief A thread that connects to the fake server once
  */
 struct connector {
     const struct afp_fake_server *fake;  /*!< the listening fake server */
     struct afp_server *server;           /*!< the server it connected */
+    int error;                           /*!< errno of a failed connect */
 };
 
 /*!
  * @brief Connect to the fake server once, for a thread
  *
- * @param[in,out] arg  the struct connector, which receives the server
+ * @param[in,out] arg  the struct connector, which receives the server, or
+ *                     NULL and the connect's errno
  * @returns NULL
  */
 static void *connect_once(void *arg)
 {
     struct connector *c = arg;
     c->server = connect_guest(c->fake);
+    c->error = c->server == NULL ? errno : 0;
     return NULL;
 }
 
@@ -168,8 +238,8 @@ static void *ask_held(void *arg)
     memcpy(&request.header, &header, sizeof(header));
     request.command = afpGetSrvrParms;
     h->result = afpc_dsi_send_with_reply(h->server, (char *) &request,
-                                         sizeof(request), DSI_DEFAULT_TIMEOUT,
-                                         afpGetSrvrParms, h, hold_reply, NULL);
+                                         sizeof(request), afpGetSrvrParms, h,
+                                         hold_reply, NULL);
     return NULL;
 }
 
@@ -228,6 +298,101 @@ static int descriptor_closed(int fd)
 }
 
 /*!
+ * @brief Open a connection to the fake server and ask one DSI request on it
+ *
+ * @param[in] fake     a listening fake server
+ * @param[in] command  the DSI command, DSI_DSIOpenSession or DSI_DSIGetStatus
+ * @returns the connection once the reply's header has come, or -1, at most
+ *          5 s after the request
+ */
+static int dsi_connection(const struct afp_fake_server *fake,
+                          unsigned char command)
+{
+    const char *name = command == DSI_DSIOpenSession ? "DSIOpenSession"
+                       : "DSIGetStatus";
+    struct dsi_header header;
+    struct dsi_header reply;
+    struct pollfd pfd;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (fd < 0) {
+        return -1;
+    }
+
+    memset(&header, 0, sizeof(header));
+    header.flags = DSI_REQUEST;
+    header.command = command;
+    header.requestid = htons(1);
+
+    if (afp_fake_server_connect_within(fd, &fake->listen_addr) != 0) {
+        fprintf(stderr, "no connection for the %s within 5 s\n", name);
+        close(fd);
+        return -1;
+    }
+
+    if (write(fd, &header, sizeof(header)) != (ssize_t) sizeof(header)) {
+        close(fd);
+        return -1;
+    }
+
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    if (poll(&pfd, 1, 5000) != 1
+            || recv(fd, &reply, sizeof(reply), MSG_WAITALL)
+            != (ssize_t) sizeof(reply)) {
+        fprintf(stderr, "no reply to the %s within 5 s\n", name);
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+/*!
+ * @brief Read a connection until its end, for up to 2 s at a time
+ *
+ * @param[in] fd  the connection
+ * @returns 1 once it has ended, 0 while it stays open
+ */
+static int connection_ends(int fd)
+{
+    char buf[256];
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    ssize_t n = 1;
+
+    while (n > 0 && poll(&pfd, 1, 2000) == 1) {
+        n = recv(fd, buf, sizeof(buf), 0);
+    }
+
+    return n == 0;
+}
+
+/*!
+ * @brief Wait up to 2 s for one of the fake server's counts to leave 0
+ *
+ * @param[in,out] fake   the fake server
+ * @param[in]     count  the count, a field of fake
+ * @returns the count
+ */
+static unsigned int counted(struct afp_fake_server *fake,
+                            const unsigned int *count)
+{
+    const struct timespec step = { 0, 10 * 1000000L };
+    unsigned int n = 0;
+
+    for (int i = 0; i < 200 && n == 0; i++) {
+        nanosleep(&step, NULL);
+        pthread_mutex_lock(&fake->lock);
+        n = *count;
+        pthread_mutex_unlock(&fake->lock);
+    }
+
+    return n;
+}
+
+/*!
  * @brief Check the connect of a server against the fake AFP server
  *
  * @param[in] argc  argument count
@@ -267,8 +432,40 @@ int main(int argc, char **argv)
         CHECK(server->num_volumes == 1);
         CHECK(fake.accepted == 2);
         CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* The loop tickles a session idle for DSI_TICKLE_WAIT seconds. */
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = connect_guest(&fake);
+        CHECK(server != NULL);
+        __atomic_sub_fetch(&server->ring.last_frame, DSI_TICKLE_WAIT,
+                           __ATOMIC_ACQ_REL);
+        signal_main_thread();
+        CHECK(counted(&fake, &fake.tickles) == 1);
+        afp_logout(server);
+        afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* The drop ends the session's connection, not a status's accepted
+         * after it, as OpenBSD 8.0 may accept them. */
+        int session;
+        int status;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        session = dsi_connection(&fake, DSI_DSIOpenSession);
+        status = dsi_connection(&fake, DSI_DSIGetStatus);
+        CHECK(session >= 0 && status >= 0);
+        afp_fake_server_drop(&fake);
+        CHECK(connection_ends(session));
+        close(session);
+        close(status);
         afp_fake_server_stop_listening(&fake);
     }
     {
@@ -288,13 +485,52 @@ int main(int argc, char **argv)
         sent_after = fake.status_sent_after;
         pthread_mutex_unlock(&fake.lock);
         CHECK(sent_after == 2);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
     {
+        /* The session's connection, accepted before the status's as OpenBSD
+         * 8.0 may, is the one refused unasked. */
+        struct dsi_header refusal;
+        struct pollfd pfd;
+        unsigned int sent_after;
+        int session = socket(AF_INET, SOCK_STREAM, 0);
+        int status;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold_status_ms = 2000;
+        fake.busy = AFP_FAKE_SERVER_BUSY_AT_ACCEPT;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        CHECK(session >= 0
+              && afp_fake_server_connect_within(session, &fake.listen_addr)
+              == 0);
+        CHECK(counted(&fake, &fake.accepted) == 1);
+        status = dsi_connection(&fake, DSI_DSIGetStatus);
+        CHECK(status >= 0);
+        pfd.fd = session;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        CHECK(poll(&pfd, 1, 2000) == 1
+              && recv(session, &refusal, sizeof(refusal), MSG_WAITALL)
+              == (ssize_t) sizeof(refusal));
+        CHECK(refusal.command == DSI_DSIOpenSession
+              && ntohl((uint32_t) refusal.return_code.error_code)
+              == DSIERR_SERVBUSY);
+        CHECK(connection_ends(session));
+        pthread_mutex_lock(&fake.lock);
+        sent_after = fake.status_sent_after;
+        pthread_mutex_unlock(&fake.lock);
+        CHECK(sent_after == 2);
+        close(session);
+        close(status);
+        afp_fake_server_stop_listening(&fake);
+        CHECK(fake.refused == 1);
+    }
+    {
         /* afpd at its cap refuses the session's connection unasked: the
-         * connect closes the status's, then makes the session's again. */
+         * connect makes it again, or the session's open does when the
+         * refusal arrives after the connect looked. */
         struct addrinfo address;
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
@@ -310,12 +546,44 @@ int main(int argc, char **argv)
         server = afp_server_init(&address);
         CHECK(server != NULL);
         CHECK(afp_server_connect(server, 1) == 0);
-        CHECK(afpc_dsi_opensession(server) == 0);
+        CHECK(afp_server_open_session(server) == 0);
         /* The address is the test's, not the server's to free. */
         server->address = NULL;
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
-        CHECK(fake.refused == 1 && fake.accepted == 2);
+        CHECK(fake.refused == 1 && fake.accepted == 3);
+    }
+    {
+        /* A descriptor past FD_SETSIZE cannot join the loop's select() set. */
+        struct addrinfo address;
+        struct rlimit saved;
+        int taken;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        memset(&address, 0, sizeof(address));
+        address.ai_family = AF_INET;
+        address.ai_socktype = SOCK_STREAM;
+        address.ai_protocol = IPPROTO_TCP;
+        address.ai_addr = (struct sockaddr *) &fake.listen_addr;
+        address.ai_addrlen = sizeof(fake.listen_addr);
+        server = afp_server_init(&address);
+        CHECK(server != NULL);
+        taken = take_low_descriptors(&saved);
+
+        if (taken < 0) {
+            test_tap_skip("a descriptor past FD_SETSIZE is refused",
+                          "the descriptor limit cannot rise past FD_SETSIZE");
+        } else {
+            int rc = afp_server_connect(server, 1);
+            give_back_descriptors(taken, &saved);
+            CHECK(rc == -EMFILE);
+        }
+
+        /* The address is the test's, not the server's to free. */
+        server->address = NULL;
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
     }
     {
         /* afpd at its cap answers the status's connection busy too: the probe
@@ -345,7 +613,7 @@ int main(int argc, char **argv)
         server = connect_guest(&fake);
         CHECK(server != NULL);
         CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
         CHECK(fake.refused == 1 && fake.accepted == 3);
@@ -401,6 +669,12 @@ int main(int argc, char **argv)
 
         for (int i = 0; i < 10; i++) {
             CHECK(pthread_join(threads[i], NULL) == 0);
+
+            if (connectors[i].server == NULL) {
+                fprintf(stderr, "connector %d: %s\n", i,
+                        strerror(connectors[i].error));
+            }
+
             CHECK(connectors[i].server != NULL);
         }
 
@@ -411,7 +685,7 @@ int main(int argc, char **argv)
         }
 
         for (int i = 0; i < 10; i++) {
-            afp_logout(connectors[i].server, 1);
+            afp_logout(connectors[i].server);
             afp_server_remove(connectors[i].server);
         }
 
@@ -453,7 +727,7 @@ int main(int argc, char **argv)
         server = connect_guest(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "Caf\xc3\xa9") == 0);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
@@ -468,7 +742,7 @@ int main(int argc, char **argv)
         server = connect_guest(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "fake") == 0);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
@@ -485,7 +759,7 @@ int main(int argc, char **argv)
         server = connect_guest(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "fake") == 0);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
@@ -502,14 +776,13 @@ int main(int argc, char **argv)
         CHECK(memcmp(server->signature, AFP_FAKE_SERVER_SIGNATURE,
                      AFP_SIGNATURE_LEN) == 0);
         CHECK(strcmp(server->server_name_printable, "mac") == 0);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
     {
-        /* A disconnect while the loop runs a reply's handler leaves the
-         * descriptor to the loop, which closes it once that receive is done:
-         * a number the receive loaded never names the next connection. */
+        /* The receive under way keeps its descriptor's number from reuse, and
+         * its reply, already whole, gives its result. */
         struct held_request held;
         pthread_t asker;
         int old_fd;
@@ -529,7 +802,7 @@ int main(int argc, char **argv)
         CHECK(fcntl(old_fd, F_GETFD) != -1);
         release_held(&held);
         pthread_join(asker, NULL);
-        CHECK(held.result == -EIO);
+        CHECK(held.result == 0);
         CHECK(descriptor_closed(old_fd));
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);

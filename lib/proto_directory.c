@@ -14,15 +14,15 @@
  * @brief AFP requests that create a directory, move, rename, exchange or
  *        enumerate, and the parsers of the replies that carry data
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lanes: metadata, directory.
- * Northbound: the low and mid levels.
+ * Northbound: the low and mid levels, and the layer's pipelined operations.
  * Southbound: the DSI layer.
  */
 
-#include <string.h>
-#include <stdlib.h>
+#include <errno.h>
 #include <limits.h>
+#include <string.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
@@ -53,9 +53,6 @@ typedef struct ext2_reply_entry {
  * reply. The offered MaxReplySize excludes them, so a server's reply that
  * counts them outside MaxReplySize still fits the receive buffer. */
 #define AFP_ENUMERATE_REPLY_HEADER_BYTES 6
-
-/* A listing's wait allows for a link as slow as a 32 KiB page per 5 s. */
-#define AFP_ENUMERATE_BYTES_PER_SECOND (AFP_ENUMERATE_MAX_REPLY_SIZE / 5U)
 
 /*!
  * @brief Compute how many bytes of entries an enumerate reply may carry
@@ -98,8 +95,8 @@ static unsigned int enumerate_max_reply_size(struct afp_server *server)
  * @param[in] dst_did   directory of the second
  * @param[in] src_path  AFP name of the first in src_did
  * @param[in] dst_path  AFP name of the second in dst_did
- * @returns the server's AFP result, afpc_dsi_send()'s error when the request
- *          fails, or -1 without memory for the request
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_exchangefiles(struct afp_volume *volume,
                       unsigned int src_did,
@@ -114,20 +111,19 @@ int afp_exchangefiles(struct afp_volume *volume,
         uint32_t src_did;
         uint32_t dst_did;
     } __attribute__((__packed__)) * request_packet;
+    char frame[AFP_FRAME_MAX];
     char *p;
-    char *msg;
     struct afp_server * server = volume->server;
     size_t slen = src_path ? strnlen(src_path, AFP_MAX_UTF8_PATH_STORAGE) : 0;
     size_t dlen = dst_path ? strnlen(dst_path, AFP_MAX_UTF8_PATH_STORAGE) : 0;
     unsigned short header_len = sizeof_path_header(volume);
     size_t len = sizeof(*request_packet) + (2 * header_len) + slen + dlen;
-    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    request_packet = (void *) msg;
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -136,17 +132,13 @@ int afp_exchangefiles(struct afp_volume *volume,
     request_packet->volid = htons(volume->volid);
     request_packet->src_did = htonl(src_did);
     request_packet->dst_did = htonl(dst_did);
-    p = msg + sizeof(*request_packet);
+    p = frame + sizeof(*request_packet);
     copy_path(volume, p, src_path, slen);
     unixpath_to_afppath(volume, p);
     p += header_len + slen;
     copy_path(volume, p, dst_path, dlen);
     unixpath_to_afppath(volume, p);
-    ret = afpc_dsi_send(server, msg, (int)len, DSI_DEFAULT_TIMEOUT,
-                        afpExchangeFiles,
-                        NULL);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, (int)len, afpExchangeFiles, NULL);
 }
 
 /*!
@@ -159,8 +151,8 @@ int afp_exchangefiles(struct afp_volume *volume,
  * @param[in] dst_path  AFP name of a folder in dst_did to move into, or
  *                      NULL
  * @param[in] new_name  the name it takes
- * @returns the server's AFP result, afpc_dsi_send()'s error when the request
- *          fails, or -1 without memory for the request
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_moveandrename(struct afp_volume *volume,
                       unsigned int src_did,
@@ -175,12 +167,11 @@ int afp_moveandrename(struct afp_volume *volume,
         uint32_t src_did;
         uint32_t dst_did;
     } __attribute__((__packed__)) * request_packet;
+    char frame[AFP_FRAME_MAX];
     char *p;
-    char *msg;
     struct afp_server * server = volume->server;
     size_t len;
     size_t dlen = 0, slen = 0, nlen = 0;
-    int ret;
     unsigned short header_len = sizeof_path_header(volume);
     char null_path[255];
 
@@ -204,11 +195,11 @@ int afp_moveandrename(struct afp_volume *volume,
           (3 * header_len) +
           dlen + slen + nlen;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    request_packet = (void *) msg;
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -217,7 +208,7 @@ int afp_moveandrename(struct afp_volume *volume,
     request_packet->volid = htons(volume->volid);
     request_packet->src_did = htonl(src_did);
     request_packet->dst_did = htonl(dst_did);
-    p = msg + sizeof(*request_packet);
+    p = frame + sizeof(*request_packet);
     copy_path(volume, p, src_path, slen);
     unixpath_to_afppath(volume, p);
     p += sizeof_path_header(volume) + slen;
@@ -226,11 +217,7 @@ int afp_moveandrename(struct afp_volume *volume,
     p += sizeof_path_header(volume) + dlen;
     copy_path(volume, p, new_name, nlen);
     unixpath_to_afppath(volume, p);
-    ret = afpc_dsi_send(server, msg, (int)len, DSI_DEFAULT_TIMEOUT,
-                        afpMoveAndRename,
-                        NULL);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, (int)len, afpMoveAndRename, NULL);
 }
 
 /*!
@@ -240,8 +227,8 @@ int afp_moveandrename(struct afp_volume *volume,
  * @param[in] dirid      its directory
  * @param[in] path_from  its AFP name
  * @param[in] path_to    the AFP name it takes
- * @returns the server's AFP result, afpc_dsi_send()'s error when the request
- *          fails, or -1 without memory for the request
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_rename(struct afp_volume *volume,
                unsigned int dirid,
@@ -255,18 +242,17 @@ int afp_rename(struct afp_volume *volume,
         uint32_t dirid;
     } __attribute__((__packed__)) * request_packet;
     char *pathfromptr, *pathtoptr;
-    char *msg;
+    char frame[AFP_FRAME_MAX];
     struct afp_server * server = volume->server;
     unsigned int len = sizeof(*request_packet) +
                        sizeof_path_header(volume) + strlen(path_from) +
                        sizeof_path_header(volume) + strlen(path_to);
-    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    request_packet = (void *) msg;
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -274,15 +260,13 @@ int afp_rename(struct afp_volume *volume,
     request_packet->pad = 0;
     request_packet->volid = htons(volume->volid);
     request_packet->dirid = htonl(dirid);
-    pathfromptr = msg + sizeof(*request_packet);
+    pathfromptr = frame + sizeof(*request_packet);
     copy_path(volume, pathfromptr, path_from, strlen(path_from));
     unixpath_to_afppath(volume, pathfromptr);
     pathtoptr = pathfromptr + sizeof_path_header(volume) + strlen(path_from);
     copy_path(volume, pathtoptr, path_to, strlen(path_to));
     unixpath_to_afppath(volume, pathtoptr);
-    ret = afpc_dsi_send(server, msg, len, DSI_DEFAULT_TIMEOUT, afpRename, NULL);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, len, afpRename, NULL);
 }
 
 /*!
@@ -293,8 +277,8 @@ int afp_rename(struct afp_volume *volume,
  * @param[in]  pathname  its AFP name in dirid
  * @param[out] did_p     receives the new folder's ID from a reply, 0 from
  *                       a reply without one
- * @returns the server's AFP result, afpc_dsi_send()'s error when the request
- *          fails, or -1 without memory for the request
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_createdir(struct afp_volume * volume, unsigned int dirid,
                   const char *pathname, unsigned int *did_p)
@@ -307,18 +291,17 @@ int afp_createdir(struct afp_volume * volume, unsigned int dirid,
         uint32_t dirid;
     } __attribute__((__packed__)) * request_packet;
     char *pathptr;
-    char *msg;
+    char frame[AFP_FRAME_MAX];
     struct afp_server * server = volume->server;
     unsigned int len = sizeof(*request_packet) +
                        sizeof_path_header(volume) + strlen(pathname);
-    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    pathptr = msg + sizeof(*request_packet);
-    request_packet = (void *) msg;
+    pathptr = frame + sizeof(*request_packet);
+    request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -328,10 +311,7 @@ int afp_createdir(struct afp_volume * volume, unsigned int dirid,
     request_packet->dirid = htonl(dirid);
     copy_path(volume, pathptr, pathname, strlen(pathname));
     unixpath_to_afppath(volume, pathptr);
-    ret = afpc_dsi_send(server, msg, len, DSI_DEFAULT_TIMEOUT,
-                        afpCreateDir, (void *)did_p);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, len, afpCreateDir, (void *)did_p);
 }
 
 /*!
@@ -376,7 +356,8 @@ int afp_createdir_reply(struct afp_server *server _U_,
  * @param[in]     size    bytes of buf
  * @param[in]     ext     1 for the FPEnumerateExt and FPEnumerateExt2
  *                        entry header, 0 for FPEnumerate's
- * @param[in,out] l       the listing the entries join
+ * @param[in,out] l       the listing the entries join, which takes size as
+ *                        its reply_size once the page is parsed
  * @returns 0, or non-zero for an error reply or a malformed one
  */
 static int enumerate_reply(struct afp_server *server, char *buf,
@@ -446,6 +427,7 @@ static int enumerate_reply(struct afp_server *server, char *buf,
         p += entry_size;
     }
 
+    l->reply_size = size;
     return 0;
 malformed:
     l->count = count;
@@ -496,9 +478,8 @@ int afp_enumerateext2_reply(struct afp_server *server, char *buf,
  * @param[in]     startindex  index of the first, from 1
  * @param[in]     pathname    AFP name of the directory in dirid
  * @param[in,out] l           the listing the page's entries join
- * @returns the server's AFP result, kFPObjectNotFound past the last entry,
- *          afpc_dsi_send()'s error when the request fails, or -1 without
- *          memory for the request or the listing, or for a malformed reply
+ * @returns the AFP result, kFPObjectNotFound past the last entry, -1 for a
+ *          malformed reply or no memory, -ENAMETOOLONG or the send's error
  */
 int afp_enumerate(
     struct afp_volume * volume,
@@ -521,20 +502,19 @@ int afp_enumerate(
         uint16_t startindex;
         uint16_t maxreplysize;
     } __attribute__((__packed__)) * afp_enumerate_request_packet;
-    unsigned short len;
-    char *data;
-    int rc;
+    size_t len;
+    char frame[AFP_FRAME_MAX];
     struct afp_server * server = volume->server;
     char *path;
     len = sizeof_path_header(volume) + strlen(pathname) +
           sizeof(*afp_enumerate_request_packet);
 
-    if ((data = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    path = data + sizeof(*afp_enumerate_request_packet);
-    afp_enumerate_request_packet = (void *) data;
+    path = frame + sizeof(*afp_enumerate_request_packet);
+    afp_enumerate_request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&afp_enumerate_request_packet->dsi_header, &hdr,
@@ -551,10 +531,7 @@ int afp_enumerate(
         htons((uint16_t)enumerate_max_reply_size(server));
     copy_path(volume, path, pathname, strlen(pathname));
     unixpath_to_afppath(volume, path);
-    rc = afpc_dsi_send(server, data, len, DSI_DEFAULT_TIMEOUT,
-                       afpEnumerate, l);
-    free(data);
-    return rc;
+    return afpc_dsi_send(server, frame, (int) len, afpEnumerate, l);
 }
 
 /*!
@@ -568,9 +545,8 @@ int afp_enumerate(
  * @param[in]     startindex  index of the first, from 1
  * @param[in]     pathname    AFP name of the directory in dirid
  * @param[in,out] l           the listing the page's entries join
- * @returns the server's AFP result, kFPObjectNotFound past the last entry,
- *          afpc_dsi_send()'s error when the request fails, or -1 without
- *          memory for the request or the listing, or for a malformed reply
+ * @returns the AFP result, kFPObjectNotFound past the last entry, -1 for a
+ *          malformed reply or no memory, -ENAMETOOLONG or the send's error
  */
 int afp_enumerateext(
     struct afp_volume * volume,
@@ -593,20 +569,19 @@ int afp_enumerateext(
         uint16_t startindex;
         uint16_t maxreplysize;
     } __attribute__((__packed__)) * afp_enumerateext_request_packet;
-    unsigned short len;
-    char *data;
-    int rc;
+    size_t len;
+    char frame[AFP_FRAME_MAX];
     struct afp_server * server = volume->server;
     char *path;
     len = sizeof_path_header(volume) + strlen(pathname) +
           sizeof(*afp_enumerateext_request_packet);
 
-    if ((data = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    path = data + sizeof(*afp_enumerateext_request_packet);
-    afp_enumerateext_request_packet = (void *) data;
+    path = frame + sizeof(*afp_enumerateext_request_packet);
+    afp_enumerateext_request_packet = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&afp_enumerateext_request_packet->dsi_header, &hdr,
@@ -623,38 +598,30 @@ int afp_enumerateext(
         htons((uint16_t)enumerate_max_reply_size(server));
     copy_path(volume, path, pathname, strlen(pathname));
     unixpath_to_afppath(volume, path);
-    rc = afpc_dsi_send(server, data, len, DSI_DEFAULT_TIMEOUT,
-                       afpEnumerateExt, l);
-    free(data);
-    return rc;
+    return afpc_dsi_send(server, frame, (int) len, afpEnumerateExt, l);
 }
 
 /*!
- * @brief List a page of a directory with FPEnumerateExt2
+ * @brief Write an FPEnumerateExt2 request into a caller's frame
  *
  * Offers the receive buffer less the headers as the reply's 32-bit budget.
- * The reply's wait grows with that budget.
  *
- * @param[in]     volume      volume of the directory
- * @param[in]     dirid       parent of the directory
- * @param[in]     filebitmap  parameters to read for each file
- * @param[in]     dirbitmap   parameters to read for each directory
- * @param[in]     reqcount    the cap on entries to return
- * @param[in]     startindex  index of the first entry, from 1
- * @param[in]     pathname    AFP name of the directory in dirid
- * @param[in,out] l           the listing the page's entries join
- * @returns the server's AFP result, kFPObjectNotFound past the last entry,
- *          afpc_dsi_send()'s error when the request fails, or -1 without
- *          memory for the request or the listing, or for a malformed reply
+ * @param[in]  volume      volume of the directory
+ * @param[in]  dirid       parent of the directory
+ * @param[in]  filebitmap  parameters to read for each file
+ * @param[in]  dirbitmap   parameters to read for each directory
+ * @param[in]  reqcount    the cap on entries to return
+ * @param[in]  startindex  index of the first entry, from 1
+ * @param[in]  pathname    AFP name of the directory in dirid
+ * @param[out] frame       receives the request, DSI header first
+ * @param[in]  size        bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
  */
-int afp_enumerateext2(
-    struct afp_volume * volume,
-    unsigned int dirid,
-    unsigned int filebitmap, unsigned int dirbitmap,
-    unsigned short reqcount,
-    unsigned long startindex,
-    const char *pathname,
-    struct afp_listing *l)
+int afp_enumerateext2_request(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              unsigned short reqcount,
+                              unsigned long startindex, const char *pathname,
+                              char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -668,23 +635,19 @@ int afp_enumerateext2(
         uint32_t startindex;
         uint32_t maxreplysize;
     } __attribute__((__packed__)) * afp_enumerateext2_request_packet;
-    unsigned short len;
-    char *data;
-    int rc;
-    struct afp_server * server = volume->server;
-    unsigned int payload = enumerate_max_payload(server);
+    struct dsi_header hdr;
+    size_t pathlen = strlen(pathname);
+    size_t len = sizeof_path_header(volume) + pathlen +
+                 sizeof(*afp_enumerateext2_request_packet);
     char *path;
-    len = sizeof_path_header(volume) + strlen(pathname) +
-          sizeof(*afp_enumerateext2_request_packet);
 
-    if ((data = malloc(len)) == NULL) {
-        return -1;
+    if (len > size) {
+        return -ENAMETOOLONG;
     }
 
-    path = data + sizeof(*afp_enumerateext2_request_packet);
-    afp_enumerateext2_request_packet = (void *) data;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    path = frame + sizeof(*afp_enumerateext2_request_packet);
+    afp_enumerateext2_request_packet = (void *) frame;
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&afp_enumerateext2_request_packet->dsi_header, &hdr,
            sizeof(struct dsi_header));
     afp_enumerateext2_request_packet->command = afpEnumerateExt2;
@@ -695,13 +658,44 @@ int afp_enumerateext2(
     afp_enumerateext2_request_packet->dirbitmap = htons(dirbitmap);
     afp_enumerateext2_request_packet->reqcount = htons(reqcount);
     afp_enumerateext2_request_packet->startindex = htonl(startindex);
-    afp_enumerateext2_request_packet->maxreplysize = htonl(payload);
-    copy_path(volume, path, pathname, strlen(pathname));
+    afp_enumerateext2_request_packet->maxreplysize =
+        htonl(enumerate_max_payload(volume->server));
+    copy_path(volume, path, pathname, pathlen);
     unixpath_to_afppath(volume, path);
-    rc = afpc_dsi_send(server, data, len,
-                       afpc_dsi_transfer_wait(server, payload,
-                                              AFP_ENUMERATE_BYTES_PER_SECOND),
-                       afpEnumerateExt2, l);
-    free(data);
-    return rc;
+    return (int) len;
+}
+
+/*!
+ * @brief List a page of a directory with FPEnumerateExt2
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     dirid       parent of the directory
+ * @param[in]     filebitmap  parameters to read for each file
+ * @param[in]     dirbitmap   parameters to read for each directory
+ * @param[in]     reqcount    the cap on entries to return
+ * @param[in]     startindex  index of the first entry, from 1
+ * @param[in]     pathname    AFP name of the directory in dirid
+ * @param[in,out] l           the listing the page's entries join
+ * @returns the AFP result, kFPObjectNotFound past the last entry, -1 for a
+ *          malformed reply or no memory, -ENAMETOOLONG or the send's error
+ */
+int afp_enumerateext2(
+    struct afp_volume * volume,
+    unsigned int dirid,
+    unsigned int filebitmap, unsigned int dirbitmap,
+    unsigned short reqcount,
+    unsigned long startindex,
+    const char *pathname,
+    struct afp_listing *l)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_enumerateext2_request(volume, dirid, filebitmap, dirbitmap,
+                                        reqcount, startindex, pathname,
+                                        frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpEnumerateExt2, l);
 }

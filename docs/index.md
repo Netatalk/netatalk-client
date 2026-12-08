@@ -15,6 +15,7 @@ available command-line tools.
 
 ## Manual pages
 
+- [afp_pipeline — lookup benchmark with a window of requests in flight](afp_pipeline.1.html)
 - [afpc — AFP client control command](afpc.1.html)
 - [afpcmd — command-line AFP client](afpcmd.1.html)
 - [afpfsd — FUSE AFP session daemon](afpfsd.1.html)

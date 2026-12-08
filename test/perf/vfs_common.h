@@ -1,4 +1,4 @@
-/* Helpers shared by vfs_lantest and vfs_speedtest */
+/* Helpers shared by the perf tools */
 
 #ifndef VFS_COMMON_H
 #define VFS_COMMON_H

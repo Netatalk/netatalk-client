@@ -10,6 +10,7 @@ Netatalk Client
 
 Manual pages
 
+* [afp_pipeline](afp_pipeline.1.html)
 * [afpc](afpc.1.html)
 * [afpcmd](afpcmd.1.html)
 * [afpfsd](afpfsd.1.html)
