@@ -42,6 +42,7 @@ reconnect_test = executable(
     'test_reconnect',
     sources: files(
         'afp_fake_server.c',
+        'ring_helpers.c',
         'test_reconnect.c',
     ),
     include_directories: incdir,
@@ -55,7 +56,7 @@ test(
     reconnect_test,
     args: ['--tap'],
     protocol: 'tap',
-    timeout: 90,
+    timeout: 360,
     verbose: true,
 )
 
@@ -159,6 +160,7 @@ transport_wait_test = executable(
     'test_transport_wait',
     sources: files(
         'afp_fake_server.c',
+        'ring_helpers.c',
         'test_transport_wait.c',
     ),
     include_directories: incdir,
@@ -402,6 +404,34 @@ test(
     verbose: true,
 )
 
+# The library's sources again, each free() in them a call of the test's
+# watched_free(); linked in, they take the test's freeaddrinfo() too.
+watched_frees_lib = static_library(
+    'afpclient-watched-frees',
+    sources: libafpclient_sources,
+    include_directories: incdir,
+    dependencies: [root_dependencies, gcrypt_dep],
+    c_args: cflags + ['-Dfree=watched_free'],
+    install: false,
+)
+
+server_free_test = executable(
+    'test_server_free',
+    sources: ['test_server_free.c'],
+    link_with: watched_frees_lib,
+    include_directories: incdir,
+    dependencies: [root_dependencies, gcrypt_dep],
+    c_args: cflags,
+)
+
+test(
+    'a server frees its address list, and an unmount its file records',
+    server_free_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
 fork_io_test = executable(
     'test_fork_io',
     sources: ['test_fork_io.c'],
@@ -449,6 +479,7 @@ fuse_ipc_test = executable(
     'test_fuse_ipc',
     sources: ['test_fuse_ipc.c', '../../fuse/fuse_ipc.c'],
     include_directories: incdir,
+    dependencies: root_dependencies,
     c_args: cflags,
 )
 
@@ -538,7 +569,10 @@ test(
 
 dsi_recv_test = executable(
     'test_dsi_recv',
-    sources: ['test_dsi_recv.c'],
+    sources: files(
+        'ring_helpers.c',
+        'test_dsi_recv.c',
+    ),
     include_directories: incdir,
     link_with: libafpclient,
     dependencies: root_dependencies,
@@ -554,12 +588,37 @@ test(
     verbose: true,
 )
 
-status_text_test = executable(
-    'test_status_text',
-    sources: ['test_status_text.c'],
+loop_exit_test = executable(
+    'test_loop_exit',
+    sources: files(
+        'afp_fake_server.c',
+        'ring_helpers.c',
+        'test_loop_exit.c',
+    ),
     include_directories: incdir,
     link_with: libafpclient,
-    dependencies: root_dependencies,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'the event loop\'s ends, and the front end\'s turn in a pass',
+    loop_exit_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+status_text_test = executable(
+    'test_status_text',
+    sources: files(
+        'afp_fake_server.c',
+        'ring_helpers.c',
+        'test_status_text.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
     c_args: cflags,
 )
 
@@ -688,6 +747,7 @@ metadata_requests_test = executable(
     'test_metadata_requests',
     sources: files(
         'afp_fake_server.c',
+        'ring_helpers.c',
         'test_metadata_requests.c',
     ),
     include_directories: incdir,

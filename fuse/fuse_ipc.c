@@ -10,13 +10,20 @@
 
 /*!
  * @file
- * @brief afpfsd's IPC messages: whole reads and writes, and a command's check
+ * @brief afpfsd's IPC messages: whole reads and writes, a command's check, and
+ *        the user a socket's listener runs as
  *
  * Common to the FUSE front end, and outside AFP: IPC messages and their check.
  * Lane: control.
  * Northbound: afpfsd's processes and their command line.
- * Southbound: none.
+ * Southbound: the kernel's UNIX sockets.
  */
+
+#ifdef HAVE_GETPEERUCRED
+#include <ucred.h>
+#endif
+
+#include <sys/socket.h>
 
 #include <errno.h>
 #include <string.h>
@@ -84,6 +91,44 @@ int afpfsd_ipc_read_all(int fd, void *buffer, size_t length)
     }
 
     return 0;
+}
+
+/*!
+ * @brief Find the user the listener on a connected socket runs as
+ *
+ * The kernel keeps the listener's effective user from its listen(), so it
+ * tells a daemon from a socket another user put at the daemon's path.
+ *
+ * @param[in]  fd   the connected socket
+ * @param[out] uid  receives the listener's effective user
+ * @returns 0, or -1 when the kernel does not say
+ */
+int afpfsd_ipc_peer_uid(int fd, uid_t *uid)
+{
+#if defined(HAVE_GETPEEREID)
+    gid_t egid;
+    return getpeereid(fd, uid, &egid) == 0 ? 0 : -1;
+#elif defined(HAVE_GETPEERUCRED)
+    ucred_t *cred = NULL;
+
+    if (getpeerucred(fd, &cred) != 0) {
+        return -1;
+    }
+
+    *uid = ucred_geteuid(cred);
+    ucred_free(cred);
+    return 0;
+#else
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) {
+        return -1;
+    }
+
+    *uid = cred.uid;
+    return 0;
+#endif
 }
 
 /*!

@@ -1,14 +1,29 @@
 /*!
  * @file
- * @brief The parsers of AFP replies, and the call that picks one
+ * @brief The request builders and reply parsers of AFP commands
  *
- * Part of the protocol layer: the reply parsers, and the call that picks one.
+ * Part of the protocol layer: the request builders its pipelined operations
+ * share with the primitives, the reply parsers, and the call that picks one.
  * Lanes: data, metadata, directory, session.
  * Southbound: the DSI layer, which hands a reply up through that call.
  */
 
 #ifndef __AFP_REPLIES_H_
 #define __AFP_REPLIES_H_
+
+/* The longest request a builder writes: FPMoveAndRename's DSI header and
+ * parameters, 28 bytes, and three UTF-8 paths of a 7-byte header and a name */
+#define AFP_FRAME_MAX (28U + 3U * (7U + AFPC_MAX_NAME_BYTES - 1U))
+
+int afp_getfiledirparms_request(struct afp_volume *volume, unsigned int did,
+                                unsigned int filebitmap,
+                                unsigned int dirbitmap, const char *pathname,
+                                char *frame, size_t size);
+int afp_enumerateext2_request(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              unsigned short reqcount,
+                              unsigned long startindex, const char *pathname,
+                              char *frame, size_t size);
 
 int parse_reply_block(struct afp_server *server, const char *buf,
                       size_t size, unsigned char isdir,

@@ -15,38 +15,50 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <utime.h>
 
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
+#include "lib/did.h"
+#include "lib/dsi.h"
 #include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/mapping.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
+#include "lib/uam_registry.h"
+#include "ring_helpers.h"
 #include "tap.h"
 
+/* The reconnects whose probe of the server failed, as their lines tell */
+static unsigned int failed_probes;
+
 /*!
- * @brief Drop a log line of the library
+ * @brief Drop a log line of the library, counting a reconnect's failed probe
  *
  * @param[in] priv      unused
  * @param[in] logtype   unused
- * @param[in] loglevel  unused
- * @param[in] message   unused
+ * @param[in] loglevel  the line's level
+ * @param[in] message   the line
  */
 static void discard_log(void *priv, enum logtypes logtype, int loglevel,
                         const char *message)
 {
     (void) priv;
     (void) logtype;
-    (void) loglevel;
-    (void) message;
+
+    if (loglevel == LOG_WARNING
+            && strstr(message, " while reconnecting to ") != NULL) {
+        __atomic_add_fetch(&failed_probes, 1, __ATOMIC_RELAXED);
+    }
 }
 
 /* The library's log lines would otherwise land in the TAP stream. */
@@ -275,6 +287,1907 @@ static int utest_refused_lookup_stops_each_operation(void)
     }
 
     return fake.ncommands == 8 ? 0 : 10;
+}
+
+/*! The cache's clock in the cases that age its records */
+static time_t walk_now;
+
+/*!
+ * @brief Give the time the cases set
+ *
+ * @returns walk_now
+ */
+static time_t walk_clock(void)
+{
+    return walk_now;
+}
+
+/*!
+ * @brief Give the milliseconds between two readings of a clock
+ *
+ * @param[in] from  the earlier reading
+ * @param[in] to    the later one
+ * @returns the milliseconds from the one to the other
+ */
+static long elapsed_ms(const struct timespec *from, const struct timespec *to)
+{
+    return (long)(to->tv_sec - from->tv_sec) * 1000L
+           + (to->tv_nsec - from->tv_nsec) / 1000000L;
+}
+
+/*!
+ * @brief Give a fake server folders whose node IDs follow their directory
+ *
+ * A folder in the root answers node 30, one below it its directory's plus one.
+ *
+ * @param[in,out] fake  the fake server, zeroed but for the case's own knobs
+ */
+static void folders_of(struct afp_fake_server *fake)
+{
+    fake->file_params = 1;
+    fake->params_dir = fake->params_dirs == 0;
+    fake->params_cnid = 30;
+    fake->params_chain = 1;
+}
+
+/*!
+ * @brief Start a fake server whose folders' node IDs follow their directory
+ *
+ * The volume's cache takes the cases' clock.
+ *
+ * @param[in,out] fake  the fake server, zeroed but for the case's own knobs
+ * @returns 0, or -1 when the server cannot start
+ */
+static int folders_start(struct afp_fake_server *fake)
+{
+    folders_of(fake);
+
+    if (afp_fake_server_start(fake) != 0) {
+        return -1;
+    }
+
+    walk_now = 1000;
+    fake->volume.cache.clock = walk_clock;
+    fake->volume.cache.wall = walk_clock;
+    return 0;
+}
+
+/*!
+ * @brief Open a fake server's session, whose replay cache sizes the ring
+ *
+ * The caller set the cache's size, with replay_cache, before the start.
+ *
+ * @param[in,out] fake  the started fake server
+ * @returns 0, or -1 when the open fails or the ring takes another length
+ */
+static int open_with_replay_cache(struct afp_fake_server *fake)
+{
+    if (afpc_dsi_opensession(fake->server) != 0) {
+        return -1;
+    }
+
+    return ring_length(fake->server) == fake->replay_cache_size ? 0 : -1;
+}
+
+/*!
+ * @brief Whether a recorded request is the lookup of a name in a directory
+ *
+ * @param[in] fake   the fake server
+ * @param[in] index  the request, among those recorded
+ * @param[in] did    the directory
+ * @param[in] name   the name, of 40 bytes at most
+ * @returns 1 when it is, 0 otherwise
+ */
+static int lookup_of(const struct afp_fake_server *fake, unsigned int index,
+                     uint32_t did, const char *name)
+{
+    const unsigned char *request = fake->requests[index];
+    const size_t len = strlen(name);
+    uint32_t request_did;
+    uint16_t request_len;
+    memcpy(&request_did, request + 4, sizeof(request_did));
+    memcpy(&request_len, request + 17, sizeof(request_len));
+    return index < fake->ncommands
+           && fake->commands[index] == afpGetFileDirParms
+           && ntohl(request_did) == did && request[12] == kFPUTF8Name
+           && ntohs(request_len) == len
+           && memcmp(request + 19, name, len) == 0;
+}
+
+/*!
+ * @brief Whether a recorded lookup asks for a folder's offspring count
+ *
+ * @param[in] fake   the fake server
+ * @param[in] index  the request, among those recorded
+ * @returns 1 when its directory bitmap holds the count, 0 otherwise
+ */
+static int lookup_reads_the_count(const struct afp_fake_server *fake,
+                                  unsigned int index)
+{
+    uint16_t dirbitmap;
+    memcpy(&dirbitmap, fake->requests[index] + 10, sizeof(dirbitmap));
+    return (ntohs(dirbitmap) & kFPOffspringCountBit) != 0;
+}
+
+/*! A walk on a thread of its own, and its result. */
+struct walk_call {
+    struct afp_volume *volume;
+    const char *path;
+    unsigned int did;
+    int result;    /*!< the call's, 1 until it returns */
+    uint64_t out;  /*!< the server's requests still out when it returned */
+};
+
+/*!
+ * @brief Resolve a path, as a walk's thread does
+ *
+ * @param[in,out] arg  the walk, which receives the call's result, did and out
+ * @returns NULL
+ */
+static void *walk_path(void *arg)
+{
+    struct walk_call *w = arg;
+    char name[AFPC_MAX_NAME_BYTES];
+    __atomic_store_n(&w->result,
+                     dir_cache_resolve(w->volume, w->path, &w->did, name),
+                     __ATOMIC_RELEASE);
+    w->out = ring_out(w->volume->server);
+    return NULL;
+}
+
+/*!
+ * @brief Resolve a path afresh from the server, as a listing's retry does
+ *
+ * @param[in,out] arg  the walk, whose result and did receive the call's
+ * @returns NULL
+ */
+static void *walk_path_fresh(void *arg)
+{
+    struct walk_call *w = arg;
+    char name[AFPC_MAX_NAME_BYTES];
+    w->result = dir_cache_resolve_fresh(w->volume, w->path, &w->did, name);
+    return NULL;
+}
+
+/*!
+ * @brief Start a walk on a thread of its own
+ *
+ * @param[out] w       the walk
+ * @param[out] thread  receives its thread
+ * @param[in]  volume  the volume
+ * @param[in]  path    the path it resolves
+ * @returns 0, or -1 when the thread does not start
+ */
+static int walk_apart(struct walk_call *w, pthread_t *thread,
+                      struct afp_volume *volume, const char *path)
+{
+    w->volume = volume;
+    w->path = path;
+    w->did = 0;
+    w->result = 1;
+    return pthread_create(thread, NULL, walk_path, w) == 0 ? 0 : -1;
+}
+
+/*!
+ * @brief Directories whose records have lapsed are looked up together
+ *
+ * The server answers the first walk's three lookups and holds the next.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_lapsed_directories_are_looked_up_together(void)
+{
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    struct afp_dirent e;
+    pthread_t thread;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpGetFileDirParms;
+    fake.hold_skip = 3;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+            || did != 32 || strcmp(name, "file") != 0) {
+        ret = 2;
+    } else if (afp_fake_server_count(&fake, afpGetFileDirParms) != 3
+               || !lookup_of(&fake, 0, AFP_ROOT_DID, "a")
+               || !lookup_of(&fake, 1, 30, "b")
+               || !lookup_of(&fake, 2, 31, "c")
+               || !lookup_reads_the_count(&fake, 0)
+               || !lookup_reads_the_count(&fake, 1)
+               || !lookup_reads_the_count(&fake, 2)) {
+        ret = 3;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (walk_apart(&walk, &thread, &fake.volume, "/a/b/c/file") != 0) {
+        afp_fake_server_stop(&fake);
+        return 4;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0 && ret == 0) {
+        ret = 5;
+    }
+
+    ring_await_out(fake.server, 3);
+
+    if (ret == 0 && ring_lead_wait(fake.server) != DSI_REPLY_WAIT) {
+        ret = 6;
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (walk.result != 0 || walk.did != 32)) {
+        ret = 7;
+    } else if (ret == 0
+               && (afp_fake_server_count(&fake, afpGetFileDirParms) != 6
+                   || !lookup_of(&fake, 3, AFP_ROOT_DID, "a")
+                   || !lookup_of(&fake, 4, 30, "b")
+                   || !lookup_of(&fake, 5, 31, "c"))) {
+        ret = 8;
+    } else if (ret == 0
+               && (!(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "a", &e)
+                     & DIR_CACHE_DID) || e.cnid != 30
+                   || !(dir_cache_lookup(&fake.volume, 30, "b", &e)
+                        & DIR_CACHE_DID) || e.cnid != 31
+                   || !(dir_cache_lookup(&fake.volume, 31, "c", &e)
+                        & DIR_CACHE_DID) || e.cnid != 32)) {
+        ret = 9;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A path ending in a slash names its last folder, the records lapsed
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_trailing_slash_names_the_last_folder(void)
+{
+    struct afp_fake_server fake;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+            || did != 32) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (ret == 0
+            && (dir_cache_resolve(&fake.volume, "/a/b/c/", &did, name) != 0
+                || did != 31 || strcmp(name, "c") != 0)) {
+        ret = 3;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A walk that reads every component looks its folders up together
+ *
+ * The records stay fresh; the server holds the second walk's first lookup.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_fresh_walk_looks_folders_up_together(void)
+{
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    pthread_t thread;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpGetFileDirParms;
+    fake.hold_skip = 3;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+            || did != 32
+            || afp_fake_server_count(&fake, afpGetFileDirParms) != 3) {
+        ret = 2;
+    }
+
+    walk.volume = &fake.volume;
+    walk.path = "/a/b/c/file";
+    walk.did = 0;
+    walk.result = 1;
+
+    if (pthread_create(&thread, NULL, walk_path_fresh, &walk) != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0 && ret == 0) {
+        ret = 4;
+    }
+
+    ring_await_out(fake.server, 3);
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (walk.result != 0 || walk.did != 32)) {
+        ret = 5;
+    } else if (ret == 0
+               && (afp_fake_server_count(&fake, afpGetFileDirParms) != 6
+                   || !lookup_of(&fake, 3, AFP_ROOT_DID, "a")
+                   || !lookup_of(&fake, 4, 30, "b")
+                   || !lookup_of(&fake, 5, 31, "c"))) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A directory the cache still answers for is not asked for again
+ *
+ * Of /a/b/c/d/file the record of a is 50 s older than the others. Once it
+ * has lapsed and theirs have not, a walk asks for a alone.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_cached_directory_is_not_asked_again(void)
+{
+    struct afp_fake_server fake;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/file", &did, name) != 0) {
+        ret = 2;
+    }
+
+    walk_now += 50;
+
+    if (ret == 0
+            && (dir_cache_resolve(&fake.volume, "/a/b/c/d/file", &did, name)
+                != 0 || did != 33
+                || afp_fake_server_count(&fake, afpGetFileDirParms) != 4)) {
+        ret = 3;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL - 49;
+
+    if (ret == 0
+            && (dir_cache_resolve(&fake.volume, "/a/b/c/d/file", &did, name)
+                != 0 || did != 33)) {
+        ret = 4;
+    } else if (ret == 0
+               && (afp_fake_server_count(&fake, afpGetFileDirParms) != 5
+                   || !lookup_of(&fake, 4, AFP_ROOT_DID, "a"))) {
+        ret = 5;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief An answer that names another ID ends the lookups sent with it
+ *
+ * The second walk's first lookup answers a as node 130, where the cache held
+ * 30: the two lookups asked from 30 on store nothing.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_moved_directory_ends_the_lookups_together(void)
+{
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.params_moved = 4;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+            || did != 32) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (ret == 0
+            && (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+                || did != 132)) {
+        ret = 3;
+    } else if (ret == 0
+               && (afp_fake_server_count(&fake, afpGetFileDirParms) != 8
+                   || !lookup_of(&fake, 6, 130, "b")
+                   || !lookup_of(&fake, 7, 131, "c"))) {
+        ret = 4;
+    } else if (ret == 0
+               && (dir_cache_lookup(&fake.volume, 30, "b", &e) != 0
+                   || dir_cache_lookup(&fake.volume, 31, "c", &e) != 0)) {
+        ret = 5;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A later lookup's "not found" is stored as an absence
+ *
+ * A "not found" for the third of three lookups fails the walk and is
+ * stored; so is the second's, behind a first directory dated later.
+ *
+ * @param[in] behind  whether the name is missing behind a folder dated later
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_later_not_found_is_stored(int behind)
+{
+    const unsigned int parent = behind ? 30 : 31;
+    const char *missing = behind ? "b" : "c";
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.refuse = afpGetFileDirParms;
+    fake.refuse_skip = behind ? 4 : 5;
+    fake.refusal = kFPObjectNotFound;
+    fake.params_later = behind ? 4 : 0;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (ret == 0
+            && dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name)
+            != -ENOENT) {
+        ret = 3;
+    } else if (ret == 0
+               && afp_fake_server_count(&fake, afpGetFileDirParms) != 6) {
+        ret = 4;
+    } else if (ret == 0
+               && !(dir_cache_lookup(&fake.volume, parent, missing, &e)
+                    & DIR_CACHE_NEGATIVE)) {
+        ret = 5;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief Lookups the server leaves unanswered fail at the connection's expiry
+ *
+ * The session is a listener's, for the loop's expiry. The server holds the
+ * test's own request, which leads the walk's eight lookups.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_unanswered_lookups_fail_at_the_expiry(void)
+{
+    static const char path[] = "/a/b/c/d/e/f/g/h/file";
+    struct afp_connection_request request;
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct walk_call walk;
+    struct dsi_call own;
+    struct timespec start;
+    struct timespec end;
+    pthread_t thread;
+    uint64_t turn;
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = kSrvrSig | kSupportsTCP | kSupportsUTF8SrvrName;
+    folders_of(&fake);
+
+    if (init_uams() != 0 || afp_fake_server_listen(&fake) != 0) {
+        return 1;
+    }
+
+    memset(&request, 0, sizeof(request));
+    afp_default_url(&request.url);
+    snprintf(request.url.servername, sizeof(request.url.servername),
+             "127.0.0.1");
+    request.url.port = ntohs(fake.listen_addr.sin_port);
+    request.uam_mask = UAM_NOUSERAUTHENT;
+    server = afp_server_full_connect(NULL, &request);
+    volume = server ? find_volume_by_name(server, "vol") : NULL;
+
+    if (volume == NULL
+            || afp_connect_volume(volume, server, mesg, &len, sizeof(mesg))
+            != 0) {
+        if (server) {
+            afp_server_remove(server);
+        }
+
+        afp_fake_server_stop_listening(&fake);
+        return 2;
+    }
+
+    walk_now = 1000;
+    volume->cache.clock = walk_clock;
+    volume->cache.wall = walk_clock;
+
+    if (dir_cache_resolve(volume, path, &did, name) != 0 || did != 37) {
+        ret = 3;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    fake.hold = afpZzzzz;
+    turn = ring_tail(server);
+
+    if (ret == 0
+            && (ring_ask(server, &own, afpZzzzz, DSI_REPLY_WAIT, NULL,
+                         NULL) != 0
+                || afp_fake_server_wait_held(&fake) != 0)) {
+        ret = 4;
+    } else if (ret == 0 && walk_apart(&walk, &thread, volume, path) != 0) {
+        ret = 5;
+    } else if (ret == 0) {
+        /* The head falls due a second after its send, once the walk's eight
+         * are behind it. */
+        ring_await_out(server, 9);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        ring_backdate(server, DSI_REPLY_WAIT - 1);
+        signal_main_thread();
+        pthread_join(thread, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+
+        if (walk.result != -EIO || afpc_dsi_call_wait(server, &own)
+                != ETIMEDOUT) {
+            ret = 6;
+        } else if (elapsed_ms(&start, &end) >= 20000) {
+            ret = 7;
+        } else if (!ring_ended_current(server)) {
+            ret = 8;
+        } else if (ring_tail(server) - turn != 9) {
+            /* The test's request and the walk's eight went out together. */
+            ret = 9;
+        }
+    }
+
+    afp_fake_server_release(&fake);
+    afp_server_remove(server);
+    afp_fake_server_stop_listening(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A walk on a dropped connection tries one reconnect
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_dropped_walk_tries_one_reconnect(void)
+{
+    static const char path[] = "/a/b/c/d/file";
+    struct afp_connection_request request;
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+    unsigned int did = 0;
+    unsigned int probes;
+    char name[AFPC_MAX_NAME_BYTES];
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = kSrvrSig | kSupportsTCP | kSupportsUTF8SrvrName;
+    folders_of(&fake);
+
+    if (init_uams() != 0 || afp_fake_server_listen(&fake) != 0) {
+        return 1;
+    }
+
+    memset(&request, 0, sizeof(request));
+    afp_default_url(&request.url);
+    snprintf(request.url.servername, sizeof(request.url.servername),
+             "127.0.0.1");
+    request.url.port = ntohs(fake.listen_addr.sin_port);
+    request.uam_mask = UAM_NOUSERAUTHENT;
+    server = afp_server_full_connect(NULL, &request);
+    volume = server ? find_volume_by_name(server, "vol") : NULL;
+
+    if (volume == NULL
+            || afp_connect_volume(volume, server, mesg, &len, sizeof(mesg))
+            != 0) {
+        if (server) {
+            afp_server_remove(server);
+        }
+
+        afp_fake_server_stop_listening(&fake);
+        return 2;
+    }
+
+    walk_now = 1000;
+    volume->cache.clock = walk_clock;
+    volume->cache.wall = walk_clock;
+
+    if (dir_cache_resolve(volume, path, &did, name) != 0 || did != 33) {
+        afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+        return 3;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    afp_fake_server_stop_listening(&fake);
+    loop_disconnect(server);
+    probes = __atomic_load_n(&failed_probes, __ATOMIC_RELAXED);
+    rc = dir_cache_resolve(volume, path, &did, name);
+    probes = __atomic_load_n(&failed_probes, __ATOMIC_RELAXED) - probes;
+    afp_server_remove(server);
+
+    if (rc != -EIO) {
+        return 4;
+    }
+
+    if (probes != 1) {
+        printf("# the walk's reconnects probed the server %u times\n", probes);
+        return 5;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief A name the volume refuses is asked for after the directory before it
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_name_ends_the_lookups_before_it(void)
+{
+    struct afp_fake_server fake;
+    char path[320];
+    char long_name[301];
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    snprintf(path, sizeof(path), "/%s/x/file", long_name);
+
+    if (dir_cache_resolve(&fake.volume, path, &did, name) != -ENAMETOOLONG
+            || afp_fake_server_count(&fake, afpGetFileDirParms) != 0) {
+        ret = 2;
+    } else if (dir_cache_resolve(&fake.volume, "/a/file", &did, name) != 0) {
+        ret = 3;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    snprintf(path, sizeof(path), "/a/%s/x/file", long_name);
+
+    if (ret == 0
+            && (dir_cache_resolve(&fake.volume, path, &did, name)
+                != -ENAMETOOLONG
+                || afp_fake_server_count(&fake, afpGetFileDirParms) != 2
+                || !lookup_of(&fake, 1, AFP_ROOT_DID, "a"))) {
+        ret = 4;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief No more than eight lookups go together
+ *
+ * The ring has eight places, and none of the walk's lookups waits for one.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_eight_lookups_go_together(void)
+{
+    static const char path[] = "/a/b/c/d/e/f/g/h/i/j/file";
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    pthread_t thread;
+    uint64_t waits;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpGetFileDirParms;
+    fake.hold_skip = 10;
+    fake.replay_cache = 1;
+    fake.replay_cache_size = 8;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (open_with_replay_cache(&fake) != 0
+            || dir_cache_resolve(&fake.volume, path, &did, name) != 0
+            || did != 39) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    waits = ring_place_waits(fake.server);
+
+    if (walk_apart(&walk, &thread, &fake.volume, path) != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0 && ret == 0) {
+        ret = 4;
+    }
+
+    ring_await_out(fake.server, 8);
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0
+            && (walk.result != 0 || walk.did != 39
+                || afp_fake_server_count(&fake, afpGetFileDirParms) != 20
+                || !lookup_of(&fake, 17, 36, "h")
+                || !lookup_of(&fake, 18, 37, "i"))) {
+        ret = 5;
+    } else if (ret == 0 && ring_place_waits(fake.server) != waits) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A file on the path ends the lookups sent with it
+ *
+ * The fifth answer is the second walk's lookup of b.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_file_on_the_path_ends_the_lookups(void)
+{
+    struct afp_fake_server fake;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    /* Every answer but the fifth is a folder's. */
+    fake.params_dirs = 0x2f;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (ret == 0
+            && dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name)
+            != -ENOTDIR) {
+        ret = 3;
+    } else if (ret == 0
+               && afp_fake_server_count(&fake, afpGetFileDirParms) != 6) {
+        ret = 4;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A lookup's answer that a removal overtook is not stored
+ *
+ * The server holds the second walk's lookups while a name is removed from
+ * the directory b is in: the answer for b stores no record.
+ *
+ * @param[in] later  whether the second walk finds the folders dated later
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_overtaken_lookup_is_not_stored(int later)
+{
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    struct afp_dirent e;
+    pthread_t thread;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpGetFileDirParms;
+    fake.hold_skip = 3;
+    fake.params_later = later ? 4 : 0;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (walk_apart(&walk, &thread, &fake.volume, "/a/b/c/file") != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 4;
+    }
+
+    dir_cache_remove(&fake.volume, 30, "elsewhere");
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (walk.result != 0 || walk.did != 32)) {
+        ret = 5;
+    } else if (ret == 0
+               && (dir_cache_lookup(&fake.volume, 30, "b", &e) != 0
+                   || !(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "a", &e)
+                        & DIR_CACHE_DID)
+                   || !(dir_cache_lookup(&fake.volume, 31, "c", &e)
+                        & DIR_CACHE_DID))) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A walk through folders dated later stores the answers behind them
+ *
+ * The second walk finds every folder dated later, which drops its children.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_folders_dated_later_keep_the_answers_behind_them(void)
+{
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.params_later = 4;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+            || did != 32
+            || afp_fake_server_count(&fake, afpGetFileDirParms) != 6) {
+        ret = 3;
+    } else if (!(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "a", &e)
+                 & DIR_CACHE_DID)
+               || !(dir_cache_lookup(&fake.volume, 30, "b", &e)
+                    & DIR_CACHE_DID)
+               || !(dir_cache_lookup(&fake.volume, 31, "c", &e)
+                    & DIR_CACHE_DID)) {
+        ret = 4;
+    } else if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0
+               || did != 32
+               || afp_fake_server_count(&fake, afpGetFileDirParms) != 6) {
+        ret = 5;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A lookup answered without a node ID fails the walk
+ *
+ * The fifth answer, the second walk's lookup of b, carries no node ID.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_answer_without_a_node_id_fails_the_walk(void)
+{
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.params_no_id = 5;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (ret == 0
+            && dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name)
+            != -EIO) {
+        ret = 3;
+    } else if (ret == 0 && dir_cache_lookup(&fake.volume, 30, "b", &e) != 0) {
+        ret = 4;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A walk waits for every lookup it sent, those after a refused one too
+ *
+ * The server refuses the second walk's lookup of b and holds c's, whose
+ * record lies on the walk's stack.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_walk_waits_for_every_lookup_it_sent(void)
+{
+    const struct timespec settle = { 0, 100000000L };
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    pthread_t thread;
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.refuse = afpGetFileDirParms;
+    fake.refuse_skip = 4;
+    fake.hold = afpGetFileDirParms;
+    fake.hold_skip = 5;
+
+    if (folders_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (dir_cache_resolve(&fake.volume, "/a/b/c/file", &did, name) != 0) {
+        ret = 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+
+    if (walk_apart(&walk, &thread, &fake.volume, "/a/b/c/file") != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (ret == 0 && afp_fake_server_wait_held(&fake) != 0) {
+        ret = 4;
+    } else if (ret == 0) {
+        /* a's answer and b's refusal are in, and c's answer is held. */
+        ring_await_out(fake.server, 1);
+        nanosleep(&settle, NULL);
+
+        if (__atomic_load_n(&walk.result, __ATOMIC_ACQUIRE) != 1) {
+            ret = 7;
+        }
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    /* c's answer was in when the walk returned. */
+    if (ret == 0 && walk.out != 0) {
+        ret = 5;
+    } else if (ret == 0 && walk.result != -EACCES) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief Start a server of a replay cache of two, with /a/b/c lapsed
+ *
+ * The server holds its answer to the first FPZzzzz until released.
+ *
+ * @param[out] fake  the fake server
+ * @returns 0, 1 where the server did not start, or 2 where its session or
+ *          the walk failed
+ */
+static int lapsed_at_a_cache_of_two(struct afp_fake_server *fake)
+{
+    unsigned int did = 0;
+    char name[AFPC_MAX_NAME_BYTES];
+    memset(fake, 0, sizeof(*fake));
+    fake->hold = afpZzzzz;
+    fake->replay_cache = 1;
+    fake->replay_cache_size = 2;
+
+    if (folders_start(fake) != 0) {
+        return 1;
+    }
+
+    if (open_with_replay_cache(fake) != 0
+            || dir_cache_resolve(&fake->volume, "/a/b/c/file", &did, name)
+            != 0) {
+        afp_fake_server_stop(fake);
+        return 2;
+    }
+
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    return 0;
+}
+
+/*!
+ * @brief Whether the last three requests looked up a, b and c, one each
+ *
+ * @param[in,out] fake  the fake server
+ * @returns 1 when they did, 0 otherwise
+ */
+static int walked_abc_last(struct afp_fake_server *fake)
+{
+    unsigned int n;
+    pthread_mutex_lock(&fake->lock);
+    n = fake->ncommands;
+    pthread_mutex_unlock(&fake->lock);
+    return n >= 3 && lookup_of(fake, n - 3, AFP_ROOT_DID, "a")
+           && lookup_of(fake, n - 2, 30, "b")
+           && lookup_of(fake, n - 1, 31, "c");
+}
+
+/* Lookups of names in directories on a thread of their own */
+struct fetch_call {
+    struct afp_volume *volume;
+    struct afp_dirent entries[3];
+    int results[3];
+    int asked;
+};
+
+/*!
+ * @brief Look up a, b and c, each in the folder before it, together
+ *
+ * @param[in,out] arg  the lookups, which receive their answers
+ * @returns NULL
+ */
+static void *fetch_abc(void *arg)
+{
+    static const unsigned int dids[3] = { AFP_ROOT_DID, 30, 31 };
+    static const char *const names[3] = { "a", "b", "c" };
+    struct fetch_call *f = arg;
+    f->asked = ll_fetch_entries(f->volume, dids, names, 3, f->entries,
+                                f->results);
+    return NULL;
+}
+
+/*!
+ * @brief A lookup the ring has no place for waits for one
+ *
+ * The ring has two places, and the server holds a request in one.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_lookup_waits_for_a_place(void)
+{
+    struct afp_fake_server fake;
+    struct fetch_call fetch;
+    struct dsi_call other;
+    pthread_t thread;
+    uint64_t waits;
+    int ret = lapsed_at_a_cache_of_two(&fake);
+
+    if (ret != 0) {
+        return ret;
+    }
+
+    memset(&fetch, 0, sizeof(fetch));
+    fetch.volume = &fake.volume;
+    fetch.asked = -1;
+    waits = ring_place_waits(fake.server);
+
+    if (ring_ask(fake.server, &other, afpZzzzz, DSI_REPLY_WAIT, NULL, NULL)
+            != 0 || afp_fake_server_wait_held(&fake) != 0) {
+        afp_fake_server_release(&fake);
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (pthread_create(&thread, NULL, fetch_abc, &fetch) != 0) {
+        afp_fake_server_release(&fake);
+        afpc_dsi_call_wait(fake.server, &other);
+        afp_fake_server_stop(&fake);
+        return 4;
+    }
+
+    ring_await_place_waits(fake.server, waits + 1);
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (afpc_dsi_call_wait(fake.server, &other) != 0) {
+        ret = 5;
+    } else if (fetch.asked != 3 || fetch.results[0] != 0
+               || fetch.results[1] != 0 || fetch.results[2] != 0
+               || fetch.entries[0].cnid != 30 || fetch.entries[1].cnid != 31
+               || fetch.entries[2].cnid != 32) {
+        ret = 6;
+    } else if (!walked_abc_last(&fake)) {
+        ret = 7;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A walk that finds no place for a lookup waits for one
+ *
+ * The ring has two places, and the server holds a request in one.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_walk_waits_for_a_place(void)
+{
+    struct afp_fake_server fake;
+    struct walk_call walk;
+    struct dsi_call other;
+    pthread_t thread;
+    unsigned int before;
+    uint64_t waits;
+    int ret = lapsed_at_a_cache_of_two(&fake);
+
+    if (ret != 0) {
+        return ret;
+    }
+
+    before = afp_fake_server_count(&fake, afpGetFileDirParms);
+    waits = ring_place_waits(fake.server);
+
+    if (ring_ask(fake.server, &other, afpZzzzz, DSI_REPLY_WAIT, NULL, NULL)
+            != 0 || afp_fake_server_wait_held(&fake) != 0) {
+        afp_fake_server_release(&fake);
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    if (walk_apart(&walk, &thread, &fake.volume, "/a/b/c/file") != 0) {
+        afp_fake_server_release(&fake);
+        afpc_dsi_call_wait(fake.server, &other);
+        afp_fake_server_stop(&fake);
+        return 4;
+    }
+
+    ring_await_place_waits(fake.server, waits + 1);
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (afpc_dsi_call_wait(fake.server, &other) != 0) {
+        ret = 5;
+    } else if (walk.result != 0 || walk.did != 32
+               || afp_fake_server_count(&fake, afpGetFileDirParms)
+               != before + 3U) {
+        ret = 6;
+    } else if (!walked_abc_last(&fake)) {
+        ret = 7;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/* A walk behind two requests of its own thread, unanswered */
+struct own_walk {
+    struct afp_fake_server *fake;
+    struct walk_call walk;
+    int asked;     /*!< 1 once both requests are out */
+    int answered;  /*!< 1 when both were answered once the walk ended */
+};
+
+/*!
+ * @brief Send two FPZzzzz, walk /a/b/c/file, then wait for the two
+ *
+ * @param[in,out] arg  the walk, which receives the results
+ * @returns NULL
+ */
+static void *walk_behind_own_requests(void *arg)
+{
+    struct own_walk *o = arg;
+    struct afp_server *server = o->fake->server;
+    struct dsi_call own[2];
+    o->asked = ring_ask(server, &own[0], afpZzzzz, DSI_REPLY_WAIT, NULL,
+                        NULL) == 0
+               && ring_ask(server, &own[1], afpZzzzz, DSI_REPLY_WAIT, NULL,
+                           NULL) == 0;
+
+    if (!o->asked) {
+        return NULL;
+    }
+
+    walk_path(&o->walk);
+    o->answered = afpc_dsi_call_wait(server, &own[0]) == 0
+                  && afpc_dsi_call_wait(server, &own[1]) == 0;
+    return NULL;
+}
+
+/*!
+ * @brief A walk's first lookup waits for a place its own thread holds
+ *
+ * The walking thread's own two requests fill the ring, and the first is held.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_first_lookup_waits_for_its_threads_place(void)
+{
+    struct afp_fake_server fake;
+    struct own_walk o;
+    pthread_t thread;
+    unsigned int before;
+    uint64_t waits;
+    int ret = lapsed_at_a_cache_of_two(&fake);
+
+    if (ret != 0) {
+        return ret;
+    }
+
+    before = afp_fake_server_count(&fake, afpGetFileDirParms);
+    waits = ring_place_waits(fake.server);
+    memset(&o, 0, sizeof(o));
+    o.fake = &fake;
+    o.walk.volume = &fake.volume;
+    o.walk.path = "/a/b/c/file";
+    o.walk.result = 1;
+
+    if (pthread_create(&thread, NULL, walk_behind_own_requests, &o) != 0) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    ring_await_place_waits(fake.server, waits + 1);
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (!o.asked || !o.answered) {
+        ret = 4;
+    } else if (o.walk.result != 0 || o.walk.did != 32
+               || afp_fake_server_count(&fake, afpGetFileDirParms)
+               != before + 3U) {
+        ret = 5;
+    } else if (!walked_abc_last(&fake)) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/* The short names a reply of afpd's size holds, about 64 KiB, so a page
+ * asked for ahead takes 162 entries */
+#define LISTING_AFPD_PAGE 2171
+
+/*! A directory a listing case lists, and the requests it takes */
+struct listing_case {
+    /*! the directory's files */
+    uint32_t entries;
+    /*! the most short names a reply holds, or 0 for afpd's 64 KiB */
+    uint16_t page;
+    /*! the first file with a name of 100 bytes, or 0 */
+    uint32_t longer;
+    /*! the place of a file whose entry takes 1,200 bytes of a reply, or 0 */
+    uint32_t fat;
+    /*! the place of a name no reply lists, or 0 */
+    uint32_t unlisted;
+    /*! the first names deleted before the server reads the directory again */
+    uint32_t gone;
+    /*! the place of a second name of the first file's object, or 0 */
+    uint32_t twin;
+    /*! the place of a second object under the first file's name, or 0 */
+    uint32_t same;
+    /*! the entries a reply holds past those its request asks for */
+    uint16_t over;
+    /*! the entries the caller holds for the directory, or 0 for none */
+    uint16_t counted;
+    /*! the count the server gives when asked, or 0 for kFPObjectNotFound */
+    uint16_t asked;
+    /*! the requests the session's replay cache holds, or 0 for none */
+    uint16_t room;
+    /*! the FPEnumerateExt2, from 1, held until out requests are out, or 0 */
+    uint8_t held;
+    /*! the requests out while the server holds that one */
+    uint8_t out;
+    /*! 1 for a caller's request held until the listing waits for a place */
+    int own;
+    /*! the FPGetFileDirParms requests the listing takes */
+    unsigned int params;
+    /*! 1 to list the volume's root */
+    int root;
+    /*! 1 for a session of AFP 3.0 */
+    int afp30;
+    /*! the entries the first page ahead asks for, or 0 for no check */
+    uint16_t stride;
+    /*! the requests the listing takes */
+    unsigned int requests;
+};
+
+/*!
+ * @brief Give the cache the listed directory's record and its count
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     counted  the entries
+ */
+static void count_directory(struct afp_fake_server *fake, uint16_t counted)
+{
+    struct afp_dirent dir;
+    memset(&dir, 0, sizeof(dir));
+    dir.isdir = 1;
+    dir.cnid = AFP_FAKE_SERVER_LISTED_DID;
+    dir.parent_did = AFP_ROOT_DID;
+    dir.offspring = counted;
+    dir.valid = kFPNodeIDBit | kFPParentDirIDBit | kFPOffspringCountBit;
+    dir_cache_upsert(&fake->volume, AFP_ROOT_DID, "dir", &dir,
+                     dir_cache_changes(&fake->volume));
+}
+
+/*!
+ * @brief Whether a listing asked the directory it lists for its count
+ *
+ * @param[in,out] fake  the fake server
+ * @param[in]     did   the ID of the directory's parent
+ * @param[in]     name  the directory's name there
+ * @returns 1 when the first FPGetFileDirParms the server received names that
+ *          directory and asks for its offspring count alone, 0 otherwise
+ */
+static int count_asked_of(struct afp_fake_server *fake, uint32_t did,
+                          const char *name)
+{
+    unsigned int n;
+    pthread_mutex_lock(&fake->lock);
+    n = fake->ncommands;
+    pthread_mutex_unlock(&fake->lock);
+
+    for (unsigned int i = 0; i < n; i++) {
+        if (fake->commands[i] == afpGetFileDirParms) {
+            const unsigned char *request = fake->requests[i];
+            return request[8] == 0 && request[9] == 0
+                   && request[10] == (kFPOffspringCountBit >> 8)
+                   && request[11] == (kFPOffspringCountBit & 0xff)
+                   && lookup_of(fake, i, did, name);
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Give the entries a listing's page asked for
+ *
+ * @param[in] fake  the fake server, stopped
+ * @param[in] nth   the page, from 1, among the FPEnumerateExt2 received
+ * @returns the page's request count, or 0 without such a page
+ */
+static unsigned int page_asked(const struct afp_fake_server *fake,
+                               unsigned int nth)
+{
+    for (unsigned int i = 0; i < fake->ncommands; i++) {
+        if (fake->commands[i] == afpEnumerateExt2 && --nth == 0) {
+            uint16_t reqcount;
+            memcpy(&reqcount, fake->requests[i] + 12, sizeof(reqcount));
+            return ntohs(reqcount);
+        }
+    }
+
+    return 0;
+}
+
+/*! A listing on a thread of its own, and its result. */
+struct listing_call {
+    struct afp_volume *volume;
+    const char *name;  /*!< the listed directory's name in the root */
+    struct afp_listing l;
+    int held;  /*!< the entries the caller holds for the directory */
+    int result;    /*!< the call's, 1 until it returns */
+    uint64_t out;  /*!< the server's requests still out when it returned */
+};
+
+/*!
+ * @brief List a directory in the fake server's root, on a thread of its own
+ *
+ * @param[in,out] arg  the listing, which receives the call's result and out
+ * @returns NULL
+ */
+static void *list_directory(void *arg)
+{
+    struct listing_call *c = arg;
+    __atomic_store_n(&c->result,
+                     ll_readdir(c->volume, AFP_ROOT_DID, c->name, c->held,
+                                &c->l), __ATOMIC_RELEASE);
+    c->out = ring_out(c->volume->server);
+    return NULL;
+}
+
+/*!
+ * @brief A listing gives every entry once, in order, in the requests counted
+ *
+ * The server places each request as afpd up to 4.6.1 does.
+ *
+ * @param[in] c  the directory, the requests it takes and their stride
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_listing_is_whole_in_the_requests_counted(
+    const struct listing_case *c)
+{
+    static struct afp_versions afp30 = { "AFP3.0", 30 };
+    const uint32_t did = c->root ? AFP_ROOT_DID : AFP_FAKE_SERVER_LISTED_DID;
+    const uint8_t command = c->afp30 ? afpEnumerateExt : afpEnumerateExt2;
+    struct afp_fake_server fake;
+    struct listing_call listing;
+    struct dsi_call own;
+    struct afp_dirent e;
+    char name[101];
+    pthread_t thread;
+    uint64_t waits;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&listing, 0, sizeof(listing));
+    fake.listing_entries = c->entries;
+    fake.listing_page = c->page ? c->page : LISTING_AFPD_PAGE;
+    fake.listing_long = c->longer;
+    fake.listing_fat = c->fat;
+    fake.listing_unlisted = c->unlisted;
+    fake.listing_gone = c->gone;
+    fake.listing_twin = c->twin;
+    fake.listing_same = c->same;
+    fake.listing_over = c->over;
+    fake.listing_counted = c->asked;
+    fake.replay_cache = c->room != 0;
+    fake.replay_cache_size = c->room;
+
+    if (c->own) {
+        fake.hold = afpZzzzz;
+    } else if (c->held) {
+        fake.hold = command;
+        fake.hold_skip = (uint8_t)(c->held - 1);
+    }
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (c->room && open_with_replay_cache(&fake) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (c->afp30) {
+        fake.server->using_version = &afp30;
+    }
+
+    waits = ring_place_waits(fake.server);
+
+    if (c->own && (ring_ask(fake.server, &own, afpZzzzz, DSI_REPLY_WAIT, NULL,
+                            NULL) != 0
+                   || afp_fake_server_wait_held(&fake) != 0)) {
+        afp_fake_server_release(&fake);
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    listing.volume = &fake.volume;
+    listing.name = c->root ? "" : "dir";
+    listing.held = c->counted ? (int) c->counted : -1;
+    listing.result = 1;
+
+    if (pthread_create(&thread, NULL, list_directory, &listing) != 0) {
+        afp_fake_server_release(&fake);
+        afp_fake_server_stop(&fake);
+        return 4;
+    }
+
+    if (c->own) {
+        ring_await_place_waits(fake.server, waits + 1);
+        afp_fake_server_release(&fake);
+    } else if (c->held) {
+        if (afp_fake_server_wait_held(&fake) != 0) {
+            ret = 5;
+        }
+
+        ring_await_out(fake.server, c->out);
+
+        /* The held request fills the ring: the next one waits for a place. */
+        if (c->room && c->room < AFP_LISTING_PAGES) {
+            ring_await_place_waits(fake.server, waits + 1);
+        }
+
+        afp_fake_server_release(&fake);
+    }
+
+    pthread_join(thread, NULL);
+
+    if (c->own && afpc_dsi_call_wait(fake.server, &own) != 0) {
+        ret = 6;
+    }
+
+    if (ret == 0 && listing.result != 0) {
+        ret = 7;
+    } else if (ret == 0 && listing.l.count != c->entries) {
+        ret = 8;
+    }
+
+    for (uint32_t i = 0; ret == 0 && i < listing.l.count; i++) {
+        const uint32_t named = i + 1 == c->same ? 1 : i + 1;
+        afp_fake_server_listed_name(name, named,
+                                    c->longer && named >= c->longer ? 100 : 6);
+
+        if (strcmp(listing.l.pool + listing.l.entries[i].name_off, name) != 0) {
+            ret = 9;
+        }
+    }
+
+    if (ret == 0 && c->twin
+            && listing.l.entries[c->twin - 1].cnid
+            != listing.l.entries[0].cnid) {
+        ret = 10;
+    } else if (ret == 0 && c->same
+               && listing.l.entries[c->same - 1].cnid
+               == listing.l.entries[0].cnid) {
+        ret = 10;
+    }
+
+    if (ret == 0
+            && (afp_fake_server_count(&fake, command) != c->requests
+                || (c->afp30
+                    && afp_fake_server_count(&fake, afpEnumerateExt2) != 0))) {
+        ret = 11;
+    }
+
+    /* The count is asked for once, beside the first page, or not at all. */
+    if (ret == 0
+            && afp_fake_server_count(&fake, afpGetFileDirParms) != c->params) {
+        ret = 12;
+    }
+
+    /* The count asked for is the listed directory's, not its parent's. */
+    if (ret == 0 && c->params
+            && !count_asked_of(&fake, AFP_ROOT_DID, listing.name)) {
+        ret = 13;
+    }
+
+    /* A ring smaller than the pages asked together makes a page wait. */
+    if (ret == 0 && c->room && c->room < AFP_LISTING_PAGES
+            && ring_place_waits(fake.server) == waits) {
+        ret = 14;
+    }
+
+    /* The last entry joined the cache, for a listing it takes whole. */
+    if (ret == 0 && c->entries <= DIR_CACHE_MAX_ENTRIES / 2
+            && (!(dir_cache_lookup(&fake.volume, did, name, &e)
+                  & DIR_CACHE_DID) || e.cnid != 1000U + c->entries)) {
+        ret = 15;
+    }
+
+    afp_listing_free(&listing.l);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && c->stride && page_asked(&fake, 2) != c->stride) {
+        ret = 16;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Pages ahead ask for the most of afpd's largest entries a reply holds
+ *
+ * The first page asks for more than a reply holds; the pages after it, for
+ * 162, the most 402-byte entries a reply of about 64 KiB holds.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_pages_ahead_ask_for_afpds_largest_entries(void)
+{
+    struct afp_fake_server fake;
+    struct afp_listing l;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&l, 0, sizeof(l));
+    fake.listing_entries = 3000;
+    fake.listing_page = LISTING_AFPD_PAGE;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ll_readdir(&fake.volume, AFP_ROOT_DID, "dir", 3000, &l) != 0
+            || l.count != 3000) {
+        ret = 2;
+    }
+
+    afp_listing_free(&l);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0
+            && (page_asked(&fake, 1) != INT16_MAX || page_asked(&fake, 2) != 162
+                || page_asked(&fake, 8) != 162 || page_asked(&fake, 9) != 0)) {
+        ret = 3;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A listing after the client's change in a directory asks for the count
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_listing_asks_for_a_count_the_cache_lost(void)
+{
+    struct afp_fake_server fake;
+    struct afp_listing l;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&l, 0, sizeof(l));
+    fake.listing_entries = 5000;
+    fake.listing_page = LISTING_AFPD_PAGE;
+    fake.listing_counted = 5000;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    count_directory(&fake, 5000);
+
+    if (ml_list_directory(&fake.volume, "/dir", &l) != 0 || l.count != 5000
+            || afp_fake_server_count(&fake, afpGetFileDirParms) != 0
+            || afp_fake_server_count(&fake, afpEnumerateExt2) != 20) {
+        ret = 2;
+    }
+
+    afp_listing_free(&l);
+    dir_cache_remove(&fake.volume, AFP_FAKE_SERVER_LISTED_DID, "removed");
+
+    if (ret == 0
+            && (ml_list_directory(&fake.volume, "/dir", &l) != 0
+                || l.count != 5000
+                || afp_fake_server_count(&fake, afpGetFileDirParms) != 1
+                || afp_fake_server_count(&fake, afpEnumerateExt2) != 40)) {
+        ret = 3;
+    }
+
+    afp_listing_free(&l);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A page asked for ahead that a removal overtook stores no entry
+ *
+ * The server holds the fifth page, from e02658, while a name is removed
+ * from the directory: the pages from it on are listed, not stored.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_overtaken_page_is_not_stored(void)
+{
+    struct afp_fake_server fake;
+    struct listing_call listing;
+    struct afp_dirent e;
+    const struct timespec pause = { 0, 1000000L };
+    pthread_t thread;
+    uint64_t turn;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&listing, 0, sizeof(listing));
+    fake.listing_entries = 4000;
+    fake.listing_page = LISTING_AFPD_PAGE;
+    fake.hold = afpEnumerateExt2;
+    fake.hold_skip = 4;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    listing.volume = &fake.volume;
+    listing.name = "dir";
+    listing.held = 4000;
+    listing.result = 1;
+    turn = ring_tail(fake.server);
+
+    if (pthread_create(&thread, NULL, list_directory, &listing) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    }
+
+    /* The removal comes once the first page and the thirteen ahead have
+     * gone, every page's stamp taken before its ask. */
+    while (ring_tail(fake.server) - turn < 14) {
+        nanosleep(&pause, NULL);
+    }
+
+    dir_cache_remove(&fake.volume, AFP_FAKE_SERVER_LISTED_DID, "elsewhere");
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && (listing.result != 0 || listing.l.count != 4000)) {
+        ret = 4;
+    } else if (ret == 0
+               && (!(dir_cache_lookup(&fake.volume,
+                                      AFP_FAKE_SERVER_LISTED_DID, "e01000",
+                                      &e) & DIR_CACHE_DID)
+                   || dir_cache_lookup(&fake.volume, AFP_FAKE_SERVER_LISTED_DID,
+                                       "e02700", &e) != 0
+                   || dir_cache_lookup(&fake.volume, AFP_FAKE_SERVER_LISTED_DID,
+                                       "e03500", &e) != 0)) {
+        ret = 5;
+    }
+
+    afp_listing_free(&listing.l);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A listing that fails with pages still out gives them up
+ *
+ * The server refuses the second page ahead and holds the fourth.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_failed_listing_gives_up_its_pages(void)
+{
+    struct afp_fake_server fake;
+    struct afp_listing l;
+    struct dsi_watch watch;
+    int rc;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&l, 0, sizeof(l));
+    fake.listing_entries = 4000;
+    fake.listing_page = LISTING_AFPD_PAGE;
+    fake.refuse = afpEnumerateExt2;
+    fake.refuse_skip = 2;
+    fake.hold = afpEnumerateExt2;
+    fake.hold_skip = 4;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ll_readdir(&fake.volume, AFP_ROOT_DID, "dir", 4000, &l);
+    afpc_dsi_watch(fake.server, &watch);
+
+    /* No slot still out holds a call into the freed listing. */
+    if (rc != -EACCES || l.count != 0 || !watch.head
+            || ring_called(fake.server) != 0) {
+        printf("# result %d, %u entries, head %d, %u holding a call\n", rc,
+               (unsigned int) l.count, watch.head, ring_called(fake.server));
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    }
+
+    afp_fake_server_release(&fake);
+    ring_await_out(fake.server, 0);
+    afp_fake_server_stop(&fake);
+    afp_listing_free(&l);
+
+    /* The first page and the thirteen ahead had gone. */
+    if (ret == 0 && afp_fake_server_received(&fake, afpEnumerateExt2) != 14) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A refused first page waits for the count asked behind it
+ *
+ * The server refuses the first page and holds the count asked with it,
+ * whose record lies on the listing's stack.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_first_page_waits_for_its_count(void)
+{
+    const struct timespec settle = { 0, 100000000L };
+    struct afp_fake_server fake;
+    struct listing_call listing;
+    pthread_t thread;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&listing, 0, sizeof(listing));
+    fake.listing_entries = 300;
+    fake.listing_page = LISTING_AFPD_PAGE;
+    fake.listing_counted = 300;
+    fake.refuse = afpEnumerateExt2;
+    fake.hold = afpGetFileDirParms;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    listing.volume = &fake.volume;
+    listing.name = "dir";
+    listing.held = -1;
+    listing.result = 1;
+
+    if (pthread_create(&thread, NULL, list_directory, &listing) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else {
+        /* The page's refusal is in, and the count's answer is held. */
+        ring_await_out(fake.server, 1);
+        nanosleep(&settle, NULL);
+
+        if (__atomic_load_n(&listing.result, __ATOMIC_ACQUIRE) != 1) {
+            ret = 6;
+        }
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(thread, NULL);
+
+    /* The count's answer was in when the listing returned. */
+    if (ret == 0 && listing.out != 0) {
+        ret = 4;
+    } else if (ret == 0 && listing.result != -EACCES) {
+        ret = 5;
+    }
+
+    afp_listing_free(&listing.l);
+    afp_fake_server_stop(&fake);
+    return ret;
 }
 
 /*!
@@ -870,6 +2783,60 @@ static int utest_afp2_open_of_a_directory_fails_with_eisdir(void)
 
     afp_fake_server_stop(&fake);
     return rc == -EISDIR && fake.ncommands == 1 ? 0 : 2;
+}
+
+/*!
+ * @brief An AFP 2 lookup of the root alone names the volume in directory 1
+ *
+ * A name in the root keeps its own lookup in directory 2.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_afp2_root_is_the_volume_in_directory_1(void)
+{
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
+    struct afp_fake_server fake;
+    struct stat st;
+    uint32_t did;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_dir = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->using_version = &afp22;
+    fake.volume.mapping = AFP_MAPPING_COMMON;
+    fake.volume.path_encoding = kFPLongName;
+    snprintf(fake.volume.volume_name, sizeof(fake.volume.volume_name), "vol");
+    rc = ml_getattr(&fake.volume, "/", &st);
+
+    if (rc == 0) {
+        rc = ml_getattr(&fake.volume, "/file", &st);
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0 || fake.ncommands != 2
+            || fake.commands[0] != afpGetFileDirParms
+            || fake.commands[1] != afpGetFileDirParms) {
+        return 2;
+    }
+
+    memcpy(&did, fake.requests[0] + 4, sizeof(did));
+
+    if (ntohl(did) != 1 || fake.requests[0][12] != kFPLongName
+            || fake.requests[0][13] != 3
+            || memcmp(fake.requests[0] + 14, "vol", 3) != 0) {
+        return 3;
+    }
+
+    memcpy(&did, fake.requests[1] + 4, sizeof(did));
+    return ntohl(did) == AFP_ROOT_DID && fake.requests[1][12] == kFPLongName
+           && fake.requests[1][13] == 4
+           && memcmp(fake.requests[1] + 14, "file", 4) == 0 ? 0 : 4;
 }
 
 /*!
@@ -2009,6 +3976,9 @@ int main(int argc, char **argv)
              "an AFP 2 read past a fork of 4 GiB fails with EOVERFLOW");
     TEST_int(utest_afp2_open_of_a_directory_fails_with_eisdir(), 0,
              "an AFP 2 open of a directory fails with EISDIR");
+    TEST_int(utest_afp2_root_is_the_volume_in_directory_1(), 0,
+             "an AFP 2 lookup of the volume's root alone names the volume "
+             "in directory 1");
     TEST_int(utest_name_length_counts_in_the_volume_encoding(), 0,
              "a name's length counts in the volume's encoding");
     TEST_int(utest_locked_file_refusals_give_eperm(), 0,
@@ -2063,6 +4033,187 @@ int main(int argc, char **argv)
              "a read-only filesystem's refusal of Finder information is EROFS");
     TEST_int(utest_symlink_finder_info_sends_no_time(), 0,
              "Finder information that makes a file a symlink sends no time");
+    TEST_int(utest_lapsed_directories_are_looked_up_together(), 0,
+             "directories whose records have lapsed are looked up together");
+    TEST_int(utest_trailing_slash_names_the_last_folder(), 0,
+             "a path that ends in a slash names its last folder, its "
+             "folders' records lapsed");
+    TEST_int(utest_fresh_walk_looks_folders_up_together(), 0,
+             "a walk that reads every component from the server looks its "
+             "folders up together");
+    TEST_int(utest_cached_directory_is_not_asked_again(), 0,
+             "a directory the cache still answers for is not asked again");
+    TEST_int(utest_moved_directory_ends_the_lookups_together(), 0,
+             "an answer that names another ID ends the lookups sent with it");
+    TEST_int(utest_later_not_found_is_stored(0), 0,
+             "a later lookup's \"not found\" is stored as an absence");
+    TEST_int(utest_later_not_found_is_stored(1), 0,
+             "a \"not found\" behind a folder dated later is stored as an "
+             "absence");
+    TEST_int(utest_unanswered_lookups_fail_at_the_expiry(), 0,
+             "lookups the server leaves unanswered fail the walk at the "
+             "connection's expiry");
+    TEST_int(utest_dropped_walk_tries_one_reconnect(), 0,
+             "a walk on a dropped connection tries one reconnect, not one "
+             "per lookup");
+    TEST_int(utest_refused_name_ends_the_lookups_before_it(), 0,
+             "a name the volume refuses is asked after the directory before");
+    TEST_int(utest_eight_lookups_go_together(), 0,
+             "no more than eight lookups go together");
+    TEST_int(utest_file_on_the_path_ends_the_lookups(), 0,
+             "a file on the path ends the lookups sent with it");
+    TEST_int(utest_overtaken_lookup_is_not_stored(0), 0,
+             "a lookup's answer that a removal overtook is not stored");
+    TEST_int(utest_folders_dated_later_keep_the_answers_behind_them(), 0,
+             "a walk through folders dated later stores the answers behind "
+             "them");
+    TEST_int(utest_overtaken_lookup_is_not_stored(1), 0,
+             "a removal keeps out the answer behind a folder dated later");
+    TEST_int(utest_answer_without_a_node_id_fails_the_walk(), 0,
+             "a lookup answered without a node ID fails the walk");
+    TEST_int(utest_walk_waits_for_every_lookup_it_sent(), 0,
+             "a walk waits for every lookup it sent, those after a refused "
+             "one included");
+    TEST_int(utest_lookup_waits_for_a_place(), 0,
+             "a lookup the ring has no place for waits for one");
+    TEST_int(utest_walk_waits_for_a_place(), 0,
+             "a walk that finds no place for a lookup waits for one");
+    TEST_int(utest_first_lookup_waits_for_its_threads_place(), 0,
+             "a walk's first lookup waits for a place its own thread's "
+             "requests hold");
+    TEST_int(utest_pages_ahead_ask_for_afpds_largest_entries(), 0,
+             "a page asked for ahead takes as many of afpd's largest entries "
+             "as the first reply holds");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 5000, .held = 2, .out = AFP_LISTING_PAGES,
+        .requests = 20
+    }), 0, "a large listing asks for sixteen pages ahead from its second on");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .asked = 5000, .held = 1, .out = 2, .params = 1,
+        .requests = 20
+    }), 0, "a count the caller does not hold is asked for beside the first "
+    "page");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 4925, .counted = 4925, .requests = 19
+    }), 0, "a directory that ends at a page's end asks for one page past it, "
+    "which ends the listing");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 2271, .counted = 2271, .requests = 3
+    }), 0, "a directory a page longer than its first asks for that page and "
+    "the one past the end together");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 300, .counted = 2000, .stride = 22, .requests = 17
+    }), 0, "a count past the end of a directory its first page holds asks "
+    "for a window of pages at that page's stride, which end the listing");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 1, .counted = 300, .stride = 1, .requests = 17
+    }), 0, "a first page shorter than one of afpd's largest entries asks for "
+    "pages ahead of one entry");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 300, .page = 267, .counted = 300, .stride = 19,
+        .requests = 4
+    }), 0, "a first reply of 8,032 bytes asks for pages ahead of 19 entries, "
+    "afpd's largest taking 402 bytes");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 100, .page = 40, .counted = 100, .stride = 2, .requests = 32
+    }), 0, "a first reply of 1,222 bytes asks for pages ahead of 2 entries, "
+    "its 22 bytes of headers not among the entries'");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 3000, .requests = 10
+    }), 0, "a count the directory has outgrown ends the pages ahead, and the "
+    "listing goes on a page at a time");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .over = 30, .counted = 5000, .requests = 20
+    }), 0, "a page of more entries than asked for ends the pages ahead");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .unlisted = 10, .counted = 5400, .requests = 24
+    }), 0, "a listing's end repeats no entry the server counts past");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .params = 1, .requests = 4
+    }), 0, "a server that gives no count lists a page at a time");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 5000, .room = 2, .held = 2, .out = 2,
+        .requests = 20
+    }), 0, "a listing at a replay cache of two waits for its places");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 5000, .room = 1, .held = 2, .out = 1,
+        .requests = 20
+    }), 0, "a replay cache with one place takes the pages ahead in turn");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .asked = 5000, .room = 1, .held = 1, .out = 1,
+        .params = 1, .requests = 20
+    }), 0, "a count waits for its place in a replay cache of one");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .asked = 5000, .room = 1, .own = 1, .params = 1,
+        .requests = 20
+    }), 0, "a first page waits for its place behind the caller's own "
+    "request");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 5000, .root = 1, .requests = 4
+    }), 0, "a volume's root lists a page at a time");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .asked = 5000, .root = 1, .requests = 4
+    }), 0, "a volume's root asks for no count");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .counted = 5000, .afp30 = 1, .requests = 21
+    }), 0, "a session of AFP 3.0 lists a page at a time");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 5000, .asked = 5000, .afp30 = 1, .requests = 21
+    }), 0, "a session of AFP 3.0 asks for no count");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 150, .page = 41, .fat = 60, .counted = 150, .requests = 27
+    }), 0, "a page cut short ends the pages ahead, and the listing goes on a "
+    "page at a time from its end");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 100, .page = 41, .fat = 95, .counted = 100, .requests = 28
+    }), 0, "a cut page with a later page past the end starts the listing "
+    "again");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 100, .page = 41, .fat = 95, .twin = 98, .counted = 100,
+        .requests = 28
+    }), 0, "a second name of one object is listed after a cut page");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 100, .page = 41, .fat = 95, .same = 98, .counted = 100,
+        .requests = 28
+    }), 0, "a second object under one name is listed after a cut page");
+    TEST_int(utest_listing_is_whole_in_the_requests_counted(
+    &(struct listing_case) {
+        .entries = 100, .page = 41, .fat = 95, .gone = 30, .counted = 100,
+        .requests = 27
+    }), 0, "a listing whose place the server lost starts again");
+    TEST_int(utest_listing_asks_for_a_count_the_cache_lost(), 0,
+             "a listing after the client's change in its directory asks for "
+             "the count again");
+    TEST_int(utest_overtaken_page_is_not_stored(), 0,
+             "a page asked for ahead that a removal overtook stores no entry");
+    TEST_int(utest_failed_listing_gives_up_its_pages(), 0,
+             "a listing that fails with pages still out gives them up");
+    TEST_int(utest_refused_first_page_waits_for_its_count(), 0,
+             "a refused first page waits for the count asked behind it");
     TEST_int(utest_open_answered_param_error_fails_with_eio(), 0,
              "an open the server answers with kFPParamErr fails with EIO");
     TEST_int(utest_forkless_close_unlists_it(0), 0,
