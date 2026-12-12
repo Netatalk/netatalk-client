@@ -605,6 +605,8 @@ static int answer(struct afp_fake_server *fake, int fd,
             fake->set_uid = ntohl(id);
             memcpy(&id, payload + length - 12, sizeof(id));
             fake->set_gid = ntohl(id);
+            memcpy(&id, payload + length - 8, sizeof(id));
+            fake->set_mode = ntohl(id);
         } else if ((bitmap & (kFPOwnerIDBit | kFPGroupIDBit)) && length >= 14) {
             memcpy(&id, payload + length - 4, sizeof(id));
 
@@ -647,6 +649,9 @@ static int answer(struct afp_fake_server *fake, int fd,
     } else if (fake->refuse_unlock && payload[0] == afpByteRangeLockExt
                && length >= 2 && (payload[1] & ByteRangeLock_Unlock)) {
         result = kFPRangeNotLocked;
+    } else if (payload[0] == afpOpenFork && fake->opens_missing > 0) {
+        fake->opens_missing--;
+        result = kFPObjectNotFound;
     } else if (fake->read_only && refused_read_only(payload[0], access)) {
         result = kFPVolLocked;
     } else if (payload[0] == afpCreateFile && fake->name_taken && length >= 2
@@ -682,6 +687,7 @@ static int answer(struct afp_fake_server *fake, int fd,
         uint32_t cnid = named_cnid(fake, payload, length);
         const uint16_t cnid_bit = fake->params_cnid ? kFPNodeIDBit : 0;
         uint32_t directory;
+        uint32_t cut_len;
         const uint32_t data_length = is_empty ? 0 : file_length(fake);
         const uint32_t resource_length = is_empty ? 0 : fake->resource_length;
         const uint32_t data_length32 = htonl(data_length);
@@ -691,6 +697,10 @@ static int answer(struct afp_fake_server *fake, int fd,
 
         if (fake->params_mode) {
             mode = fake->params_mode;
+        }
+
+        if (fake->echo_ids && (fake->set_bitmaps & kFPUnixPrivsBit)) {
+            mode = (mode & ~07777U) | (fake->set_mode & 07777U);
         }
 
         if (fake->echo_ids
@@ -767,6 +777,8 @@ static int answer(struct afp_fake_server *fake, int fd,
             body_len += sizeof(cnid);
         }
 
+        cut_len = body_len;
+
         if (bitmap & kFPDataForkLenBit) {
             memcpy(data + body_len, &data_length32, sizeof(data_length32));
             body_len += sizeof(data_length32);
@@ -792,6 +804,11 @@ static int answer(struct afp_fake_server *fake, int fd,
         if (bitmap & kFPUnixPrivsBit) {
             memcpy(data + body_len, privs, sizeof(privs));
             body_len += sizeof(privs);
+        }
+
+        /* The reply names more parameters than it carries. */
+        if (fake->params_answers == fake->params_cut) {
+            body_len = cut_len;
         }
     } else if ((payload[0] == afpEnumerateExt2
                 || payload[0] == afpEnumerateExt) && fake->listing_entries
@@ -1152,6 +1169,13 @@ static int answer(struct afp_fake_server *fake, int fd,
                           token_len) != 0) {
             result = kFPMiscErr;
         }
+    }
+
+    /* afpd's copy refuses a name that a refused delete left taken. */
+    if (payload[0] == afpCopyFile && result == kFPNoErr && fake->name_kept) {
+        result = kFPObjectExists;
+    } else if (payload[0] == afpDelete) {
+        fake->name_kept = result != kFPNoErr;
     }
 
     memset(&header, 0, sizeof(header));

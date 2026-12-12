@@ -19,6 +19,7 @@
  * Southbound: the DSI layer.
  */
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -225,6 +226,61 @@ int afp_openfork_reply(struct afp_server *server,
 }
 
 /*!
+ * @brief Build an FPOpenFork request
+ *
+ * @param[in]  volume      volume of the file
+ * @param[in]  forktype    1 for the resource fork, 0 for the data fork
+ * @param[in]  dirid       directory of the file
+ * @param[in]  accessmode  AFP_OPENFORK_ALLOWREAD, AFP_OPENFORK_ALLOWWRITE
+ *                         and AFP_OPENFORK_DENYWRITE bits
+ * @param[in]  bitmap      file parameters the reply carries
+ * @param[in]  filename    AFP name of the file in dirid
+ * @param[out] len         receives the request's length
+ * @returns the request, which the caller frees, or NULL when it cannot be
+ *          allocated
+ */
+static char *openfork_request(struct afp_volume *volume,
+                              unsigned char forktype, unsigned int dirid,
+                              unsigned short accessmode,
+                              unsigned short bitmap, const char *filename,
+                              unsigned int *len)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t forktype;
+        uint16_t volid;
+        uint32_t dirid;
+        uint16_t bitmap;
+        uint16_t accessmode;
+    }  __attribute__((__packed__)) * afp_openfork_request;
+    char *msg;
+    char *pathptr;
+    struct dsi_header hdr;
+    *len = (unsigned int)(sizeof(*afp_openfork_request)
+                          + sizeof_path_header(volume) + strlen(filename));
+
+    if ((msg = malloc(*len)) == NULL) {
+        return NULL;
+    }
+
+    pathptr = msg + sizeof(*afp_openfork_request);
+    afp_openfork_request = (void *) msg;
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
+    memcpy(&afp_openfork_request->dsi_header, &hdr, sizeof(struct dsi_header));
+    afp_openfork_request->command = afpOpenFork;
+    afp_openfork_request->forktype = forktype ? AFP_FORKTYPE_RESOURCE :
+                                     AFP_FORKTYPE_DATA;
+    afp_openfork_request->bitmap = htons(bitmap);
+    afp_openfork_request->volid = htons(volume->volid);
+    afp_openfork_request->dirid = htonl(dirid);
+    afp_openfork_request->accessmode = htons(accessmode);
+    copy_path(volume, pathptr, filename, strlen(filename));
+    unixpath_to_afppath(volume, pathptr);
+    return msg;
+}
+
+/*!
  * @brief Open a data or resource fork with FPOpenFork
  *
  * @param[in]     volume      volume of the file
@@ -247,44 +303,56 @@ int afp_openfork(struct afp_volume * volume,
                  char *filename,
                  struct afp_file_info * fp)
 {
-    struct {
-        struct dsi_header dsi_header __attribute__((__packed__));
-        uint8_t command;
-        uint8_t forktype;
-        uint16_t volid;
-        uint32_t dirid;
-        uint16_t bitmap;
-        uint16_t accessmode;
-    }  __attribute__((__packed__)) * afp_openfork_request;
-    char *msg;
-    char *pathptr;
-    struct afp_server * server = volume->server;
-    unsigned int len = sizeof(*afp_openfork_request) +
-                       sizeof_path_header(volume) + strlen(filename);
+    unsigned int len;
+    char *msg = openfork_request(volume, forktype, dirid, accessmode, bitmap,
+                                 filename, &len);
     int ret;
 
-    if ((msg = malloc(len)) == NULL) {
+    if (msg == NULL) {
         return -1;
     }
 
-    pathptr = msg + sizeof(*afp_openfork_request);
-    afp_openfork_request = (void *) msg;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-    memcpy(&afp_openfork_request->dsi_header, &hdr, sizeof(struct dsi_header));
-    afp_openfork_request->command = afpOpenFork;
-    afp_openfork_request->forktype = forktype ? AFP_FORKTYPE_RESOURCE :
-                                     AFP_FORKTYPE_DATA;
-    afp_openfork_request->bitmap = htons(bitmap);
-    afp_openfork_request->volid = htons(volume->volid);
-    afp_openfork_request->dirid = htonl(dirid);
-    afp_openfork_request->accessmode = htons(accessmode);
-    copy_path(volume, pathptr, filename, strlen(filename));
-    unixpath_to_afppath(volume, pathptr);
-    ret = afpc_dsi_send(server, (char *) msg, len, DSI_DEFAULT_TIMEOUT,
+    ret = afpc_dsi_send(volume->server, msg, (int) len, DSI_DEFAULT_TIMEOUT,
                         afpOpenFork, (void *) fp);
     free(msg);
     return ret;
+}
+
+/*!
+ * @brief Open a data or resource fork with FPOpenFork, ahead of the reply
+ *
+ * @param[in]     volume      volume of the file
+ * @param[in]     forktype    1 for the resource fork, 0 for the data fork
+ * @param[in]     dirid       directory of the file
+ * @param[in]     accessmode  AFP_OPENFORK_ALLOWREAD, AFP_OPENFORK_ALLOWWRITE
+ *                            and AFP_OPENFORK_DENYWRITE bits
+ * @param[in]     bitmap      file parameters to read into fp
+ * @param[in]     filename    AFP name of the file in dirid
+ * @param[in,out] request     the request, which afpc_dsi_wait() takes off
+ *                            the queue
+ * @param[in,out] fp          receives the fork number and those parameters
+ *                            with the reply
+ * @returns 0, -ENOMEM, or afpc_dsi_send_async()'s error: -EAGAIN while the
+ *          replay cache has no place for it
+ */
+int afp_openfork_ask(struct afp_volume *volume, unsigned char forktype,
+                     unsigned int dirid, unsigned short accessmode,
+                     unsigned short bitmap, const char *filename,
+                     struct dsi_request *request, struct afp_file_info *fp)
+{
+    unsigned int len;
+    char *msg = openfork_request(volume, forktype, dirid, accessmode, bitmap,
+                                 filename, &len);
+    int rc;
+
+    if (msg == NULL) {
+        return -ENOMEM;
+    }
+
+    rc = afpc_dsi_send_async(volume->server, request, msg, (int) len,
+                             DSI_DEFAULT_TIMEOUT, afpOpenFork, fp, NULL);
+    free(msg);
+    return rc;
 }
 
 int afp_byterangelock(struct afp_volume * volume,

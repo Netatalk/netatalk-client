@@ -72,6 +72,9 @@ void dir_cache_remove(struct afp_volume *volume, unsigned int parent_did,
                       const char *name);
 void dir_cache_made_dir(struct afp_volume *volume, unsigned int parent_did,
                         const char *name, unsigned int did, uint64_t sent);
+void dir_cache_refresh(struct afp_volume *volume, unsigned int parent_did,
+                       const char *name, const struct afp_dirent *e,
+                       uint64_t sent);
 void dir_cache_rename(struct afp_volume *volume, unsigned int from_did,
                       const char *from, unsigned int to_did, const char *to,
                       unsigned int cnid, uint64_t sent);

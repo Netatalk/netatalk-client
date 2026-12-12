@@ -255,6 +255,31 @@ int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
 
 
 /*!
+ * @brief Map the answer of a soft FPCreateFile to an errno
+ *
+ * @param[in] rc  the answer, or the request's failure
+ * @returns 0 for a file the create made, or a positive errno
+ */
+static int ll_createfile_errno(int rc)
+{
+    switch (rc) {
+    /* afpd answers a directory at the name with kFPObjectTypeErr. */
+    case kFPObjectExists:
+    case kFPObjectTypeErr:
+        return EEXIST;
+
+    case kFPDiskFull:
+        return ENOSPC;
+
+    case kFPFileBusy:
+        return EBUSY;
+
+    default:
+        return ll_answer_errno(rc);
+    }
+}
+
+/*!
  * @brief Create a file with a soft FPCreateFile
  *
  * A soft create leaves a file at the name as it is, where a hard create
@@ -269,23 +294,8 @@ int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
 int ll_createfile(struct afp_volume * volume, unsigned int did,
                   char *basename)
 {
-    int rc = afp_createfile(volume, kFPSoftCreate, did, basename);
-
-    switch (rc) {
-    /* afpd answers a directory at the name with kFPObjectTypeErr. */
-    case kFPObjectExists:
-    case kFPObjectTypeErr:
-        return -EEXIST;
-
-    case kFPDiskFull:
-        return -ENOSPC;
-
-    case kFPFileBusy:
-        return -EBUSY;
-
-    default:
-        return -ll_answer_errno(rc);
-    }
+    return -ll_createfile_errno(afp_createfile(volume, kFPSoftCreate, did,
+                                               basename));
 }
 
 /*!
@@ -418,12 +428,111 @@ unsigned char ll_write_access(const struct afp_volume * volume)
 }
 
 /*!
+ * @brief Take an open's answer into the fork's record and the volume's list
+ *
+ * The caller holds the volume's open lock.
+ *
+ * @param[in]     volume   volume of the fork
+ * @param[in,out] fp       the fork's record, which an open that succeeded
+ *                         fills in
+ * @param[in]     bitmap   the parameters the open's reply carries
+ * @param[in]     dsi_ret  the open's result, kFPNoErr for a fork to list
+ * @returns dsi_ret, or kFPMiscErr for a fork whose session has ended since
+ */
+static int take_open(struct afp_volume *volume, struct afp_file_info *fp,
+                     unsigned short bitmap, int dsi_ret)
+{
+    if (dsi_ret != kFPNoErr) {
+        return dsi_ret;
+    }
+
+    if ((bitmap & kFPExtDataForkLenBit)
+            && dir_cache_check_open(volume, fp->did, fp->name, fp->cnid,
+                                    fp->size)) {
+        fp->stale = 1;
+    }
+
+    return add_opened_fork(volume, fp) != 0 ? kFPMiscErr : kFPNoErr;
+}
+
+/*!
+ * @brief Create the file fp names, sending its open with the create where it
+ *        can
+ *
+ * The caller holds no lock of the volume.
+ *
+ * @param[in]     volume   volume of the file
+ * @param[in,out] fp       the fork to open, its access set; an open sent with
+ *                         the create fills it in and lists it
+ * @param[in]     flags    open(2) flags
+ * @param[in]     aflags   the open's access mode
+ * @param[in]     bitmap   the parameters the open's reply carries
+ * @param[out]    created  receives 1 for a file this call made, 0 otherwise
+ * @param[out]    dsi_ret  receives the open's result, or -EAGAIN for an open
+ *                         still to send
+ * @returns 0 for a file made or, without O_EXCL, found, or the positive errno
+ *          that fails the open(2)
+ */
+static int create_fork(struct afp_volume *volume, struct afp_file_info *fp,
+                       int flags, unsigned char aflags, unsigned short bitmap,
+                       int *created, int *dsi_ret)
+{
+    int results[2] = { 0, -EAGAIN };
+    int rc;
+    int failed;
+    /* An open that denies writers follows the create's answer: a fork opened
+     * behind a create left unanswered is one the client never learns of. */
+    int flight = !fp->resource
+                 && volume->server->using_version->av_number >= 30
+                 && !(aflags & AFP_OPENFORK_DENYWRITE);
+
+    if (!flight) {
+        results[0] = afp_createfile(volume, kFPSoftCreate, fp->did,
+                                    fp->basename);
+    } else {
+        pthread_rwlock_rdlock(&volume->open_lock);
+        afp_createfile_open(volume, fp->did, fp->basename, aflags, bitmap,
+                            fp, results);
+    }
+
+    rc = ll_createfile_errno(results[0]);
+    failed = rc != 0 && (rc != EEXIST || (flags & O_EXCL));
+
+    /* A taken name only ends a cached absence, as nothing changed; any
+     * other answer may have put a new object there. */
+    if (rc == EEXIST) {
+        dir_cache_invalidate(volume, fp->did, fp->name, 0);
+    } else {
+        dir_cache_remove(volume, fp->did, fp->name);
+    }
+
+    if (flight) {
+        /* A failed create leaves no fork: close the one its open opened. */
+        if (results[1] == kFPNoErr && failed) {
+            close_fork(volume, fp);
+        } else if (results[1] == kFPObjectNotFound) {
+            /* A server may carry the open out before its create. */
+            results[1] = -EAGAIN;
+        } else {
+            results[1] = take_open(volume, fp, bitmap, results[1]);
+        }
+
+        pthread_rwlock_unlock(&volume->open_lock);
+    }
+
+    *created = rc == 0;
+    *dsi_ret = results[1];
+    return failed ? rc : 0;
+}
+
+/*!
  * @brief Open the data or resource fork that fp names
  *
  * O_CREAT's soft create fails O_EXCL for a name taken; an open the server
  * refuses removes the file it made, but for a deny conflict, which leaves it
- * to the client that holds it open, and one finding no file forgets the
- * name. An open for writing takes the access mode ll_write_access() gives.
+ * to the client that holds it open, and one finding no file, or a folder,
+ * forgets the name. An open for writing takes the access mode
+ * ll_write_access() gives.
  * On a volume that denies a second writer and holds another fork of the
  * file's kind open for writing, whose release may still be on its way, an
  * open for writing that a deny conflict refuses is tried again, as a lock
@@ -441,7 +550,7 @@ int ll_open(struct afp_volume * volume,
             struct afp_file_info *fp)
 {
     int ret;
-    int dsi_ret;
+    int dsi_ret = -EAGAIN;
     int rc;
     int created = 0;
     unsigned int resource = fp->resource;
@@ -469,22 +578,30 @@ int ll_open(struct afp_volume * volume,
         goto error;
     }
 
+    /* The open reports the data fork's length, which bounds a flush's wait,
+     * and the node ID that server copies, windows and writes behind go by. */
+    if (!resource && afp_server_reports_fork_length(volume->server)) {
+        bitmap = kFPExtDataForkLenBit;
+    }
+
+    if (!resource && (afp_server_copies_files(volume->server)
+                      || volume->readahead >= 1 || volume->writebehind >= 1)) {
+        bitmap |= kFPNodeIDBit;
+    }
+
+    /* add_opened_fork() counts a writable fork as it lists it. */
+    fp->sync = (flags & O_SYNC) != 0;
+    fp->writable = (aflags & AFP_OPENFORK_ALLOWWRITE) ? 1 : 0;
+    fp->fork_access = aflags;
+    fp->dirty = 0;
+
     /* O_NONBLOCK, O_ASYNC, O_APPEND and O_NOATIME need nothing of the open:
      * each write says whether it appends, and AFP keeps no access time. */
     if (flags & O_CREAT) {
-        rc = ll_createfile(volume, fp->did, fp->basename);
-        created = rc == 0;
+        ret = create_fork(volume, fp, flags, aflags, bitmap, &created,
+                          &dsi_ret);
 
-        /* A taken name only ends a cached absence, as nothing changed; any
-         * other answer may have put a new object there. */
-        if (rc == -EEXIST) {
-            dir_cache_invalidate(volume, fp->did, fp->name, 0);
-        } else {
-            dir_cache_remove(volume, fp->did, fp->name);
-        }
-
-        if (rc != 0 && (rc != -EEXIST || (flags & O_EXCL))) {
-            ret = -rc;
+        if (ret != 0) {
             goto error;
         }
     }
@@ -515,22 +632,6 @@ int ll_open(struct afp_volume * volume,
         }
     }
 
-    fp->sync = (flags & O_SYNC) != 0;
-    fp->writable = (aflags & AFP_OPENFORK_ALLOWWRITE) ? 1 : 0;
-    fp->fork_access = aflags;
-    fp->dirty = 0;
-
-    /* The open reports the data fork's length, which bounds a flush's wait,
-     * and the node ID that server copies, windows and writes behind go by. */
-    if (!resource && afp_server_reports_fork_length(volume->server)) {
-        bitmap = kFPExtDataForkLenBit;
-    }
-
-    if (!resource && (afp_server_copies_files(volume->server)
-                      || volume->readahead >= 1 || volume->writebehind >= 1)) {
-        bitmap |= kFPNodeIDBit;
-    }
-
     /* The kernel sends a file's release after its close(2) returns, so an
      * open for writing on a mount that denies a second writer can meet the
      * deny-write mode of the mount's own writer of the file, listed until
@@ -544,25 +645,15 @@ int ll_open(struct afp_volume * volume,
     for (int tries = 0; tries < open_tries; tries++) {
         if (tries > 0) {
             nanosleep(&retry, NULL);
+        } else if (dsi_ret != -EAGAIN) {
+            /* The open went with the create. */
+            break;
         }
 
         pthread_rwlock_rdlock(&volume->open_lock);
-        dsi_ret = afp_openfork(volume, resource ? 1 : 0, fp->did, aflags,
-                               bitmap, fp->basename, fp);
-
-        if (dsi_ret == kFPNoErr) {
-            if ((bitmap & kFPExtDataForkLenBit)
-                    && dir_cache_check_open(volume, fp->did, fp->name,
-                                            fp->cnid, fp->size)) {
-                fp->stale = 1;
-            }
-
-            /* The fork's session has ended since the open. */
-            if (add_opened_fork(volume, fp) != 0) {
-                dsi_ret = kFPMiscErr;
-            }
-        }
-
+        dsi_ret = take_open(volume, fp, bitmap,
+                            afp_openfork(volume, resource ? 1 : 0, fp->did,
+                                         aflags, bitmap, fp->basename, fp));
         pthread_rwlock_unlock(&volume->open_lock);
 
         if (dsi_ret != kFPDenyConflict) {
@@ -571,11 +662,6 @@ int ll_open(struct afp_volume * volume,
     }
 
     ret = ll_openfork_errno(dsi_ret);
-
-    /* The server may still open the fork, so its file stays. */
-    if (ret == ETIMEDOUT) {
-        created = 0;
-    }
 
     if (ret) {
         goto error;
@@ -601,12 +687,16 @@ int ll_open(struct afp_volume * volume,
     fp->created = created != 0;
     return 0;
 error:
+    /* The server may still open an unanswered fork, and a deny conflict
+     * leaves the file to the client that holds it open: the file stays. */
+    fp->created = created && (ret == ETIMEDOUT || ret == EBUSY);
 
-    if (created && ret != EBUSY) {
-        afp_delete(volume, fp->did, fp->basename);
+    if (ret == ENOENT || ret == EISDIR) {
+        /* No file holds the name, or a folder does: the record goes, and
+         * FPDelete would remove what another client put there. */
         dir_cache_remove(volume, fp->did, fp->name);
-    } else if (ret == ENOENT || ret == EISDIR) {
-        /* No file holds the name, or a folder does: the record goes. */
+    } else if (created && !fp->created) {
+        afp_delete(volume, fp->did, fp->basename);
         dir_cache_remove(volume, fp->did, fp->name);
     }
 
@@ -943,6 +1033,28 @@ int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
     }
 
     return (int) n;
+}
+
+/*!
+ * @brief Set an object's privileges and read its record back, together
+ *
+ * @param[in]  volume    volume of the object
+ * @param[in]  did       its directory
+ * @param[in]  afp_name  its AFP name in did
+ * @param[in]  privs     the privileges, in unixprivs
+ * @param[out] e         receives the record read
+ * @returns the set's AFP result, as afp_setfiledirparms_read() gives it
+ */
+int ll_set_privs_read(struct afp_volume *volume, unsigned int did,
+                      const char *afp_name, const struct afp_dirent *privs,
+                      struct afp_dirent *e)
+{
+    unsigned int filebitmap, dirbitmap;
+    int results[2];
+    ll_entry_bitmaps(volume, &filebitmap, &dirbitmap);
+    afp_setfiledirparms_read(volume, did, afp_name, kFPUnixPrivsBit, privs,
+                             filebitmap, dirbitmap, e, results);
+    return results[0];
 }
 
 /*!
