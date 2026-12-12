@@ -40,7 +40,6 @@
 #include "uam_registry.h"
 
 #define AFPC_AFP_ERROR_BASE (-5000)
-#define AFPC_DEFAULT_RAW_TIMEOUT 20
 
 struct afpc_transport {
     struct afp_server *server;
@@ -158,6 +157,15 @@ static int copy_option(char *destination, size_t capacity, const char *source)
     return 0;
 }
 
+/*!
+ * @brief Connect to a server and log in, as a transport
+ *
+ * @param[in]  options    the server and login; a port of 0 or less, or a UAM
+ *                        mask of 0, takes the default
+ * @param[out] transport  receives the transport; afpc_transport_close() ends it
+ * @returns 0, -EINVAL, -ENAMETOOLONG for an option too long, -ENOMEM, -EIO,
+ *          or the connect's negative errno
+ */
 int afpc_transport_connect(const struct afpc_transport_options *options,
                            struct afpc_transport **transport)
 {
@@ -217,7 +225,7 @@ int afpc_transport_connect(const struct afpc_transport_options *options,
     result = calloc(1, sizeof(*result));
 
     if (!result) {
-        afp_server_logout(server, 1);
+        afp_server_logout(server);
         return -ENOMEM;
     }
 
@@ -226,6 +234,15 @@ int afpc_transport_connect(const struct afpc_transport_options *options,
     return 0;
 }
 
+/*!
+ * @brief Log a transport's session out and free the transport
+ *
+ * The logout goes without a wait; on a live connection the close returns
+ * once the server ends the logged-out session, or at the expiry.
+ *
+ * @param[in,out] transport  the transport, which is set to NULL; NULL, or a
+ *                           NULL transport, is left as it is
+ */
 void afpc_transport_close(struct afpc_transport **transport)
 {
     struct afpc_transport *current;
@@ -238,7 +255,7 @@ void afpc_transport_close(struct afpc_transport **transport)
     *transport = NULL;
 
     if (current->server) {
-        afp_server_logout(current->server, 1);
+        afp_server_logout(current->server);
     }
 
     free(current);
@@ -299,6 +316,13 @@ unsigned int afpc_transport_attention_quantum(
            ? transport->server->attention_quantum : 0;
 }
 
+/*!
+ * @brief Read the server's time and volumes again with FPGetSrvrParms
+ *
+ * @param[in,out] transport  the transport, whose server receives them
+ * @returns 0, its AFP result, -1 for a short reply or no memory, -EINVAL, -EIO
+ *          when it never left or its connection ended, -ETIMEDOUT at an expiry
+ */
 int afpc_transport_get_server_parameters(struct afpc_transport *transport)
 {
     int result;
@@ -308,6 +332,11 @@ int afpc_transport_get_server_parameters(struct afpc_transport *transport)
     }
 
     result = afp_getsrvrparms(transport->server);
+
+    if (result == AFP_NEVER_LEFT) {
+        return -EIO;
+    }
+
     return result > 0 ? -result : result;
 }
 
@@ -366,44 +395,43 @@ static size_t raw_read_size(const void *payload, size_t payload_len,
 }
 
 /*!
- * @brief Turn a raw command's timeout into the send's wait
+ * @brief Turn a raw command's timeout into its slot's wait
  *
- * A negative timeout has no limit, DSI_DEFAULT_TIMEOUT's value included,
- * which the send would otherwise take for the server's default.
- *
- * @param[in] timeout  seconds to wait, 0 for AFPC_DEFAULT_RAW_TIMEOUT, below
- *                     0 for no limit
- * @returns the wait afpc_dsi_send_with_reply() takes
+ * @param[in] timeout  seconds, 0 for DSI_REPLY_WAIT, below 0 for no limit
+ * @returns the wait in seconds, 65535 at most, or DSI_NO_LIMIT
  */
-static int raw_wait(int timeout)
+static unsigned short raw_slot_wait(int timeout)
 {
-    if (timeout < 0) {
-        return DSI_BLOCK_TIMEOUT;
+    if (timeout == 0) {
+        return DSI_REPLY_WAIT;
     }
 
-    return timeout > 0 ? timeout : AFPC_DEFAULT_RAW_TIMEOUT;
+    if (timeout < 0) {
+        return DSI_NO_LIMIT;
+    }
+
+    return timeout < USHRT_MAX ? (unsigned short) timeout : USHRT_MAX;
 }
 
 /*!
  * @brief Send an AFP command the caller built and take its reply
  *
- * A read's reply lands in a buffer of up to a quantum, or of reply_capacity
- * when that is larger. Any other reply's payload fills reply up to
- * reply_capacity.
+ * No timer waits for the reply: an expiry ends the connection. A read's
+ * reply lands in a buffer of up to a quantum, or of reply_capacity if larger.
  *
  * @param[in]  transport       the transport
  * @param[in]  payload         the AFP request, command byte first
  * @param[in]  payload_len     bytes of payload
- * @param[in]  dsi_command     DSI command to frame it in
+ * @param[in]  dsi_command     DSI_DSICommand or DSI_DSIWrite, to frame it in
  * @param[in]  data_offset     the DSI header's data offset, for a write
- * @param[in]  timeout         seconds to wait, 0 for
- *                             AFPC_DEFAULT_RAW_TIMEOUT, below 0 for no limit
+ * @param[in]  timeout         seconds it may lead its connection with no reply
+ *                             or write: 0 for DSI_REPLY_WAIT, below 0 for none
  * @param[out] afp_result      the server's AFP result, or NULL
  * @param[out] reply           receives the reply's payload
  * @param[in]  reply_capacity  capacity of reply
  * @param[out] reply_len       bytes of reply filled, or NULL
- * @returns 0 when the server answered, whatever its AFP result, -EIO when
- *          the session fails, or another negative errno
+ * @returns 0 for any AFP result, -ETIMEDOUT after an expiry, -EIO when the
+ *          session fails or cannot send, or another negative errno
  */
 int afpc_transport_raw_command(struct afpc_transport *transport,
                                const void *payload, size_t payload_len,
@@ -414,6 +442,8 @@ int afpc_transport_raw_command(struct afpc_transport *transport,
 {
     struct raw_reply_context raw_context;
     struct afp_rx_buffer read_buffer;
+    struct dsi_outgoing out;
+    struct dsi_call call;
     struct dsi_header *header;
     unsigned char subcommand;
     size_t requested;
@@ -431,6 +461,7 @@ int afpc_transport_raw_command(struct afpc_transport *transport,
     }
 
     if (!transport || !transport->server || !payload || payload_len == 0
+            || (dsi_command != DSI_DSICommand && dsi_command != DSI_DSIWrite)
             || (reply_capacity > 0 && !reply)
             || payload_len > (size_t)INT_MAX - sizeof(*header)) {
         return -EINVAL;
@@ -450,6 +481,12 @@ int afpc_transport_raw_command(struct afpc_transport *transport,
     memset(&raw_context, 0, sizeof(raw_context));
     raw_context.data = reply;
     raw_context.capacity = reply_capacity;
+    memset(&read_buffer, 0, sizeof(read_buffer));
+    memset(&out, 0, sizeof(out));
+    out.head = message;
+    out.head_len = sizeof(*header) + payload_len;
+    out.command = subcommand;
+    out.wait = raw_slot_wait(timeout);
 
     if (subcommand == afpRead || subcommand == afpReadExt) {
         requested = raw_read_size(payload, payload_len, subcommand);
@@ -481,30 +518,37 @@ int afpc_transport_raw_command(struct afpc_transport *transport,
             }
         }
 
-        memset(&read_buffer, 0, sizeof(read_buffer));
         read_buffer.data = read_storage ? read_storage : reply;
         read_buffer.maxsize = (unsigned int)read_capacity;
-        result = afpc_dsi_send_with_reply(
-                     transport->server, message,
-                     (int)(sizeof(*header) + payload_len),
-                     raw_wait(timeout),
-                     subcommand, &read_buffer, NULL, &read_buffer);
+        out.other = &read_buffer;
+        out.stream_buffer = &read_buffer;
+    } else {
+        out.other = &raw_context;
+        out.reply_handler = raw_reply;
+    }
+
+    result = afpc_dsi_call_send(transport->server, &call, &out);
+
+    if (result == 0) {
+        result = afpc_dsi_call_wait(transport->server, &call);
+    }
+
+    if (out.stream_buffer) {
         raw_context.size = read_buffer.size < reply_capacity
                            ? read_buffer.size : reply_capacity;
 
         if (read_storage && raw_context.size > 0) {
             memcpy(reply, read_storage, raw_context.size);
         }
-    } else {
-        result = afpc_dsi_send_with_reply(
-                     transport->server, message,
-                     (int)(sizeof(*header) + payload_len),
-                     raw_wait(timeout),
-                     subcommand, &raw_context, raw_reply, NULL);
     }
 
     free(read_storage);
     free(message);
+
+    /* A command that never left fails as a session that cannot send. */
+    if (result == AFP_NEVER_LEFT) {
+        result = -EIO;
+    }
 
     if (afp_result) {
         *afp_result = result;

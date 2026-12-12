@@ -2297,11 +2297,14 @@ sub status_changes {
 # the daemons' warning lines of a run, counted by kind; no line is copied
 my @LOG_KINDS = (
                  [qr/Timed out waiting \d+ second\(s\) for request/, 'requests timed out'],
+                 [qr/unanswered for \d+ s; the/,                     'requests timed out'],
+                 [qr/did not end in \d+ s; the/,                     'logged-out sessions that did not end'],
                  [qr/Giving up the \d+ request\(s\) sent after/,     'requests given up behind one that timed out'],
                  [qr/No room in the server's replay cache/,          'requests that found no room in the replay cache'],
                  [qr/Continued the session on/,                      'sessions continued after a reconnect'],
                  [qr/New session on/,                                'new sessions, whose open files fail'],
                  [qr/Could not reconnect|Refusing to re(connect|sume)/, 'reconnects that failed'],
+                 [qr/Not reconnecting to/,                              'reconnects that failed'],
                  [qr/Got a shutdown notice/,                            'shutdown notices from the server'],
                  [qr/Lost \d+ bytes written/,                           'files that lost written bytes'],
 );
@@ -3112,7 +3115,8 @@ sub compare {
 # ---- the trace programs ----
 
 # the library's calls that wait for a reply
-my @WAIT_CALLS = qw(afpc_dsi_send afpc_dsi_send_with_reply afpc_dsi_send_data afpc_dsi_wait afpc_dsi_wait_all);
+my @WAIT_CALLS = qw(afpc_dsi_send afpc_dsi_send_with_reply afpc_dsi_send_data afpc_dsi_call_send afpc_dsi_call_wait
+  afpc_dsi_wait afpc_dsi_wait_all);
 
 # the calls a trace records: function, record word, and the arguments, from 0,
 # of the open file, offset and size; ml_open writes the file through its own
@@ -3136,8 +3140,8 @@ my @SEND_CALLS = (
 );
 
 # what a library is taken to export when its symbols were not listed
-my @MAIN_CALLS = qw(afpc_dsi_send afpc_dsi_send_with_reply afpc_dsi_send_data afp_read afp_readext afp_write
-  afp_writeext);
+my @MAIN_CALLS = qw(afpc_dsi_send afpc_dsi_send_with_reply afpc_dsi_send_data afpc_dsi_call_send afpc_dsi_call_wait
+  afp_read afp_readext afp_write afp_writeext);
 
 my $BT_OPERATIONS = <<'EOF';
 /*

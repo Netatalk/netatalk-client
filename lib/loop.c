@@ -11,7 +11,7 @@
 
 /*!
  * @file
- * @brief The event loop: the servers' and clients' descriptors and signals
+ * @brief The event loop: descriptors, signals, connection expiries and tickles
  *
  * The event loop of libafpclient, one thread beside the DSI layer.
  * Lane: DSI.
@@ -38,12 +38,16 @@
 #define SIGNAL_TO_USE SIGUSR2
 /* Define DEBUG_AFP_LOOP explicitly for verbose pselect/event-loop tracing. */
 
-static unsigned char exit_program = 0;
+/* 1 while the exit's hook runs, 2 to end the loop; a signal handler sets 2 */
+static int exit_program = 0;
 
 static pthread_t ending_thread;
 static int ending_thread_valid = 0;
+/* Read only once an acquire load of main_thread_valid gives 1 */
 static pthread_t main_thread;
 static int main_thread_valid = 0;
+/* Set at the loop's one exit, before it ends the connections */
+static int loop_ended = 0;
 
 static int loop_started = 0;
 static pthread_cond_t loop_started_condition = PTHREAD_COND_INITIALIZER;
@@ -59,7 +63,7 @@ static pthread_mutex_t loop_started_mutex = PTHREAD_MUTEX_INITIALIZER;
  */
 void trigger_exit(void)
 {
-    unsigned char idle = 0;
+    int idle = 0;
     __atomic_compare_exchange_n(&exit_program, &idle, 1, 0, __ATOMIC_ACQ_REL,
                                 __ATOMIC_ACQUIRE);
 }
@@ -67,7 +71,8 @@ void trigger_exit(void)
 /*!
  * @brief Note a signal the loop catches
  *
- * SIGINT and SIGTERM end the loop; the wake-up only interrupts its wait.
+ * SIGINT and SIGTERM end the loop and wake its thread, even from that thread,
+ * which signal_main_thread() skips. The wake-up only interrupts the wait.
  *
  * @param[in] signum  the signal
  */
@@ -76,7 +81,13 @@ void termination_handler(int signum)
     switch (signum) {
     case SIGINT:
     case SIGTERM:
-        exit_program = 2;
+        __atomic_store_n(&exit_program, 2, __ATOMIC_RELEASE);
+
+        if (__atomic_load_n(&main_thread_valid, __ATOMIC_ACQUIRE)) {
+            pthread_kill(__atomic_load_n(&main_thread, __ATOMIC_RELAXED),
+                         SIGNAL_TO_USE);
+        }
+
         break;
 
     default:
@@ -181,10 +192,22 @@ static int rm_invalid_fds(void)
     return removed;
 }
 
+/*!
+ * @brief Wake the loop's thread, unless the caller is that thread
+ */
 void signal_main_thread(void)
 {
+    pthread_t loop;
+    int ret;
+
+    if (!__atomic_load_n(&main_thread_valid, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    loop = __atomic_load_n(&main_thread, __ATOMIC_RELAXED);
+
     /* Don't signal if we're already in the main thread - we're already awake! */
-    if (main_thread_valid && pthread_equal(pthread_self(), main_thread)) {
+    if (pthread_equal(pthread_self(), loop)) {
 #ifdef DEBUG_AFP_LOOP
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "signal_main_thread: already in main thread, skipping signal");
@@ -196,19 +219,23 @@ void signal_main_thread(void)
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "signal_main_thread: sending signal to main thread");
 #endif
-
-    if (main_thread_valid) {
-        int ret = pthread_kill(main_thread, SIGNAL_TO_USE);
+    ret = pthread_kill(loop, SIGNAL_TO_USE);
 #ifdef DEBUG_AFP_LOOP
-        log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "signal_main_thread: pthread_kill returned %d", ret);
+    log_for_client(NULL, AFPFSD, LOG_DEBUG,
+                   "signal_main_thread: pthread_kill returned %d", ret);
 #else
-        (void) ret;
+    (void) ret;
 #endif
-    }
 }
 
 static int ending = 0;
+
+/*!
+ * @brief Run the front end's exit hook once, then end the loop
+ *
+ * @param[in] ignore  unused
+ * @returns NULL
+ */
 void *just_end_it_now(void *ignore _U_)
 {
     if (ending) {
@@ -221,7 +248,7 @@ void *just_end_it_now(void *ignore _U_)
         libafpclient->forced_ending_hook();
     }
 
-    exit_program = 2;
+    __atomic_store_n(&exit_program, 2, __ATOMIC_RELEASE);
     signal_main_thread();
     return NULL;
 }
@@ -230,7 +257,7 @@ void *just_end_it_now(void *ignore _U_)
 static unsigned char firsttime = 0;
 
 /*!
- * @brief Start the thread that ends the program, once
+ * @brief Start the thread that runs the exit's hook, once
  */
 static void start_ending_thread(void)
 {
@@ -240,7 +267,26 @@ static void start_ending_thread(void)
 
     if (pthread_create(&ending_thread, NULL, just_end_it_now, NULL) == 0) {
         ending_thread_valid = 1;
+        return;
     }
+
+    log_for_client(NULL, AFPFSD, LOG_ERR,
+                   "The exit could not start its thread; the loop ends without it");
+    __atomic_store_n(&exit_program, 2, __ATOMIC_RELEASE);
+}
+
+/*!
+ * @brief Read the loop's exit state, starting the exit's thread at 1
+ *
+ * @returns 0 to run on, 1 while the exit's hook runs, 2 to end the loop
+ */
+static int exit_state(void)
+{
+    if (__atomic_load_n(&exit_program, __ATOMIC_ACQUIRE) == 1) {
+        start_ending_thread();
+    }
+
+    return __atomic_load_n(&exit_program, __ATOMIC_ACQUIRE);
 }
 
 void add_fd_and_signal(int fd)
@@ -295,7 +341,8 @@ void loop_close_descriptor(struct afp_server *s, int fd)
     rm_fd_and_signal(fd);
     afpc_dsi_end_sends(s, fd);
 
-    if (!main_thread_valid || fd >= FD_SETSIZE) {
+    if (!__atomic_load_n(&main_thread_valid, __ATOMIC_ACQUIRE)
+            || fd >= FD_SETSIZE) {
         close(fd);
         return;
     }
@@ -310,17 +357,20 @@ void loop_close_descriptor(struct afp_server *s, int fd)
 /*!
  * @brief End a server's connection of a generation, from any thread
  *
- * A newer connection keeps its descriptor and state. Waiting requests of this
- * or an older one fail with EIO even with no descriptor: nothing answers them.
+ * Waiting requests of that generation or an older one fail with the error; a
+ * newer connection keeps its descriptor and state. Nests no lock, keeps errno.
  *
  * @param[in,out] s           the server
  * @param[in]     generation  the connection's generation
+ * @param[in]     error       -EIO, or ETIMEDOUT at the expiry
+ * @returns 1, or 0 when that generation had ended already
  */
-static void disconnect_generation(struct afp_server *s,
-                                  unsigned int generation)
+int loop_end_generation(struct afp_server *s, unsigned int generation,
+                        int error)
 {
     int saved_errno = errno;
     int fd = -1;
+    int ended = afpc_dsi_end_ring(s, generation, error);
     afp_lock_server_list();
 
     if (afp_server_connection_generation(s) == generation) {
@@ -333,7 +383,6 @@ static void disconnect_generation(struct afp_server *s,
         loop_close_descriptor(s, fd);
     }
 
-    afpc_dsi_fail_request_queue(s, -EIO, generation);
     /* The connection of that generation ends disconnected; a removal, or
      * the next connection, keeps its own state. */
     afp_lock_server_list();
@@ -347,6 +396,7 @@ static void disconnect_generation(struct afp_server *s,
 
     afp_unlock_server_list();
     errno = saved_errno;
+    return ended;
 }
 
 /*!
@@ -356,79 +406,277 @@ static void disconnect_generation(struct afp_server *s,
  */
 void loop_disconnect(struct afp_server *s)
 {
-    disconnect_generation(s, afp_server_connection_generation(s));
+    loop_end_generation(s, afp_server_connection_generation(s), -EIO);
 }
 
 /*!
- * @brief Receive from the first listed server whose descriptor is ready
+ * @brief Whether the loop has reached its exit
+ *
+ * From then on no request leaves, and the exit ends every connection.
+ *
+ * @returns 1 once the loop has ended, 0 before
+ */
+int loop_has_ended(void)
+{
+    return __atomic_load_n(&loop_ended, __ATOMIC_ACQUIRE);
+}
+
+/*!
+ * @brief Whether the loop runs on a thread other than the caller's
+ *
+ * Only the loop reads a connection's end: its own thread must not wait for one.
+ *
+ * @returns 1, or 0 on the loop's thread or with no loop running
+ */
+int loop_runs_elsewhere(void)
+{
+    return __atomic_load_n(&main_thread_valid, __ATOMIC_ACQUIRE)
+           && !pthread_equal(pthread_self(),
+                             __atomic_load_n(&main_thread, __ATOMIC_RELAXED));
+}
+
+/*!
+ * @brief Receive from every listed server whose descriptor is ready
  *
  * A server whose stream ends is disconnected and stays listed, so a later
  * request can reconnect it.
  *
- * @param[in]  set   the ready descriptors
- * @param[out] onfd  receives the address of the served server's descriptor
- * @returns 1 when a server was served, 0 when none was ready or its stream
- *          ended
+ * @param[in,out] set  the ready descriptors
  */
-static int process_server_fds(fd_set *set, int **onfd)
+static void process_server_fds(fd_set *set)
 {
     struct afp_server * s;
-    int ret;
-    /* Hold the server list lock while searching to prevent use-after-free.
-     * A connection thread could call afp_server_remove() (freeing the server)
-     * between our finding the server and calling afpc_dsi_recv() on it. */
-    afp_lock_server_list();
-    s  = get_server_base();
 
-    for (; s; s = s->next) {
-        if (s->next == s) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING, "Danger, recursive loop");
-        }
+    while (1) {
+        /* The lock keeps afp_server_remove() on a connection thread from
+         * freeing a server during the search. */
+        afp_lock_server_list();
+        s  = get_server_base();
 
-        /* Skip disconnected/suspended servers.
-         * CONNECTING servers need DSI processing during handshake. */
-        if (s->connect_state != SERVER_STATE_CONNECTED &&
-                s->connect_state != SERVER_STATE_CONNECTING) {
-            continue;
-        }
-
-        int fd = __atomic_load_n(&s->fd, __ATOMIC_ACQUIRE);
-
-        if (fd >= 0 && FD_ISSET(fd, set)) {
-            /* Take a reference before releasing the lock so the server
-             * cannot be freed while we call afpc_dsi_recv(). */
-            afp_server_hold(s);
-            afp_unlock_server_list();
-            ret = afpc_dsi_recv(s);
-            *onfd = &s->fd;
-
-            if (ret == -1) {
-                /* Server disconnected or error occurred */
-                log_for_client(NULL, AFPFSD, LOG_INFO,
-                               "Server fd=%d disconnected, cleaning up",
-                               s->fd);
-                /* A connect may already have made the next connection. */
-                disconnect_generation(s, s->rx_generation);
-                afp_server_release(s);
-                /* Return 0 (not -1) to continue the main loop instead of exiting.
-                 * The server is now disconnected and can be reconnected later if needed.
-                 * Returning -1 here would cause the entire daemon to exit, breaking FUSE. */
-                return 0;
+        for (; s; s = s->next) {
+            if (s->next == s) {
+                log_for_client(NULL, AFPFSD, LOG_WARNING,
+                               "Danger, recursive loop");
             }
 
-            afp_server_release(s);
-            return 1;
+            /* Skip disconnected/suspended servers.
+             * CONNECTING servers need DSI processing during handshake. */
+            if (s->connect_state != SERVER_STATE_CONNECTED &&
+                    s->connect_state != SERVER_STATE_CONNECTING) {
+                continue;
+            }
+
+            int fd = __atomic_load_n(&s->fd, __ATOMIC_ACQUIRE);
+
+            if (fd >= 0 && FD_ISSET(fd, set)) {
+                /* Take a reference before releasing the lock so the server
+                 * cannot be freed while we call afpc_dsi_recv(). */
+                FD_CLR(fd, set);
+                afp_server_hold(s);
+                break;
+            }
+        }
+
+        afp_unlock_server_list();
+
+        if (!s) {
+            break;
+        }
+
+        if (afpc_dsi_recv(s) == -1) {
+            /* Server disconnected or error occurred */
+            log_for_client(NULL, AFPFSD, LOG_INFO,
+                           "Server fd=%d disconnected, cleaning up",
+                           __atomic_load_n(&s->fd, __ATOMIC_ACQUIRE));
+            /* A connect may already have made the next connection. */
+            loop_end_generation(s, s->rx_generation, -EIO);
+        }
+
+        afp_server_release(s);
+    }
+}
+
+/*!
+ * @brief Put the CONNECTED and CONNECTING servers' descriptors in a set
+ *
+ * @param[out] set  receives the descriptors
+ * @returns one past the highest descriptor, 0 for none
+ */
+static int server_descriptors(fd_set *set)
+{
+    int nfds = 0;
+    FD_ZERO(set);
+    afp_lock_server_list();
+
+    for (struct afp_server *s = get_server_base(); s; s = s->next) {
+        int fd = __atomic_load_n(&s->fd, __ATOMIC_ACQUIRE);
+
+        if ((s->connect_state == SERVER_STATE_CONNECTED
+                || s->connect_state == SERVER_STATE_CONNECTING)
+                && fd >= 0 && fd < FD_SETSIZE) {
+            FD_SET(fd, set);
+            nfds = max(nfds, fd + 1);
         }
     }
 
     afp_unlock_server_list();
-    return 0;
+    return nfds;
 }
 
-static void deal_with_server_signals(void)
+/*!
+ * @brief Give a CLOCK_MONOTONIC time in nanoseconds
+ *
+ * @param[in] t  the time
+ * @returns its nanoseconds
+ */
+static int64_t nanoseconds(const struct timespec *t)
 {
-    if (exit_program == 1) {
-        start_ending_thread();
+    return (int64_t) t->tv_sec * 1000000000 + t->tv_nsec;
+}
+
+/*!
+ * @brief Act on a connection's passed deadline, under the server-list lock
+ *
+ * The DSI layer logs the give-up or the end, as it names the request.
+ *
+ * @param[in,out] s      the server
+ * @param[in]     state  its connection state, read under the lock
+ * @param[in,out] w      its watch, read again after a give-up
+ * @returns 1 when it let the server-list lock go, 0 while it holds it
+ */
+static int expire(struct afp_server *s, int state, struct dsi_watch *w)
+{
+    if (state == SERVER_STATE_CONNECTING && w->called) {
+        if (afpc_dsi_give_up_head(s, w->generation, w->turn)) {
+            afpc_dsi_watch(s, w);
+        }
+
+        return 0;
+    }
+
+    afp_server_hold(s);
+    afp_unlock_server_list();
+    loop_end_generation(s, w->generation, ETIMEDOUT);
+    afp_server_release(s);
+    return 1;
+}
+
+/*!
+ * @brief Act on the connections' passed deadlines and due tickles, up to an end
+ *
+ * @param[out] timeout  receives the time to the nearest deadline or tickle
+ * @returns 1 when a deadline or a tickle is due, 0 for none, or -1 once a
+ *          connection has ended, which let the server-list lock go
+ */
+static int walk_once(struct timespec *timeout)
+{
+    struct timespec now;
+    int64_t nearest = 0;
+    int due = 0;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    afp_lock_server_list();
+
+    for (struct afp_server *s = get_server_base(); s; s = s->next) {
+        int state = s->connect_state;
+        struct dsi_watch w;
+        struct timespec tickle;
+
+        if (state != SERVER_STATE_CONNECTED
+                && state != SERVER_STATE_CONNECTING) {
+            continue;
+        }
+
+        afpc_dsi_watch(s, &w);
+
+        if (w.due && nanoseconds(&w.deadline) <= nanoseconds(&now)
+                && expire(s, state, &w)) {
+            return -1;
+        }
+
+        if (w.due && (!due || nanoseconds(&w.deadline) < nearest)) {
+            nearest = nanoseconds(&w.deadline);
+            due = 1;
+        }
+
+        if (state != SERVER_STATE_CONNECTED || !w.live || w.half_closed) {
+            continue;
+        }
+
+        tickle.tv_sec = (time_t)(w.last_frame + DSI_TICKLE_WAIT);
+        tickle.tv_nsec = 0;
+
+        if (nanoseconds(&tickle) <= nanoseconds(&now)) {
+            afpc_dsi_sendtickle(s);
+            tickle.tv_sec = now.tv_sec + DSI_TICKLE_WAIT;
+        }
+
+        if (!due || nanoseconds(&tickle) < nearest) {
+            nearest = nanoseconds(&tickle);
+            due = 1;
+        }
+    }
+
+    afp_unlock_server_list();
+
+    if (due) {
+        int64_t left = max(nearest - nanoseconds(&now), 0);
+        timeout->tv_sec = (time_t)(left / 1000000000);
+        timeout->tv_nsec = (long)(left % 1000000000);
+    }
+
+    return due;
+}
+
+/*!
+ * @brief Act on the connections' passed deadlines and due tickles
+ *
+ * After an end the walk restarts from the list's head, where the ended
+ * connection has no deadline.
+ *
+ * @param[out] timeout  receives the time to the nearest deadline or tickle
+ * @returns 1 when a deadline or a tickle is due, 0 for none
+ */
+static int walk_servers(struct timespec *timeout)
+{
+    int due;
+
+    do {
+        due = walk_once(timeout);
+    } while (due < 0);
+
+    return due;
+}
+
+/*!
+ * @brief End every listed connection whose generation has not ended
+ */
+static void end_all_connections(void)
+{
+    struct afp_server *s;
+
+    while (1) {
+        unsigned int generation = 0;
+        afp_lock_server_list();
+
+        for (s = get_server_base(); s; s = s->next) {
+            struct dsi_watch w;
+            afpc_dsi_watch(s, &w);
+
+            if (w.live) {
+                generation = w.generation;
+                afp_server_hold(s);
+                break;
+            }
+        }
+
+        afp_unlock_server_list();
+
+        if (!s) {
+            break;
+        }
+
+        loop_end_generation(s, generation, -EIO);
+        afp_server_release(s);
     }
 }
 
@@ -490,7 +738,7 @@ int afp_main_quick_startup(pthread_t *thread)
  * @brief Run the event loop until the program ends
  *
  * Reads every server's replies and, given a command socket, serves its
- * clients.
+ * clients; at its end no request leaves, and every listed connection ends.
  *
  * @param[in] command_fd  the command socket, or -1
  * @returns -1 once the loop ends
@@ -498,16 +746,20 @@ int afp_main_quick_startup(pthread_t *thread)
 int afp_main_loop(int command_fd)
 {
     fd_set ords, oeds;
-    struct timespec tv;
+    /* The first pass times out at once: its timeout marks the loop started */
+    struct timespec tv = { 0, 0 };
+    int timed = 1;
     /* A wait that keeps failing is tried again after this */
     const struct timespec error_pause = { 0, 10000000L };
     int ret;
+    int err;
     int nfds;
     int fderrors = 0;
+    int exiting;
     sigset_t sigmask, orig_sigmask;
     struct sigaction wake;
-    main_thread = pthread_self();
-    main_thread_valid = 1;
+    __atomic_store_n(&main_thread, pthread_self(), __ATOMIC_RELAXED);
+    __atomic_store_n(&main_thread_valid, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&rds_mutex);
     FD_ZERO(&rds);
     pthread_mutex_unlock(&rds_mutex);
@@ -519,6 +771,9 @@ int afp_main_loop(int command_fd)
     sigemptyset(&sigmask);
     sigaddset(&sigmask, SIGNAL_TO_USE);
     sigprocmask(SIG_BLOCK, &sigmask, &orig_sigmask);
+    /* pselect() takes the wake-up even where the caller's thread blocked it,
+     * as with no timeout the wake-up is the loop's only one. */
+    sigdelset(&orig_sigmask, SIGNAL_TO_USE);
     /* signal() on illumos and Solaris resets a handler on delivery, so a
      * second wake-up close behind the first would end the process. */
     memset(&wake, 0, sizeof(wake));
@@ -550,7 +805,9 @@ int afp_main_loop(int command_fd)
                            "afp_main_loop -- TOP OF LOOP (max_fd=%d, active_fds=%d)", max_fd, active_fds);
             log_for_client(NULL, AFPFSD, LOG_DEBUG,
                            "afp_main_loop -- Loop iteration (max_fd=%d, active_fds=%d, exit_state=%d, fderrors=%d)",
-                           max_fd, active_fds, exit_program, fderrors);
+                           max_fd, active_fds,
+                           __atomic_load_n(&exit_program, __ATOMIC_ACQUIRE),
+                           fderrors);
 
             for (int j = 0; j < 16; j++) if (FD_ISSET(j, &rds))
                 {
@@ -564,16 +821,6 @@ int afp_main_loop(int command_fd)
         ords = rds;
         nfds = max_fd;
         pthread_mutex_unlock(&rds_mutex);
-        oeds = ords;
-
-        if (loop_started) {
-            tv.tv_sec = 30;
-            tv.tv_nsec = 0;
-        } else {
-            tv.tv_sec = 0;
-            tv.tv_nsec = 0;
-        }
-
 #ifdef DEBUG_AFP_LOOP
         {
             int connected_servers = 0, total_servers = 0;
@@ -592,21 +839,19 @@ int afp_main_loop(int command_fd)
                            tv.tv_sec, connected_servers, total_servers, max_fd);
         }
 #endif
+        exiting = exit_state();
 
         /* Check exit conditions BEFORE pselect */
-        if (exit_program == 2) {
+        if (exiting == 2) {
             break;
         }
 
-        /* The ending thread wakes the loop once it is done; until then the
-         * loop serves no descriptor. */
-        if (exit_program == 1) {
-            start_ending_thread();
-            FD_ZERO(&ords);
-            FD_ZERO(&oeds);
-            nfds = 0;
+        /* While the exit's hook runs, the front end's descriptors wait. */
+        if (exiting == 1) {
+            nfds = server_descriptors(&ords);
         }
 
+        oeds = ords;
 #ifdef DEBUG_AFP_LOOP
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "afp_main_loop -- about to call pselect (max_fd=%d, timeout=%lds)",
@@ -614,36 +859,25 @@ int afp_main_loop(int command_fd)
 #endif
         /* pselect atomically unblocks signals (using orig_sigmask) only while waiting.
          * Do NOT unblock signals before pselect - that creates a race window! */
-        ret = pselect(nfds, &ords, NULL, &oeds, &tv, &orig_sigmask);
+        ret = pselect(nfds, &ords, NULL, &oeds, timed ? &tv : NULL,
+                      &orig_sigmask);
+        err = errno;
 #ifdef DEBUG_AFP_LOOP
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "afp_main_loop -- pselect returned ret=%d, errno=%d", ret, errno);
+                       "afp_main_loop -- pselect returned ret=%d, errno=%d", ret, err);
 #endif
+        exiting = exit_state();
 
         /* Check exit conditions first after pselect returns */
-        if (exit_program == 2) {
+        if (exiting == 2) {
             break;
         }
 
-        if (exit_program == 1) {
-            start_ending_thread();
-            continue;
-        }
-
         /* Handle select errors with proper signal mask state */
-        if (ret < 0) {
-            if (errno == EINTR) {
-#ifdef DEBUG_AFP_LOOP
-                log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                               "afp_main_loop -- pselect interrupted by signal (EINTR)");
-#endif
-                deal_with_server_signals();
-                continue;
-            }
-
+        if (ret < 0 && err != EINTR) {
             perror("afp_main_loop select");
 
-            switch (errno) {
+            switch (err) {
             case EBADF:
 #ifdef DEBUG_AFP_LOOP
                 log_for_client(NULL, AFPFSD, LOG_DEBUG,
@@ -653,7 +887,7 @@ int afp_main_loop(int command_fd)
 
                 if (rm_invalid_fds() > 0) {
                     fderrors = 0;
-                    continue;
+                    break;
                 }
 
                 if (fderrors > 100) {
@@ -663,24 +897,20 @@ int afp_main_loop(int command_fd)
                 }
 
                 fderrors++;
-                continue;
+                break;
 
             default:
 #ifdef DEBUG_AFP_LOOP
                 log_for_client(NULL, AFPFSD, LOG_DEBUG,
                                "afp_main_loop -- select error (errno=%d: %s, ret=%d, max_fd=%d)",
-                               errno, strerror(errno), ret, max_fd);
+                               err, strerror(err), ret, max_fd);
 #endif
                 nanosleep(&error_pause, NULL);
-                continue;
+                break;
             }
+        } else if (ret == 0) {
+            fderrors = 0;
 
-            continue;
-        }
-
-        fderrors = 0;
-
-        if (ret == 0) {
             if (!loop_started) {
                 pthread_mutex_lock(&loop_started_mutex);
                 __atomic_store_n(&loop_started, 1, __ATOMIC_RELEASE);
@@ -690,94 +920,42 @@ int afp_main_loop(int command_fd)
                 if (libafpclient->loop_started) {
                     libafpclient->loop_started();
                 }
-            } else {
-                /* Select timeout - send tickles to keep connections alive */
-                afp_lock_server_list();
-
-                for (struct afp_server *s = get_server_base(); s; s = s->next) {
-                    if (s->connect_state == SERVER_STATE_CONNECTED && s->fd >= 0) {
-#ifdef DEBUG_AFP_LOOP
-                        log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                                       "afp_main_loop -- Sending tickle to server %s (fd=%d, connected_for=%lds)",
-                                       s->server_name_printable, s->fd,
-                                       time(NULL) - s->connect_time);
-#endif
-                        afpc_dsi_sendtickle(s);
-                    }
-                }
-
-                afp_unlock_server_list();
             }
-        } else {
-            int *onfd;
+        } else if (ret > 0) {
             fderrors = 0;
-
-            /* Skip processing FDs if we're shutting down to avoid race conditions */
-            if (exit_program >= 1) {
-                continue;
-            }
-
 #ifdef DEBUG_AFP_LOOP
             log_for_client(NULL, AFPFSD, LOG_DEBUG,
                            "afp_main_loop -- calling process_server_fds");
 #endif
-            int server_result = process_server_fds(&ords, &onfd);
-#ifdef DEBUG_AFP_LOOP
-            log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                           "afp_main_loop -- process_server_fds returned %d", server_result);
-#endif
+            process_server_fds(&ords);
 
-            switch (server_result) {
-            case -1:
-#ifdef DEBUG_AFP_LOOP
-                log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                               "afp_main_loop -- Error from process_server_fds() (fd=%d, max_fd=%d)",
-                               onfd ? *onfd : -1, max_fd);
-#endif
-                goto error;
-
-            case 1:
-#ifdef DEBUG_AFP_LOOP
-                log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                               "afp_main_loop -- Processed data from fd=%d successfully",
-                               onfd ? *onfd : -1);
-#endif
-                continue;
-
-            default:
-                /* This handles the case where server_result is 0, meaning no
-                 * server FDs were ready. We break to proceed with checking
-                 * other file descriptors, like the client command socket. */
-                break;
-            }
-
-            if (libafpclient->scan_extra_fds) {
+            if (exiting != 1 && libafpclient->scan_extra_fds) {
 #ifdef DEBUG_AFP_LOOP
                 log_for_client(NULL, AFPFSD, LOG_DEBUG,
                                "afp_main_loop -- calling scan_extra_fds");
 #endif
-                int scan_result = libafpclient->scan_extra_fds(
-                                      command_fd, &ords, &nfds);
-#ifdef DEBUG_AFP_LOOP
-                log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                               "afp_main_loop -- scan_extra_fds returned %d (new_max_fd=%d)",
-                               scan_result, max_fd);
-#endif
-
-                if (scan_result > 0) {
-                    continue;
-                }
+                libafpclient->scan_extra_fds(command_fd, &ords, &nfds);
             }
+        }
+
+        timed = walk_servers(&tv);
+
+        if (!loop_started) {
+            timed = 1;
+            tv.tv_sec = 0;
+            tv.tv_nsec = 0;
         }
     }
 
 #ifdef DEBUG_AFP_LOOP
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "afp_main_loop -- Exiting main loop (exit_program=%d, ending_thread=%s)",
-                   exit_program, ending_thread_valid ? "started" : "not started");
+                   __atomic_load_n(&exit_program, __ATOMIC_ACQUIRE),
+                   ending_thread_valid ? "started" : "not started");
 #endif
-error:
-    main_thread_valid = 0;
+    __atomic_store_n(&loop_ended, 1, __ATOMIC_RELEASE);
+    end_all_connections();
+    __atomic_store_n(&main_thread_valid, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&rds_mutex);
     close_ended_descriptors();
     pthread_mutex_unlock(&rds_mutex);

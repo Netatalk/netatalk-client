@@ -13,13 +13,13 @@
  * @file
  * @brief AFP fork requests and the parsing of their replies
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lanes: data, metadata.
  * Northbound: the low and mid levels.
  * Southbound: the DSI layer.
  */
 
-#include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #include "afp_internal.h"
@@ -68,7 +68,7 @@ int afp_setforkparms(struct afp_volume * volume,
         request64.bitmap = htons(bitmap);
         request64.newlen64 = hton64(len);
         return afpc_dsi_send(volume->server, (char *) &request64,
-                             sizeof(request64), DSI_DEFAULT_TIMEOUT, afpSetForkParms, NULL);
+                             sizeof(request64), afpSetForkParms, NULL);
     } else {
         /* Legacy 32-bit version */
         struct {
@@ -88,7 +88,7 @@ int afp_setforkparms(struct afp_volume * volume,
         request32.bitmap = htons(bitmap);
         request32.newlen = htonl((uint32_t) len);
         return afpc_dsi_send(volume->server, (char *) &request32,
-                             sizeof(request32), DSI_DEFAULT_TIMEOUT, afpSetForkParms, NULL);
+                             sizeof(request32), afpSetForkParms, NULL);
     }
 }
 
@@ -98,12 +98,11 @@ int afp_setforkparms(struct afp_volume * volume,
  * @param[in] server   server of the fork's session
  * @param[in] command  FPCloseFork, FPFlushFork, or FPSyncFork
  * @param[in] forkid   the open fork
- * @param[in] wait     the reply's wait, as afpc_dsi_send() takes it
  * @returns the server's AFP result, or afpc_dsi_send()'s error when the
  *          request fails
  */
 static int afp_fork_command(struct afp_server *server, unsigned char command,
-                            unsigned short forkid, int wait)
+                            unsigned short forkid)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -118,7 +117,7 @@ static int afp_fork_command(struct afp_server *server, unsigned char command,
     request_packet.pad = 0;
     request_packet.forkid = htons(forkid);
     return afpc_dsi_send(server, (char *) &request_packet,
-                         sizeof(request_packet), wait, command, NULL);
+                         sizeof(request_packet), command, NULL);
 }
 
 /*!
@@ -131,41 +130,40 @@ static int afp_fork_command(struct afp_server *server, unsigned char command,
  */
 int afp_closefork(struct afp_server *server, unsigned short forkid)
 {
-    return afp_fork_command(server, afpCloseFork, forkid, DSI_DEFAULT_TIMEOUT);
+    return afp_fork_command(server, afpCloseFork, forkid);
 }
 
 
 /*!
  * @brief Flush an open fork with FPFlushFork
  *
- * afpd answers with success whatever its fsync(2) of the fork returns.
+ * afpd answers with success whatever its fsync(2) of the fork returns. The
+ * reply follows that fsync(2), however long.
  *
  * @param[in] volume  volume of the fork
  * @param[in] forkid  the open fork
- * @param[in] wait    the reply's wait, as afpc_dsi_send() takes it
  * @returns the server's AFP result, or afpc_dsi_send()'s error when the
  *          request fails
  */
-int afp_flushfork(struct afp_volume * volume,
-                  unsigned short forkid, int wait)
+int afp_flushfork(struct afp_volume * volume, unsigned short forkid)
 {
-    return afp_fork_command(volume->server, afpFlushFork, forkid, wait);
+    return afp_fork_command(volume->server, afpFlushFork, forkid);
 }
 
 /*!
  * @brief Flush an open fork with FPSyncFork
  *
- * afpd reports a failed fsync(2) of the fork in the result.
+ * afpd reports a failed fsync(2) of the fork in the result. The reply
+ * follows that fsync(2), however long.
  *
  * @param[in] volume  volume of the fork
  * @param[in] forkid  the open fork
- * @param[in] wait    the reply's wait, as afpc_dsi_send() takes it
  * @returns the server's AFP result, or afpc_dsi_send()'s error when the
  *          request fails
  */
-int afp_syncfork(struct afp_volume * volume, unsigned short forkid, int wait)
+int afp_syncfork(struct afp_volume * volume, unsigned short forkid)
 {
-    return afp_fork_command(volume->server, afpSyncFork, forkid, wait);
+    return afp_fork_command(volume->server, afpSyncFork, forkid);
 }
 
 /*!
@@ -236,8 +234,8 @@ int afp_openfork_reply(struct afp_server *server,
  *                            the data fork length
  * @param[in]     filename    AFP name of the file in dirid
  * @param[in,out] fp          receives the fork number and those parameters
- * @returns the server's AFP result, afpc_dsi_send()'s error when the request
- *          fails, or -1 when it cannot be built
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
 int afp_openfork(struct afp_volume * volume,
                  unsigned char forktype,
@@ -256,19 +254,18 @@ int afp_openfork(struct afp_volume * volume,
         uint16_t bitmap;
         uint16_t accessmode;
     }  __attribute__((__packed__)) * afp_openfork_request;
-    char *msg;
+    char frame[AFP_FRAME_MAX];
     char *pathptr;
     struct afp_server * server = volume->server;
     unsigned int len = sizeof(*afp_openfork_request) +
                        sizeof_path_header(volume) + strlen(filename);
-    int ret;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    pathptr = msg + sizeof(*afp_openfork_request);
-    afp_openfork_request = (void *) msg;
+    pathptr = frame + sizeof(*afp_openfork_request);
+    afp_openfork_request = (void *) frame;
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&afp_openfork_request->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -281,12 +278,21 @@ int afp_openfork(struct afp_volume * volume,
     afp_openfork_request->accessmode = htons(accessmode);
     copy_path(volume, pathptr, filename, strlen(filename));
     unixpath_to_afppath(volume, pathptr);
-    ret = afpc_dsi_send(server, (char *) msg, len, DSI_DEFAULT_TIMEOUT,
-                        afpOpenFork, (void *) fp);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, len, afpOpenFork, (void *) fp);
 }
 
+/*!
+ * @brief Lock or unlock a byte range of an open fork with FPByteRangeLock
+ *
+ * @param[in]  volume            volume of the fork
+ * @param[in]  flag              ByteRangeLock_Lock or ByteRangeLock_Unlock
+ * @param[in]  forkid            the open fork
+ * @param[in]  offset            start of the range
+ * @param[in]  len               bytes of the range
+ * @param[out] generated_offset  receives 0, which its one caller ignores: the
+ *                               parser reads 8 bytes of start; the reply has 4
+ * @returns the server's AFP result, or afpc_dsi_send()'s error
+ */
 int afp_byterangelock(struct afp_volume * volume,
                       unsigned char flag,
                       unsigned short forkid,
@@ -310,8 +316,7 @@ int afp_byterangelock(struct afp_volume * volume,
     request.forkid = htons(forkid);
     request.offset = htonl(offset);
     request.len = htonl(len);
-    rc = afpc_dsi_send(volume->server, (char *) &request,
-                       sizeof(request), DSI_DEFAULT_TIMEOUT,
+    rc = afpc_dsi_send(volume->server, (char *) &request, sizeof(request),
                        afpByteRangeLock, (void *) generated_offset);
     return rc;
 }
@@ -333,6 +338,18 @@ int afp_byterangelock_reply(struct afp_server *server _U_,
     return reply->header.return_code.error_code;
 }
 
+/*!
+ * @brief Lock or unlock a byte range of an open fork with FPByteRangeLockExt
+ *
+ * @param[in]  volume            volume of the fork
+ * @param[in]  flag              ByteRangeLock_Lock or ByteRangeLock_Unlock
+ * @param[in]  forkid            the open fork
+ * @param[in]  offset            start of the range
+ * @param[in]  len               bytes of the range
+ * @param[out] generated_offset  receives the range's start from the reply,
+ *                               or 0 for a reply without one
+ * @returns the server's AFP result, or afpc_dsi_send()'s error
+ */
 int afp_byterangelockext(struct afp_volume * volume,
                          unsigned char flag,
                          unsigned short forkid,
@@ -356,8 +373,7 @@ int afp_byterangelockext(struct afp_volume * volume,
     request.forkid = htons(forkid);
     request.offset = hton64(offset);
     request.len = hton64(len);
-    rc = afpc_dsi_send(volume->server, (char *) &request,
-                       sizeof(request), DSI_DEFAULT_TIMEOUT,
+    rc = afpc_dsi_send(volume->server, (char *) &request, sizeof(request),
                        afpByteRangeLockExt, (void *) generated_offset);
     return rc;
 }

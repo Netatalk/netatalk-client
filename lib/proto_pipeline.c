@@ -1,0 +1,349 @@
+/*
+ *  proto_pipeline.c
+ *
+ *  Copyright (C) 2026 Andy Lemin (andylemin)
+ *
+ *  This program can be distributed under the terms of the GNU GPL.
+ *  See the file COPYING.
+ */
+
+/*!
+ * @file
+ * @brief The pipelined operations: AFP command sequences sent ahead of replies
+ *
+ * Part of the protocol layer (afp_*): pipelined operations.
+ * Lanes: metadata, directory.
+ * Northbound: the low level and the benchmark.
+ * Southbound: the DSI layer's call interface.
+ */
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "afp_internal.h"
+#include "afp_protocol.h"
+#include "afp_replies.h"
+
+/*!
+ * @brief Wait for a call's reply
+ *
+ * Only for a call whose ask returned 0 and that was not given up.
+ *
+ * @param[in,out] call  the call
+ * @returns afpc_dsi_call_wait()'s result
+ */
+int afp_call_wait(struct afp_call *call)
+{
+    return afpc_dsi_call_wait(call->server, &call->dsi);
+}
+
+/*!
+ * @brief Whether a call's result is in, without waiting
+ *
+ * @param[in] call  the call, whose ask returned 0
+ * @returns 1 once its result is final, 0 before
+ */
+int afp_call_done(const struct afp_call *call)
+{
+    return afpc_dsi_call_done(call->server, &call->dsi);
+}
+
+/*!
+ * @brief Give a call up: its reply fills none of the caller's storage
+ *
+ * It returns once the call is done or out of its slot; the slot stays until
+ * the server is done with the request.
+ *
+ * @param[in,out] call  the call, whose ask returned 0
+ */
+void afp_call_give_up(struct afp_call *call)
+{
+    afpc_dsi_call_give_up(call->server, &call->dsi);
+}
+
+/*!
+ * @brief Send a request as a call, waiting for a place in the ring
+ *
+ * @param[in]     server   the server
+ * @param[in,out] call     the call, which receives its server and is the
+ *                         caller's to wait, test or give up once sent
+ * @param[in,out] frame    the request, DSI header first
+ * @param[in]     len      bytes of frame
+ * @param[in]     command  the AFP command
+ * @param[in,out] other    where the command's own parser puts the reply
+ * @returns 0 once sent, AFP_NEVER_LEFT, or -EINVAL
+ */
+static int ask(struct afp_server *server, struct afp_call *call, char *frame,
+               int len, unsigned char command, void *other)
+{
+    struct dsi_outgoing out = {
+        .head = frame,
+        .head_len = (size_t) len,
+        .command = command,
+        .wait = afpc_dsi_command_wait(command),
+        .other = other,
+    };
+    call->server = server;
+    return afpc_dsi_call_send(server, &call->dsi, &out);
+}
+
+/*!
+ * @brief Ask for an object's parameters with FPGetFileDirParms
+ *
+ * Waits for a place in the ring when none is free.
+ *
+ * @param[in]  volume      volume of the object
+ * @param[in]  did         the directory pathname starts in
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[in]  pathname    its AFP path from did
+ * @param[out] call        the call, the caller's to wait, test or give up
+ *                         once sent
+ * @param[out] e           receives the parameters with the reply
+ * @returns 0 once sent, AFP_NEVER_LEFT, -EINVAL, or -ENAMETOOLONG for a
+ *          frame past AFP_FRAME_MAX
+ */
+int afp_getfiledirparms_ask(struct afp_volume *volume, unsigned int did,
+                            unsigned int filebitmap, unsigned int dirbitmap,
+                            const char *pathname, struct afp_call *call,
+                            struct afp_dirent *e)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_getfiledirparms_request(volume, did, filebitmap, dirbitmap,
+                                          pathname, frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return ask(volume->server, call, frame, len, afpGetFileDirParms, e);
+}
+
+/*!
+ * @brief Read several objects' parameters with FPGetFileDirParms together
+ *
+ * An ask that fails ends the asks: each later one on a dropped connection
+ * would start a reconnect of its own.
+ *
+ * @param[in]  volume      volume of the objects
+ * @param[in]  dids        the directory each pathname starts in
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[in]  pathnames   each object's AFP path from its directory
+ * @param[in]  count       how many objects, 1 to AFP_LOOKUPS_TOGETHER
+ * @param[out] entries     receives the parameters of each object whose
+ *                         result is 0
+ * @param[out] results     receives each lookup's result: its wait's result
+ *                         for one sent, else the failed ask's
+ */
+void afp_getfiledirparms_all(struct afp_volume *volume,
+                             const unsigned int *dids,
+                             unsigned int filebitmap, unsigned int dirbitmap,
+                             const char *const *pathnames,
+                             unsigned int count, struct afp_dirent *entries,
+                             int *results)
+{
+    struct afp_call calls[AFP_LOOKUPS_TOGETHER];
+    unsigned int sent;
+
+    for (sent = 0; sent < count; sent++) {
+        results[sent] = afp_getfiledirparms_ask(volume, dids[sent],
+                                                filebitmap, dirbitmap,
+                                                pathnames[sent], &calls[sent],
+                                                &entries[sent]);
+
+        if (results[sent] != 0) {
+            break;
+        }
+    }
+
+    for (unsigned int i = sent + 1; i < count; i++) {
+        results[i] = results[sent];
+    }
+
+    for (unsigned int i = 0; i < sent; i++) {
+        results[i] = afp_call_wait(&calls[i]);
+    }
+}
+
+/*!
+ * @brief List a directory's first page and ask for its count behind it
+ *
+ * The count's FPGetFileDirParms goes behind the page's FPEnumerateExt2:
+ * afpd counts a directory's entries as it lists them.
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     dirid       parent of the directory
+ * @param[in]     filebitmap  parameters to read for each file
+ * @param[in]     dirbitmap   parameters to read for each directory
+ * @param[in]     pathname    AFP name of the directory in dirid
+ * @param[in,out] l           the listing the page's entries join
+ * @param[out]    entries     receives the entries the directory counts,
+ *                            AFP's 65 535 at most, or 0 without a count
+ * @returns the page's result, as afp_enumerateext2() gives it
+ */
+int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_listing *l,
+                              unsigned int *entries)
+{
+    char frame[AFP_FRAME_MAX];
+    struct afp_call page, count;
+    struct afp_dirent counted;
+    int len = afp_enumerateext2_request(volume, dirid, filebitmap, dirbitmap,
+                                        INT16_MAX, 1, pathname, frame,
+                                        sizeof(frame));
+    int asked;
+    int rc;
+    *entries = 0;
+
+    if (len < 0) {
+        return len;
+    }
+
+    rc = ask(volume->server, &page, frame, len, afpEnumerateExt2, l);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    asked = afp_getfiledirparms_ask(volume, dirid, 0, kFPOffspringCountBit,
+                                    pathname, &count, &counted);
+    rc = afp_call_wait(&page);
+
+    if (asked == 0 && afp_call_wait(&count) == 0
+            && (counted.valid & kFPOffspringCountBit)) {
+        *entries = counted.offspring;
+    }
+
+    return rc;
+}
+
+/*! @brief A directory's pages asked for ahead of their replies, at a stride */
+struct afp_listing_queue {
+    struct afp_volume *volume;  /*!< volume of the directory */
+    unsigned int dirid;         /*!< parent of the directory */
+    unsigned int filebitmap;    /*!< parameters to read for each file */
+    unsigned int dirbitmap;     /*!< parameters to read for each directory */
+    unsigned short reqcount;    /*!< the entries each page asks for */
+    unsigned long startindex;   /*!< index of the first page's first entry */
+    const char *pathname;       /*!< AFP name of the directory in dirid */
+    unsigned long asked;        /*!< pages asked for */
+    unsigned long taken;        /*!< pages the caller took */
+    /*! the calls of the pages asked for and not taken */
+    struct afp_call calls[AFP_LISTING_PAGES];
+    /*! the entries of those pages */
+    struct afp_listing pages[AFP_LISTING_PAGES];
+};
+
+/*!
+ * @brief Start a queue of a directory's pages, asked with FPEnumerateExt2
+ *
+ * Page k asks for reqcount entries from startindex + k * reqcount.
+ *
+ * @param[in] volume      volume of the directory
+ * @param[in] dirid       parent of the directory
+ * @param[in] filebitmap  parameters to read for each file
+ * @param[in] dirbitmap   parameters to read for each directory
+ * @param[in] reqcount    the entries each page asks for
+ * @param[in] startindex  index of the first page's first entry, from 1
+ * @param[in] pathname    AFP name of the directory in dirid, which outlives
+ *                        the queue
+ * @returns the queue, which afp_enumerateext2_end() frees, or NULL without
+ *          memory
+ */
+struct afp_listing_queue *afp_enumerateext2_queue(struct afp_volume *volume,
+                                                  unsigned int dirid,
+                                                  unsigned int filebitmap,
+                                                  unsigned int dirbitmap,
+                                                  unsigned short reqcount,
+                                                  unsigned long startindex,
+                                                  const char *pathname)
+{
+    struct afp_listing_queue *q = calloc(1, sizeof(*q));
+
+    if (q != NULL) {
+        q->volume = volume;
+        q->dirid = dirid;
+        q->filebitmap = filebitmap;
+        q->dirbitmap = dirbitmap;
+        q->reqcount = reqcount;
+        q->startindex = startindex;
+        q->pathname = pathname;
+    }
+
+    return q;
+}
+
+/*!
+ * @brief Ask for a queue's next page
+ *
+ * A full ring waits for a place.
+ *
+ * @param[in,out] q  the queue
+ * @returns 0 once sent, -EAGAIN with AFP_LISTING_PAGES pages not taken,
+ *          AFP_NEVER_LEFT, -EINVAL, or -ENAMETOOLONG past AFP_FRAME_MAX
+ */
+int afp_enumerateext2_ask(struct afp_listing_queue *q)
+{
+    unsigned int slot = (unsigned int)(q->asked % AFP_LISTING_PAGES);
+    char frame[AFP_FRAME_MAX];
+    int len;
+    int rc;
+
+    if (q->asked - q->taken == AFP_LISTING_PAGES) {
+        return -EAGAIN;
+    }
+
+    len = afp_enumerateext2_request(q->volume, q->dirid, q->filebitmap,
+                                    q->dirbitmap, q->reqcount,
+                                    q->startindex + q->asked * q->reqcount,
+                                    q->pathname, frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    memset(&q->pages[slot], 0, sizeof(q->pages[slot]));
+    rc = ask(q->volume->server, &q->calls[slot], frame, len,
+             afpEnumerateExt2, &q->pages[slot]);
+    q->asked += rc == 0;
+    return rc;
+}
+
+/*!
+ * @brief Take the oldest page a queue asked for and the caller has not taken
+ *
+ * @param[in,out] q     the queue, with a page asked for and not taken
+ * @param[out]    page  receives the page's entries, which the caller frees
+ * @returns the page's result: the server's AFP result, kFPObjectNotFound
+ *          past the last entry, or the wait's
+ */
+int afp_enumerateext2_take(struct afp_listing_queue *q,
+                           struct afp_listing *page)
+{
+    unsigned int slot = (unsigned int)(q->taken % AFP_LISTING_PAGES);
+    int rc = afp_call_wait(&q->calls[slot]);
+    q->taken++;
+    *page = q->pages[slot];
+    return rc;
+}
+
+/*!
+ * @brief End a queue, giving up the pages asked for and not taken
+ *
+ * A page's reply may fill its entries until its call is given up.
+ *
+ * @param[in,out] q  the queue, which it frees
+ */
+void afp_enumerateext2_end(struct afp_listing_queue *q)
+{
+    for (; q->taken < q->asked; q->taken++) {
+        unsigned int slot = (unsigned int)(q->taken % AFP_LISTING_PAGES);
+        afp_call_give_up(&q->calls[slot]);
+        afp_listing_free(&q->pages[slot]);
+    }
+
+    free(q);
+}

@@ -1385,6 +1385,28 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# afpsld_exit_logout: afpsld's exit logs out the sessions it keeps.
+# -----------------------------------------------------------------------
+SKIP: {
+    fresh_daemon();
+    my %before = map { $_ => 1 } afpd_pids();
+    skip('afpsld_exit_logout: pgrep lists no afpd here', 2) unless %before;
+    afpcmd_pipe($AFP_URL, 'quit');
+    my @mine = grep { !$before{$_} } afpd_pids();
+    ok(scalar @mine, 'afpsld_exit_logout: afpsld keeps the session once afpcmd quits');
+    skip('afpsld_exit_logout: the session\'s afpd is not the only new one', 1) if @mine != 1;
+    fresh_daemon();
+    my $ended = 0;
+
+    for (1 .. 50) {
+        last if $ended = !grep { $_ == $mine[0] } afpd_pids();
+        Time::HiRes::sleep(0.1);
+    }
+
+    ok($ended, 'afpsld_exit_logout: afpsld\'s exit ends the session\'s afpd');
+}
+
+# -----------------------------------------------------------------------
 # afpcmd_remove_tree: rm -r removes a directory of more than 1000 entries.
 # -----------------------------------------------------------------------
 {

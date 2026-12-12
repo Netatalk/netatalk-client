@@ -29,11 +29,14 @@
 #include "lib/afp_protocol.h"
 #include "lib/afp_replies.h"
 #include "lib/client.h"
+#include "lib/dsi.h"
 #include "lib/dsi_protocol.h"
 #include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/midlevel.h"
 #include "lib/uam_registry.h"
+#include "login_password.h"
+#include "ring_helpers.h"
 #include "tap.h"
 
 #define FAKE_FLAGS (kSrvrSig | kSupportsTCP | kSupportsUTF8SrvrName)
@@ -55,6 +58,17 @@ struct copy_in_thread {
     struct afp_file_info *out;
 };
 
+struct unmount_in_thread {
+    struct afp_volume *volume;
+    int result;
+};
+
+struct logout_in_thread {
+    struct afp_server *server;
+    int result;
+    int returned;  /*!< 1 once the logout has returned */
+};
+
 /*!
  * @brief Swallow a log line of the library
  *
@@ -74,6 +88,37 @@ static void discard_log(void *priv, enum logtypes logtype, int loglevel,
 
 /* The library's log lines would otherwise land in the TAP stream. */
 static struct libafpclient quiet_client = {
+    .log_for_client = discard_log,
+};
+
+/* afpsld's setting, which no header declares */
+void afp_set_auto_disconnect_on_unmount(int enabled);
+
+/*! What a front end's unmount found, and what it answers */
+static struct {
+    int answer;    /*!< 0 to unmount, -1 to refuse */
+    int ending;    /*!< whether the volume's server was marked ending */
+    int attached;  /*!< the volume's attached state */
+    int reconnecting; /*!< whether a reconnect of the server was running */
+} unmount_seen;
+
+/*!
+ * @brief Stand in for a front end's unmount, and note what it finds
+ *
+ * @param[in] volume  the volume
+ * @returns unmount_seen's answer
+ */
+static int note_unmount(struct afp_volume *volume)
+{
+    unmount_seen.ending = afpc_dsi_is_ending(volume->server);
+    unmount_seen.attached = volume->attached;
+    unmount_seen.reconnecting =
+        afp_server_reconnect_is_in_progress(volume->server);
+    return unmount_seen.answer;
+}
+
+static struct libafpclient unmounting_client = {
+    .unmount_volume = note_unmount,
     .log_for_client = discard_log,
 };
 
@@ -105,26 +150,15 @@ static unsigned int wait_for_logout(struct afp_fake_server *fake)
 }
 
 /*!
- * @brief Wait up to a second for a request to join a server's queue
+ * @brief Wait for a sender to hold a place in a server's ring and no turn
  *
  * @param[in] server  the server
- * @returns the requests queued
+ * @returns the ring's reserved places
  */
-static uint64_t wait_for_queued(struct afp_server *server)
+static unsigned int wait_for_queued(struct afp_server *server)
 {
-    uint64_t pending = 0;
-
-    for (int i = 0; i < 100 && pending == 0; i++) {
-        pthread_mutex_lock(&server->request_queue_mutex);
-        pending = server->stats.requests_pending;
-        pthread_mutex_unlock(&server->request_queue_mutex);
-
-        if (pending == 0) {
-            sleep_ms(10);
-        }
-    }
-
-    return pending;
+    ring_await_reserved(server, 1);
+    return ring_reserved(server);
 }
 
 /*!
@@ -157,6 +191,61 @@ static void *params_once(void *arg)
 }
 
 /*!
+ * @brief Suspend the server of a params_in_thread, once
+ *
+ * @param[in,out] arg  the params_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *suspend_once(void *arg)
+{
+    struct params_in_thread *p = arg;
+    p->result = afp_server_suspend(p->server);
+    return NULL;
+}
+
+/*!
+ * @brief Reconnect the server of a params_in_thread, once
+ *
+ * @param[in,out] arg  the params_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *reconnect_once(void *arg)
+{
+    struct params_in_thread *p = arg;
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+    p->result = afp_server_reconnect(p->server, mesg, &len, sizeof(mesg));
+    return NULL;
+}
+
+/*!
+ * @brief Unmount the volume of an unmount_in_thread, once
+ *
+ * @param[in,out] arg  the unmount_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *unmount_once(void *arg)
+{
+    struct unmount_in_thread *u = arg;
+    u->result = afp_unmount_volume(u->volume);
+    return NULL;
+}
+
+/*!
+ * @brief Log out and remove the server of a logout_in_thread, once
+ *
+ * @param[in,out] arg  the logout_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *logout_once(void *arg)
+{
+    struct logout_in_thread *l = arg;
+    l->result = afp_server_logout(l->server);
+    __atomic_store_n(&l->returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
  * @brief Copy the first MiB of a copy_in_thread's source, once
  *
  * @param[in] arg  the copy_in_thread
@@ -171,16 +260,18 @@ static void *copy_once(void *arg)
 }
 
 /*!
- * @brief Connect to the fake server as a guest and open a file on its volume
+ * @brief Connect to the fake server and open a file on its volume
  *
- * @param[in]  fake    a listening fake server
- * @param[out] volume  the attached volume
- * @param[out] fp      the open file
+ * @param[in]  fake      a listening fake server
+ * @param[in]  password  a cleartext login's password, or NULL for a guest login
+ * @param[out] volume    the attached volume
+ * @param[out] fp        the open file
  * @returns the connected server
  */
-static struct afp_server *open_session(struct afp_fake_server *fake,
-                                       struct afp_volume **volume,
-                                       struct afp_file_info **fp)
+static struct afp_server *open_session_with(struct afp_fake_server *fake,
+                                            const char *password,
+                                            struct afp_volume **volume,
+                                            struct afp_file_info **fp)
 {
     struct afp_connection_request request;
     struct afp_server *server;
@@ -192,6 +283,14 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
              "127.0.0.1");
     request.url.port = ntohs(fake->listen_addr.sin_port);
     request.uam_mask = UAM_NOUSERAUTHENT;
+
+    if (password) {
+        snprintf(request.url.username, sizeof(request.url.username), "user");
+        snprintf(request.url.password, sizeof(request.url.password), "%s",
+                 password);
+        request.uam_mask = UAM_CLEARTXTPASSWRD;
+    }
+
     server = afp_server_full_connect(NULL, &request);
     CHECK(server != NULL);
     *volume = find_volume_by_name(server, "vol");
@@ -201,6 +300,21 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
     CHECK(ml_open(*volume, "/file", O_RDWR, fp) == 0);
     CHECK((*fp)->forkid == AFP_FAKE_SERVER_FORK);
     return server;
+}
+
+/*!
+ * @brief Connect to the fake server as a guest and open a file on its volume
+ *
+ * @param[in]  fake    a listening fake server
+ * @param[out] volume  the attached volume
+ * @param[out] fp      the open file
+ * @returns the connected server
+ */
+static struct afp_server *open_session(struct afp_fake_server *fake,
+                                       struct afp_volume **volume,
+                                       struct afp_file_info **fp)
+{
+    return open_session_with(fake, NULL, volume, fp);
 }
 
 /*!
@@ -237,7 +351,7 @@ static void close_session(struct afp_fake_server *fake,
 {
     ml_close(volume, fp);
     free(fp);
-    afp_logout(server, 1);
+    afp_logout(server);
     afp_server_remove(server);
     afp_fake_server_stop_listening(fake);
 }
@@ -373,6 +487,9 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_count(&fake, afpOpenVol) == 2);
         CHECK(volume->open_forks == NULL);
         CHECK(volume->writable_forks == 0);
+        /* The volume keeps the record the new session left, for its close or
+         * the unmount to free. */
+        CHECK(fork_is_listed(volume, fp) && volume->forgotten_forks == fp);
         CHECK(ml_open(volume, "/file", O_RDWR, &again) == 0);
         CHECK(ll_write(volume, data, sizeof(data), 0, 0, again, &written) == 0);
         CHECK(afp_fake_server_count(&fake, afpWriteExt) == 1);
@@ -436,6 +553,32 @@ int main(int argc, char **argv)
         close_session(&fake, server, volume, fp);
     }
     {
+        /* A new session's reopen stops at the first volume that fails */
+        struct afp_volume *other;
+        char mesg[MAX_ERROR_LEN];
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.second_volume = 1;
+        /* Both volumes open; the reopen's first open is refused. */
+        fake.refuse = afpOpenVol;
+        fake.refuse_skip = 2;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        other = find_volume_by_name(server, "vol2");
+        CHECK(other != NULL);
+        CHECK(afp_connect_volume(other, server, mesg, &len, sizeof(mesg))
+              == 0);
+        other->dtrefnum = 1;
+        drop_session(&fake, server);
+        __atomic_store_n(&server->token_ended, 1, __ATOMIC_RELEASE);
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == -EIO);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        CHECK(afp_fake_server_count(&fake, afpOpenVol) == 3);
+        CHECK(other->dtrefnum == 0);
+        close_session(&fake, server, volume, fp);
+    }
+    {
         /* A reconnect whose login the server refuses fails with EACCES,
          * whatever the connect before it left in errno. */
         char mesg[MAX_ERROR_LEN];
@@ -495,6 +638,45 @@ int main(int argc, char **argv)
         close_session(&fake, server, volume, fp);
     }
     {
+        /* A suspend the server refuses clears the ending mark it set */
+        struct params_in_thread p;
+        pthread_t sleeper;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.refuse = afpZzzzz;
+        fake.hold = afpZzzzz;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        p.server = server;
+        CHECK(pthread_create(&sleeper, NULL, suspend_once, &p) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        CHECK(afpc_dsi_is_ending(server));
+        afp_fake_server_release(&fake);
+        pthread_join(sleeper, NULL);
+        CHECK(p.result == -1);
+        CHECK(!afpc_dsi_is_ending(server));
+        drop_session(&fake, server);
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A suspend with no fork open reconnects a dropped connection first */
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        ml_close(volume, fp);
+        free(fp);
+        drop_session(&fake, server);
+        CHECK(afp_server_suspend(server) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        CHECK(afp_fake_server_count(&fake, afpZzzzz) == 1);
+        afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
         /* A request on an ended session's fork number fails with EIO unsent,
          * whatever the record holds, as a new session may reuse the number. */
         memset(&fake, 0, sizeof(fake));
@@ -535,14 +717,13 @@ int main(int argc, char **argv)
         p.server = server;
         pthread_mutex_lock(&server->send_mutex);
         CHECK(pthread_create(&asker, NULL, params_once, &p) == 0);
-        /* Queued, the request is past the send's first test, and waits for
-         * its frame's turn. */
+        /* Held at the wire lock, the request is past the send's first test. */
         CHECK(wait_for_queued(server) == 1);
         CHECK(afp_server_reconnect_try_begin(server));
         pthread_mutex_unlock(&server->send_mutex);
         pthread_join(asker, NULL);
         afp_server_reconnect_end(server);
-        CHECK(p.result == -EIO);
+        CHECK(p.result == AFP_NEVER_LEFT);
         CHECK(afp_fake_server_count(&fake, afpGetSrvrParms) == 1);
         close_session(&fake, server, volume, fp);
     }
@@ -566,7 +747,43 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_count(&fake, afpDisconnectOldSession) == 1);
         CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
         CHECK(server->num_unclosed_forks == 0);
-        afp_logout(server, 1);
+        afp_logout(server);
+        afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* A reconnect's sweep keeps only the kept close that never left; the
+         * server holds the first close across a sleep and a drop. */
+        struct params_in_thread p;
+        struct afp_file_info *second;
+        pthread_t reconnecter;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpCloseFork;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        CHECK(ml_open(volume, "/file", O_RDWR, &second) == 0);
+        /* The fake server numbers every fork alike. */
+        second->forkid = AFP_FAKE_SERVER_FORK + 1;
+        afp_server_set_suspended(server, 1);
+        drop_session(&fake, server);
+        CHECK(ml_close(volume, fp) == -EIO);
+        CHECK(ml_close(volume, second) == -EIO);
+        free(fp);
+        free(second);
+        CHECK(server->num_unclosed_forks == 2);
+        afp_server_set_suspended(server, 0);
+        p.server = server;
+        CHECK(pthread_create(&reconnecter, NULL, reconnect_once, &p) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        afp_server_set_suspended(server, 1);
+        drop_session(&fake, server);
+        afp_fake_server_release(&fake);
+        pthread_join(reconnecter, NULL);
+        CHECK(p.result == 0);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
+        CHECK(server->num_unclosed_forks == 1);
+        CHECK(server->unclosed_forks[0].forkid == AFP_FAKE_SERVER_FORK + 1);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
@@ -601,7 +818,7 @@ int main(int argc, char **argv)
         afp_server_set_suspended(server, 0);
         CHECK(afp_server_reconnect(server, mesg, &len, sizeof(mesg)) == 0);
         CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
-        afp_logout(server, 1);
+        afp_logout(server);
         afp_server_remove(server);
         afp_fake_server_stop_listening(&fake);
     }
@@ -624,7 +841,7 @@ int main(int argc, char **argv)
         afp_fake_server_stop_listening(&fake);
     }
     {
-        /* A request to continue whose wait expires counts as refused: its
+        /* A continue given up at DSI_REPLY_WAIT, 120 s, counts as refused: its
          * connection carries a logout, and a new session logs in on another. */
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
@@ -659,21 +876,141 @@ int main(int argc, char **argv)
         close_session(&fake, server, volume, fp);
     }
     {
-        /* A logout whose reconnect starts a new session goes out there and
-         * ends that session, as it names nothing of the old one. */
+        /* A dropped connection's logout never leaves and starts no reconnect */
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
-        fake.refuse = afpDisconnectOldSession;
-        fake.refusal = kFPMiscErr;
         CHECK(afp_fake_server_listen(&fake) == 0);
         server = open_session(&fake, &volume, &fp);
         drop_session(&fake, server);
-        CHECK(afp_logout(server, 1) == 0);
-        CHECK(wait_for_logout(&fake) == 1);
+        CHECK(afp_logout(server) == AFP_NEVER_LEFT);
+        CHECK(!afp_server_reconnect_is_in_progress(server));
+        CHECK(server->connect_state == SERVER_STATE_DISCONNECTED);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 0);
+        CHECK(server->stats.commands[afpLogout] == 0);
+        CHECK(fake.accepted == 2);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A session's logout returns once the server has ended the connection:
+         * the server answers the logout and holds its close. */
+        struct logout_in_thread l;
+        pthread_t logging_out;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold_close = 1;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
         ml_close(volume, fp);
         free(fp);
-        afp_server_remove(server);
+        l.server = server;
+        l.returned = 0;
+        CHECK(pthread_create(&logging_out, NULL, logout_once, &l) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
+        sleep_ms(100);
+        CHECK(!__atomic_load_n(&l.returned, __ATOMIC_ACQUIRE));
+        afp_fake_server_release(&fake);
+        pthread_join(logging_out, NULL);
+        CHECK(l.result == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
         afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* A session marked ending reconnects only once the mark is cleared */
+        char mesg[MAX_ERROR_LEN];
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        drop_session(&fake, server);
+        afpc_dsi_mark_ending(server);
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == -EIO);
+        errno = 0;
+        CHECK(afp_server_reconnect(server, mesg, &len, sizeof(mesg)) == 1);
+        CHECK(errno == ECONNABORTED);
+        CHECK(!afp_server_reconnect_is_in_progress(server));
+        CHECK(fake.accepted == 2);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
+        afpc_dsi_clear_ending(server);
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
+        CHECK(written == sizeof(data));
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A session whose connect wiped its login's password starts no
+         * reconnect until the password is back, as the FUSE daemon puts it. */
+        char mesg[MAX_ERROR_LEN];
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session_with(&fake, login_password(), &volume, &fp);
+        CHECK(server->password[0] == '\0');
+        drop_session(&fake, server);
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == -EIO);
+        errno = 0;
+        CHECK(afp_server_reconnect(server, mesg, &len, sizeof(mesg)) == 1);
+        CHECK(errno == EACCES);
+        CHECK(!afp_server_reconnect_is_in_progress(server));
+        CHECK(fake.accepted == 2);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
+        snprintf(server->password, sizeof(server->password), "%s",
+                 login_password());
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
+        CHECK(written == sizeof(data));
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A session whose login sent an empty password still reconnects */
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session_with(&fake, "", &volume, &fp);
+        CHECK(server->using_uam == UAM_CLEARTXTPASSWRD);
+        drop_session(&fake, server);
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0
+              && afp_fake_server_count(&fake, afpLogin) == 2);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A guest session whose connect wiped a password still reconnects */
+        struct afp_connection_request request;
+        char mesg[MAX_ERROR_LEN];
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        memset(&request, 0, sizeof(request));
+        afp_default_url(&request.url);
+        snprintf(request.url.servername, sizeof(request.url.servername),
+                 "127.0.0.1");
+        request.url.port = ntohs(fake.listen_addr.sin_port);
+        snprintf(request.url.username, sizeof(request.url.username), "nobody");
+        snprintf(request.url.password, sizeof(request.url.password), "%s",
+                 login_password());
+        request.uam_mask = UAM_NOUSERAUTHENT | UAM_CLEARTXTPASSWRD;
+        server = afp_server_full_connect(NULL, &request);
+        CHECK(server != NULL);
+        CHECK(server->using_uam == UAM_NOUSERAUTHENT);
+        CHECK(server->password[0] == '\0');
+        volume = find_volume_by_name(server, "vol");
+        CHECK(volume != NULL);
+        CHECK(afp_connect_volume(volume, server, mesg, &len, sizeof(mesg))
+              == 0);
+        CHECK(ml_open(volume, "/file", O_RDWR, &fp) == 0);
+        drop_session(&fake, server);
+        written = 0;
+        CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
+        CHECK(written == sizeof(data));
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        close_session(&fake, server, volume, fp);
     }
     {
         /* A new session that forgets a copy's target while the server copies
@@ -739,9 +1076,118 @@ int main(int argc, char **argv)
         close_session(&fake, server, volume, fp);
     }
     {
-        /* An unmount whose fork close reconnects into a new session leaves
-         * its volume closed and unmounted, so a second unmount does nothing.
-         * The hold keeps the removed server's volume to look at. */
+        /* A last volume's unmount on a dropped connection with no fork open
+         * starts no reconnect; a front end's refusal clears the ending mark. */
+        libafpclient_register(&unmounting_client);
+
+        for (int refused = 0; refused <= 1; refused++) {
+            memset(&fake, 0, sizeof(fake));
+            fake.status_flags = FAKE_FLAGS;
+            CHECK(afp_fake_server_listen(&fake) == 0);
+            server = open_session(&fake, &volume, &fp);
+            ml_close(volume, fp);
+            free(fp);
+            afp_server_hold(server);
+            drop_session(&fake, server);
+            unmount_seen.answer = refused ? -1 : 0;
+            unmount_seen.ending = -1;
+            unmount_seen.attached = -1;
+            CHECK(afp_unmount_volume(volume) == unmount_seen.answer);
+            CHECK(unmount_seen.ending == 1);
+            CHECK(unmount_seen.attached == AFP_VOLUME_DETACHING);
+            CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
+
+            if (refused) {
+                CHECK(!afpc_dsi_is_ending(server));
+                CHECK(volume->attached == AFP_VOLUME_ATTACHED);
+                CHECK(volume->mounted == AFP_VOLUME_MOUNTED);
+                afp_logout(server);
+                afp_server_remove(server);
+            }
+
+            afp_server_release(server);
+            afp_fake_server_stop_listening(&fake);
+        }
+
+        libafpclient_register(&quiet_client);
+    }
+    {
+        /* Only the unmount of a session's last volume ends the session */
+        struct afp_volume *other;
+        char mesg[MAX_ERROR_LEN];
+        unsigned int len = 0;
+        libafpclient_register(&unmounting_client);
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.second_volume = 1;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        ml_close(volume, fp);
+        free(fp);
+        other = find_volume_by_name(server, "vol2");
+        CHECK(other != NULL);
+        CHECK(afp_connect_volume(other, server, mesg, &len, sizeof(mesg))
+              == 0);
+        afp_server_hold(server);
+        unmount_seen.answer = 0;
+        unmount_seen.ending = -1;
+        CHECK(afp_unmount_volume(volume) == 0);
+        CHECK(unmount_seen.ending == 0);
+        CHECK(other->attached == AFP_VOLUME_ATTACHED);
+        CHECK(!afpc_dsi_is_ending(server));
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 0);
+        CHECK(afp_unmount_volume(other) == 0);
+        CHECK(unmount_seen.ending == 1);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+        libafpclient_register(&quiet_client);
+    }
+    {
+        /* afpsld's disconnect detaches the volumes it marked, then logs out */
+        afp_set_auto_disconnect_on_unmount(0);
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        afp_server_hold(server);
+        afp_server_prepare_end(server);
+        CHECK(volume->attached == AFP_VOLUME_DETACHING);
+        CHECK(afp_unmount_all_volumes(server) == 0);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
+        CHECK(volume->attached == AFP_VOLUME_DETACHED);
+        CHECK(volume->open_forks == NULL);
+        CHECK(afp_server_logout(server) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+        afp_set_auto_disconnect_on_unmount(1);
+    }
+    {
+        /* afpsld's disconnect closes a file one client opened on a volume
+         * another client had detached, and takes its record off the list */
+        afp_set_auto_disconnect_on_unmount(0);
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        ml_close(volume, fp);
+        free(fp);
+        afp_server_hold(server);
+        CHECK(afp_detach_volume(volume) == 0);
+        CHECK(ml_open(volume, "/file", O_RDWR, &fp) == 0);
+        CHECK(afp_unmount_all_volumes(server) == 0);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 2);
+        CHECK(volume->open_forks == NULL);
+        CHECK(afp_server_logout(server) == 0);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+        afp_set_auto_disconnect_on_unmount(1);
+    }
+    {
+        /* An unmount with a fork open reconnects first, reopening no volume,
+         * and leaves no record of the file on the volume's lists; the hold
+         * keeps the removed server's volume to look at. */
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
         CHECK(afp_fake_server_listen(&fake) == 0);
@@ -755,8 +1201,155 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_count(&fake, afpOpenVol) == 1);
         CHECK(volume->mounted == AFP_VOLUME_UNMOUNTED);
         CHECK(volume->attached == AFP_VOLUME_DETACHED);
+        CHECK(volume->open_forks == NULL && volume->forgotten_forks == NULL);
         CHECK(afp_unmount_volume(volume) == -1);
         afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* An unmount waits for a running reconnect, redoing one that fails;
+         * the server holds the reconnect's login until the unmount begins. */
+        struct params_in_thread p;
+        struct unmount_in_thread u;
+        pthread_t reconnecter;
+        pthread_t unmounter;
+
+        for (int fails = 0; fails <= 1; fails++) {
+            memset(&fake, 0, sizeof(fake));
+            fake.status_flags = FAKE_FLAGS;
+            fake.hold = afpLogin;
+            fake.hold_skip = 1;
+
+            if (fails) {
+                fake.refuse = afpLogin;
+                fake.refuse_skip = 1;
+            }
+
+            CHECK(afp_fake_server_listen(&fake) == 0);
+            server = open_session(&fake, &volume, &fp);
+            afp_server_hold(server);
+            drop_session(&fake, server);
+            p.server = server;
+            CHECK(pthread_create(&reconnecter, NULL, reconnect_once, &p) == 0);
+            CHECK(afp_fake_server_wait_held(&fake) == 0);
+            u.volume = volume;
+            CHECK(pthread_create(&unmounter, NULL, unmount_once, &u) == 0);
+
+            /* The unmount has begun once it marks the volume unmounting. */
+            while (__atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE)
+                    == AFP_VOLUME_MOUNTED) {
+                sleep_ms(1);
+            }
+
+            afp_fake_server_release(&fake);
+            pthread_join(reconnecter, NULL);
+            pthread_join(unmounter, NULL);
+            CHECK(afp_fake_server_count(&fake, afpLogin) == (fails ? 3U : 2U));
+            CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
+            CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
+            CHECK(p.result == fails && u.result == 0);
+            afp_server_release(server);
+            afp_fake_server_stop_listening(&fake);
+        }
+    }
+    {
+        /* An unmount of a session left asleep, as a failed resume leaves it,
+         * waits for a running reconnect, whose login the server holds. */
+        struct params_in_thread p;
+        struct unmount_in_thread u;
+        pthread_t reconnecter;
+        pthread_t unmounter;
+        libafpclient_register(&unmounting_client);
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpLogin;
+        fake.hold_skip = 1;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        afp_server_hold(server);
+        drop_session(&fake, server);
+        p.server = server;
+        CHECK(pthread_create(&reconnecter, NULL, reconnect_once, &p) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        afp_server_set_suspended(server, 1);
+        unmount_seen.answer = 0;
+        unmount_seen.reconnecting = -1;
+        u.volume = volume;
+        CHECK(pthread_create(&unmounter, NULL, unmount_once, &u) == 0);
+
+        while (__atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE)
+                == AFP_VOLUME_MOUNTED) {
+            sleep_ms(1);
+        }
+
+        for (int i = 0; i < 5000 && !afpc_dsi_is_ending(server); i++) {
+            sleep_ms(1);
+        }
+
+        CHECK(afpc_dsi_is_ending(server));
+        afp_fake_server_release(&fake);
+        pthread_join(reconnecter, NULL);
+        pthread_join(unmounter, NULL);
+        CHECK(unmount_seen.reconnecting == 0);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
+        CHECK(afp_fake_server_count(&fake, afpLogout) == 1);
+        CHECK(p.result == 0 && u.result == 0);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+        libafpclient_register(&quiet_client);
+    }
+    {
+        /* A suspend of a session left asleep waits after its mark for a
+         * running reconnect, whose login the server holds. */
+        struct params_in_thread p;
+        struct params_in_thread z;
+        pthread_t reconnecter;
+        pthread_t sleeper;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpLogin;
+        fake.hold_skip = 1;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        ml_close(volume, fp);
+        free(fp);
+        drop_session(&fake, server);
+        p.server = server;
+        CHECK(pthread_create(&reconnecter, NULL, reconnect_once, &p) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        afp_server_set_suspended(server, 1);
+        z.server = server;
+        CHECK(pthread_create(&sleeper, NULL, suspend_once, &z) == 0);
+
+        for (int i = 0; i < 5000 && !afpc_dsi_is_ending(server); i++) {
+            sleep_ms(1);
+        }
+
+        CHECK(afpc_dsi_is_ending(server));
+        sleep_ms(100);
+        afp_fake_server_release(&fake);
+        pthread_join(reconnecter, NULL);
+        pthread_join(sleeper, NULL);
+        CHECK(p.result == 0 && z.result == 0);
+        CHECK(afp_fake_server_count(&fake, afpZzzzz) == 1);
+        CHECK(afp_server_is_suspended(server));
+        afp_server_remove(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* A kept close, its fork's record gone, makes an unmount reconnect */
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        afp_server_set_suspended(server, 1);
+        drop_session(&fake, server);
+        CHECK(ml_close(volume, fp) == -EIO);
+        free(fp);
+        afp_server_set_suspended(server, 0);
+        CHECK(afp_unmount_volume(volume) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
         afp_fake_server_stop_listening(&fake);
     }
     return test_tap_finish();

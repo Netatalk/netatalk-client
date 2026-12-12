@@ -38,7 +38,6 @@
 #include "lib/client.h"
 #include "lib/codepage.h"
 #include "lib/compat.h"
-#include "lib/dsi.h"
 #include "lib/mapping.h"
 #include "lib/uam_registry.h"
 #include "lib/utils.h"

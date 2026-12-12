@@ -48,7 +48,6 @@
 #include <glob.h>
 
 #include "lib/afp_internal.h"
-#include "lib/dsi.h"
 #include "lib/utils.h"
 #include "common/daemon_socket.h"
 
@@ -62,8 +61,9 @@ static int current_log_method = LOG_METHOD_SYSLOG;
 static int current_log_level = LOG_NOTICE;
 static int command_fd_global = -1;
 
-/* Forward declaration */
+/* Forward declarations */
 void close_commands(int command_fd);
+static void reap_children(void);
 
 static void wake_signal_handler(int signum)
 {
@@ -97,22 +97,51 @@ void fuse_stop_listener(void)
     }
 }
 
+/*!
+ * @brief Stop the listener and unmount every connected server's volumes
+ *
+ * Each server stays held: an unmount, here or on a mount's own thread, can
+ * log its session out and remove it.
+ */
 void fuse_forced_ending_hook(void)
 {
     struct afp_volume * volume;
+    struct afp_server **held;
+    size_t count;
     /* Close and unlink the command listener socket before unmounting */
     fuse_stop_listener();
+    held = afp_server_hold_listed(&count);
 
-    for (struct afp_server * s = get_server_base(); s;) {
-        /* Save next pointer before unmounting */
-        struct afp_server * next_server = s->next;
+    if (held == NULL) {
+        return;
+    }
 
-        if (s->connect_state == SERVER_STATE_CONNECTED) {
-            /* The last unmount's logout removes the server. */
-            afp_server_hold(s);
+    for (size_t n = 0; n < count; n++) {
+        struct afp_server *s = held[n];
 
+        if (__atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+                == SERVER_STATE_CONNECTED) {
             for (int i = 0; i < s->num_volumes; i++) {
                 volume = &s->volumes[i];
+#if defined(__APPLE__) || FUSE_USE_VERSION < 30
+                int running;
+                pthread_mutex_lock(&volume->startup_mutex);
+                running = volume->priv != NULL;
+                pthread_mutex_unlock(&volume->startup_mutex);
+
+                /* Its FUSE unmount would be refused: no reconnect or mark
+                 * starts for a logout that cannot follow. */
+                if (running) {
+                    char safe_mountpoint[PATH_MAX * 4];
+                    sanitize_text(volume->mountpoint, safe_mountpoint,
+                                  sizeof(safe_mountpoint));
+                    log_for_client(NULL, AFPFSD, LOG_NOTICE,
+                                   "%s stays mounted: this build cannot unmount it",
+                                   safe_mountpoint);
+                    continue;
+                }
+
+#endif
 
                 if (volume->mounted == AFP_VOLUME_MOUNTED) {
                     char safe_mountpoint[PATH_MAX * 4];
@@ -125,27 +154,51 @@ void fuse_forced_ending_hook(void)
 
                 afp_unmount_volume(volume);
             }
-
-            afp_server_release(s);
         }
 
-        s = next_server;
+        afp_server_release(s);
     }
+
+    free(held);
 }
 
+/*!
+ * @brief Stop a volume's FUSE mount, for the library's unmount of it
+ *
+ * The handle stays valid while startup_mutex is held: afp_destroy(), which
+ * libfuse calls before it frees the handle, clears it under the lock.
+ *
+ * @param[in,out] volume  the volume, which is unmounting
+ * @returns 0, or -1 for no volume or mount point, or for a FUSE mount that
+ *          this build cannot stop
+ */
 int fuse_unmount_volume(struct afp_volume * volume)
 {
+    char safe_mountpoint[PATH_MAX * 4];
+    struct fuse *fuse;
+    int destroyed;
+
     if (!volume || !volume->mountpoint[0]) {
         return -1;
     }
 
-    if (!volume->priv) {
-        char safe_mountpoint[PATH_MAX * 4];
-        sanitize_text(volume->mountpoint, safe_mountpoint,
-                      sizeof(safe_mountpoint));
+    sanitize_text(volume->mountpoint, safe_mountpoint,
+                  sizeof(safe_mountpoint));
+    pthread_mutex_lock(&volume->startup_mutex);
+    fuse = volume->priv;
+
+    if (fuse == NULL) {
+        destroyed = volume->destroyed_while_unmounting;
+        pthread_mutex_unlock(&volume->startup_mutex);
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "FUSE handle already cleared for %s - skipping unmount",
                        safe_mountpoint);
+
+        /* FUSE's destroy came during this unmount: its thread is ending. */
+        if (destroyed && !pthread_equal(pthread_self(), volume->thread)) {
+            pthread_join(volume->thread, NULL);
+        }
+
         return 0;
     }
 
@@ -153,37 +206,38 @@ int fuse_unmount_volume(struct afp_volume * volume)
     pthread_t self = pthread_self();
     pthread_t vol_thread = volume->thread;
     int is_same_thread = pthread_equal(self, vol_thread);
-    struct fuse *fuse = (struct fuse *)volume->priv;
-    char safe_mountpoint[PATH_MAX * 4];
-    sanitize_text(volume->mountpoint, safe_mountpoint,
-                  sizeof(safe_mountpoint));
-    log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                   "Stopping FUSE filesystem at %s", safe_mountpoint);
+    int wake_rc = 0;
     fuse_exit(fuse);
 
     /* fuse_exit() only marks the session as exiting.  Wake the FUSE thread
      * with SIGPIPE, matching libfuse's documented wake path, while main()
      * ensures SIGPIPE cannot terminate the daemon if libfuse has not installed
      * its handler yet.  The FUSE thread owns fuse_main() cleanup. */
-    if (!is_same_thread && volume->thread) {
-        int wake_rc = pthread_kill(vol_thread, SIGPIPE);
+    if (!is_same_thread && vol_thread) {
+        wake_rc = pthread_kill(vol_thread, SIGPIPE);
+    }
 
-        if (wake_rc != 0) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
-                           "Could not wake FUSE thread for %s: %s",
-                           safe_mountpoint, strerror(wake_rc));
-        }
+    pthread_mutex_unlock(&volume->startup_mutex);
+    log_for_client(NULL, AFPFSD, LOG_DEBUG,
+                   "Stopping FUSE filesystem at %s", safe_mountpoint);
 
+    if (wake_rc != 0) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "Could not wake FUSE thread for %s: %s",
+                       safe_mountpoint, strerror(wake_rc));
+    }
+
+    if (!is_same_thread && vol_thread) {
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "Waiting for FUSE thread to complete");
-        pthread_join(volume->thread, NULL);
-        volume->priv = NULL;
+        pthread_join(vol_thread, NULL);
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "FUSE thread completed for %s", safe_mountpoint);
     }
 
     return 0;
 #else
+    pthread_mutex_unlock(&volume->startup_mutex);
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "Programmatic unmount not supported on this platform");
     return -1;
@@ -234,18 +288,26 @@ struct manager_child {
     char socket_id[PATH_MAX];
     char mountpoint[PATH_MAX];
     char volumename[AFP_VOLUME_NAME_UTF8_LEN];
+    int ready_fd;   /*!< its ready pipe's read end, -1 once read or closed */
+    int told;       /*!< the exit has told it, or given up on it */
     struct manager_child *next;
 };
 
 static struct manager_child *child_list = NULL;
 
-/* How often the manager reaps ended daemons */
-#define MANAGER_SWEEP_USEC 500000
-
-/* The waits' poll step, and the longest a spawn waits for its mount point's
- * daemon to listen or end */
-#define SPAWN_WAIT_STEP_MS 20
+/* The longest a spawn waits for its mount point's daemon to listen or end */
 #define SPAWN_WAIT_LIMIT_MS 2000
+
+/* What a wait of the manager's ends with */
+#define MANAGER_FAILED (-1)
+#define MANAGER_TIMEOUT 0
+#define MANAGER_READY 1
+#define MANAGER_WOKEN 2
+
+/* A byte for each SIGCHLD, SIGINT and SIGTERM, which wakes the manager's
+ * wait, and whether one of the last two came */
+static int self_pipe[2] = { -1, -1 };
+static volatile sig_atomic_t manager_terminated = 0;
 
 #ifdef __linux__
 #if FUSE_USE_VERSION >= 30
@@ -254,6 +316,237 @@ static struct manager_child *child_list = NULL;
 #define FUSERMOUNT "fusermount"
 #endif
 #endif
+
+/*!
+ * @brief Take SIGCHLD, SIGINT or SIGTERM in the manager
+ *
+ * Async-signal-safe.
+ *
+ * @param[in] signum  the signal
+ */
+static void manager_signal(int signum)
+{
+    int saved_errno = errno;
+    ssize_t written;
+
+    if (signum != SIGCHLD) {
+        manager_terminated = 1;
+    }
+
+    /* A full pipe already holds a wake. */
+    written = write(self_pipe[1], "", 1);
+    (void) written;
+    errno = saved_errno;
+}
+
+/*!
+ * @brief Make the manager's self-pipe and take its signals
+ *
+ * No SA_RESTART: a signal ends a blocking call, and its byte the next wait.
+ * A SIGINT or SIGTERM inherited as ignored (a background job's) stays ignored.
+ *
+ * @returns 0, or -1 with errno set
+ */
+static int manager_signals(void)
+{
+    static const int taken[] = { SIGCHLD, SIGINT, SIGTERM };
+    struct sigaction sa;
+    sigset_t unblocked;
+
+    if (pipe(self_pipe) != 0) {
+        return -1;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        int flags = fcntl(self_pipe[i], F_GETFL, 0);
+
+        if (flags < 0 || fcntl(self_pipe[i], F_SETFL, flags | O_NONBLOCK) != 0
+                || fcntl(self_pipe[i], F_SETFD, FD_CLOEXEC) != 0) {
+            return -1;
+        }
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = manager_signal;
+    sigemptyset(&sa.sa_mask);
+    sigemptyset(&unblocked);
+
+    for (size_t i = 0; i < sizeof(taken) / sizeof(taken[0]); i++) {
+        struct sigaction old;
+
+        if (sigaction(taken[i], NULL, &old) != 0) {
+            return -1;
+        }
+
+        /* An inherited SIG_IGN of SIGCHLD would let no daemon be reaped. */
+        if ((taken[i] == SIGCHLD || old.sa_handler != SIG_IGN)
+                && sigaction(taken[i], &sa, NULL) != 0) {
+            return -1;
+        }
+
+        sigaddset(&unblocked, taken[i]);
+    }
+
+    /* The waits take these even if the manager started with them blocked. */
+    return sigprocmask(SIG_UNBLOCK, &unblocked, NULL);
+}
+
+/*!
+ * @brief Set a deadline some milliseconds from now
+ *
+ * @param[out] deadline  receives the time, on CLOCK_MONOTONIC
+ * @param[in]  ms        the milliseconds, 0 or more
+ */
+static void deadline_in(struct timespec *deadline, int ms)
+{
+    clock_gettime(CLOCK_MONOTONIC, deadline);
+    deadline->tv_sec += ms / 1000;
+    deadline->tv_nsec += (long)(ms % 1000) * 1000000L;
+
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
+/*!
+ * @brief Give the milliseconds left until a deadline
+ *
+ * @param[in] deadline  the time, on CLOCK_MONOTONIC
+ * @returns the milliseconds, 0 once it has passed
+ */
+static int ms_left(const struct timespec *deadline)
+{
+    struct timespec now;
+    long long left;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    left = (long long)(deadline->tv_sec - now.tv_sec) * 1000
+           + (deadline->tv_nsec - now.tv_nsec) / 1000000;
+    return left > 0 ? (int) left : 0;
+}
+
+/*!
+ * @brief Wait in one select() on the self-pipe and a descriptor
+ *
+ * EINTR is retried: the handler's byte then ends the wait.
+ *
+ * @param[in] fd          the descriptor to wait for, or -1 for none
+ * @param[in] timeout_ms  the longest wait, or -1 for none
+ * @returns MANAGER_READY when fd can be read, MANAGER_WOKEN when the self-pipe
+ *          woke it (now drained), MANAGER_TIMEOUT, or MANAGER_FAILED
+ */
+static int manager_wait(int fd, int timeout_ms)
+{
+    struct timespec deadline = { 0, 0 };
+    int top = fd > self_pipe[0] ? fd : self_pipe[0];
+
+    if (timeout_ms >= 0) {
+        deadline_in(&deadline, timeout_ms);
+    }
+
+    for (;;) {
+        struct timeval left = { 0, 0 };
+        struct timeval *limit = NULL;
+        fd_set rds;
+        int ret;
+        FD_ZERO(&rds);
+        FD_SET(self_pipe[0], &rds);
+
+        if (fd >= 0) {
+            FD_SET(fd, &rds);
+        }
+
+        if (timeout_ms >= 0) {
+            int ms = ms_left(&deadline);
+            left.tv_sec = ms / 1000;
+            left.tv_usec = (ms % 1000) * 1000;
+            limit = &left;
+        }
+
+        ret = select(top + 1, &rds, NULL, NULL, limit);
+
+        if (ret < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (ret < 0) {
+            return MANAGER_FAILED;
+        }
+
+        if (ret == 0) {
+            return MANAGER_TIMEOUT;
+        }
+
+        if (FD_ISSET(self_pipe[0], &rds)) {
+            char bytes[16];
+
+            /* The pipe is non-blocking: the reads end once it is empty. */
+            while (read(self_pipe[0], bytes, sizeof(bytes)) > 0) {
+                continue;
+            }
+
+            return MANAGER_WOKEN;
+        }
+
+        return MANAGER_READY;
+    }
+}
+
+/*!
+ * @brief Connect to a daemon's socket without waiting
+ *
+ * An AF_UNIX connect never pends: a full listen queue refuses it, with
+ * EAGAIN on Linux and ECONNREFUSED on FreeBSD and macOS. A socket whose
+ * listener runs as another user is no daemon of the manager's.
+ *
+ * @param[in] path  the socket's path
+ * @returns the connected socket, made blocking again, or -1 with errno set,
+ *          EPERM for another user's listener
+ */
+static int connect_nonblocking(const char *path)
+{
+    struct sockaddr_un sa;
+    uid_t peer;
+    int error;
+    int flags;
+    int sock;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+
+    if (strlcpy(sa.sun_path, path, sizeof(sa.sun_path))
+            >= sizeof(sa.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    if ((sock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) {
+        return -1;
+    }
+
+    flags = fcntl(sock, F_GETFL, 0);
+
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) != 0
+            || connect(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0
+            || fcntl(sock, F_SETFL, flags) != 0) {
+        error = errno;
+        close(sock);
+        errno = error;
+        return -1;
+    }
+
+    if (afpfsd_ipc_peer_uid(sock, &peer) != 0 || peer != geteuid()) {
+        char safe_path[PATH_MAX * 4];
+        close(sock);
+        sanitize_text(path, safe_path, sizeof(safe_path));
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "Socket %s: another user listens on it; refused",
+                       safe_path);
+        errno = EPERM;
+        return -1;
+    }
+
+    return sock;
+}
 
 static int append_text(char *text, size_t size, int *pos, const char *src)
 {
@@ -308,40 +601,38 @@ static int send_response(int client_fd, char result, const void *data,
     return 0;
 }
 
-/* Send exit command to a socket path */
-static void send_exit_to_socket(const char *socket_path)
+/*!
+ * @brief Tell the daemon at a socket to exit, by a connect that never waits
+ *
+ * It reads no answer: a daemon that reads EXIT ends.
+ *
+ * @param[in] socket_path  the daemon's socket
+ * @returns 0 once told, or -1 with errno set when the socket refuses, is
+ *          gone, or takes no command
+ */
+static int send_exit_to_socket(const char *socket_path)
 {
-    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    unsigned char cmd = AFPFSD_IPC_COMMAND_EXIT;
+    int sock = connect_nonblocking(socket_path);
+    int error;
+    int rc;
 
     if (sock < 0) {
-        return;
+        return -1;
     }
 
-    struct sockaddr_un sa;
+    rc = afpfsd_ipc_write_all(sock, &cmd, sizeof(cmd));
+    error = errno;
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sun_family = AF_UNIX;
-    size_t len = strnlen(socket_path, sizeof(sa.sun_path));
-
-    if (len >= sizeof(sa.sun_path)) {
-        goto out;
+    if (rc < 0) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "Could not send exit command to child daemon");
     }
 
-    memcpy(sa.sun_path, socket_path, len + 1);
-
-    if (connect(sock, (struct sockaddr *)&sa,
-                sizeof(sa.sun_family) + len + 1) == 0) {
-        unsigned char cmd = AFPFSD_IPC_COMMAND_EXIT;
-
-        if (afpfsd_ipc_write_all(sock, &cmd, sizeof(cmd)) < 0) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
-                           "Could not send exit command to child daemon");
-        }
-    }
-
-out:
     shutdown(sock, SHUT_RDWR);
     close(sock);
+    errno = error;
+    return rc;
 }
 
 /* Find child by mountpoint */
@@ -382,31 +673,24 @@ static struct manager_child *find_child_by_mountpoint(const char *mountpoint,
     return NULL;
 }
 
-/* Connect to a child daemon's socket */
+/*!
+ * @brief Connect to a mount's daemon, by a connect that never waits
+ *
+ * A refusal answers the client as a daemon that cannot be reached.
+ *
+ * @param[in] socket_path  the daemon's socket
+ * @param[in] mountpoint   its mount point, for the client's answer
+ * @param[in] client_fd    connected socket of the client, or -1 for none
+ * @returns the connected socket, blocking, or -1 once the client, if any,
+ *          has been answered
+ */
 static int connect_to_child_socket(const char *socket_path,
                                    const char *mountpoint,
                                    int client_fd)
 {
-    int child_sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    int child_sock = connect_nonblocking(socket_path);
 
-    if (child_sock < 0) {
-        if (client_fd >= 0 &&
-                send_response(client_fd, AFPFSD_IPC_RESULT_ERROR,
-                              NULL, 0) < 0) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
-                           "Failed to send socket error response to client");
-        }
-
-        return -1;
-    }
-
-    struct sockaddr_un child_addr;
-
-    memset(&child_addr, 0, sizeof(child_addr));
-    child_addr.sun_family = AF_UNIX;
-
-    if (strlcpy(child_addr.sun_path, socket_path,
-                sizeof(child_addr.sun_path)) >= sizeof(child_addr.sun_path)) {
+    if (child_sock < 0 && errno == ENAMETOOLONG) {
         if (client_fd >= 0) {
             char text[1024];
             char safe_mountpoint[PATH_MAX * 4];
@@ -426,12 +710,10 @@ static int connect_to_child_socket(const char *socket_path,
             }
         }
 
-        close(child_sock);
         return -1;
     }
 
-    if (connect(child_sock, (struct sockaddr *)&child_addr,
-                sizeof(child_addr.sun_family) + strlen(child_addr.sun_path) + 1) < 0) {
+    if (child_sock < 0) {
         if (client_fd >= 0) {
             char text[1024];
             int len = sizeof(text);
@@ -451,7 +733,6 @@ static int connect_to_child_socket(const char *socket_path,
             }
         }
 
-        close(child_sock);
         return -1;
     }
 
@@ -481,13 +762,30 @@ static int send_child_command(int child_sock, unsigned char command,
     return afpfsd_ipc_write_all(child_sock, message, length + 1);
 }
 
-/* Forward response from child daemon to client */
+/*!
+ * @brief Wait for a mount's daemon's answer and pass it to the client
+ *
+ * The wait has no timer: the daemon's end, or a termination, ends it with an
+ * error to the client.
+ *
+ * @param[in] child_sock  connected socket of the mount's daemon
+ * @param[in] client_fd   connected socket of the client
+ * @returns 0, or -1 when the exchange with either fails
+ */
 static int forward_child_response(int child_sock, int client_fd)
 {
     struct afpfsd_ipc_response response;
     char *buffer = NULL;
+    int woke;
 
-    if (afpfsd_ipc_read_all(child_sock, &response, sizeof(response)) < 0) {
+    while ((woke = manager_wait(child_sock, -1)) == MANAGER_WOKEN
+            && !manager_terminated) {
+        reap_children();
+    }
+
+    if (woke != MANAGER_READY
+            || afpfsd_ipc_read_all(child_sock, &response,
+                                   sizeof(response)) < 0) {
         goto child_error;
     }
 
@@ -526,12 +824,24 @@ child_error:
     return -1;
 }
 
+/*!
+ * @brief Record a daemon the manager started, with its ready pipe
+ *
+ * Without memory for a record, the daemon runs on unrecorded.
+ *
+ * @param[in] pid         the daemon's process
+ * @param[in] socket_id   the socket it listens on
+ * @param[in] mountpoint  the mount point it serves
+ * @param[in] volumename  the volume it mounts, or NULL
+ * @param[in] ready_fd    its ready pipe's read end, which the call takes over
+ */
 static void add_child(pid_t pid, const char *socket_id, const char *mountpoint,
-                      const char *volumename)
+                      const char *volumename, int ready_fd)
 {
     struct manager_child *child = malloc(sizeof(struct manager_child));
 
     if (!child) {
+        close(ready_fd);
         return;
     }
 
@@ -540,10 +850,17 @@ static void add_child(pid_t pid, const char *socket_id, const char *mountpoint,
     strlcpy(child->mountpoint, mountpoint, sizeof(child->mountpoint));
     strlcpy(child->volumename, volumename ? volumename : "",
             sizeof(child->volumename));
+    child->ready_fd = ready_fd;
+    child->told = 0;
     child->next = child_list;
     child_list = child;
 }
 
+/*!
+ * @brief Forget a daemon, closing its ready pipe
+ *
+ * @param[in] pid  the daemon's process
+ */
 static void remove_child(pid_t pid)
 {
     struct manager_child **curr = &child_list;
@@ -552,6 +869,11 @@ static void remove_child(pid_t pid)
         if ((*curr)->pid == pid) {
             struct manager_child *to_free = *curr;
             *curr = (*curr)->next;
+
+            if (to_free->ready_fd >= 0) {
+                close(to_free->ready_fd);
+            }
+
             free(to_free);
             return;
         }
@@ -603,50 +925,80 @@ static int release_mount(const char *path)
  * @brief Test whether the mount at a path has lost its FUSE daemon
  *
  * The kernel answers ENOTCONN for a dead FUSE mount once it asks the daemon;
- * Linux answers stat() from attributes cached for attr_timeout. A child asks,
- * so a mount that never answers blocks only the child, which is killed, not
- * waited for.
+ * Linux answers stat() from attributes cached for attr_timeout.
  *
  * @param[in] path  the mount point
  * @returns 1 for a dead mount, 0 otherwise
  */
 static int mount_is_dead(const char *path)
 {
-    const struct timespec step = { 0, SPAWN_WAIT_STEP_MS * 1000000L };
-    int status;
-    pid_t pid = fork();
+    struct timespec deadline;
+    unsigned char dead = 0;
+    int verdict[2];
+    pid_t pid;
+
+    if (pipe(verdict) != 0) {
+        return 0;
+    }
+
+    pid = fork();
 
     if (pid < 0) {
+        close(verdict[0]);
+        close(verdict[1]);
         return 0;
     }
 
     if (pid == 0) {
+        close(verdict[0]);
         /* musl before 1.2.5 has the flag without statx(). */
 #if defined(AT_STATX_FORCE_SYNC) && defined(STATX_TYPE)
         struct statx stx;
-        _exit(statx(AT_FDCWD, path, AT_STATX_FORCE_SYNC, STATX_TYPE, &stx) != 0
-              && errno == ENOTCONN ? 0 : 1);
+        dead = statx(AT_FDCWD, path, AT_STATX_FORCE_SYNC, STATX_TYPE,
+                     &stx) != 0 && errno == ENOTCONN;
 #else
         struct stat st;
-        _exit(stat(path, &st) != 0 && errno == ENOTCONN ? 0 : 1);
+        dead = stat(path, &st) != 0 && errno == ENOTCONN;
 #endif
+        _exit(write(verdict[1], &dead, 1) == 1 ? 0 : 1);
     }
 
-    for (int waited = 0; waited < PROBE_WAIT_MS;
-            waited += SPAWN_WAIT_STEP_MS) {
-        pid_t ended = waitpid(pid, &status, WNOHANG);
+    close(verdict[1]);
+    deadline_in(&deadline, PROBE_WAIT_MS);
 
-        if (ended == pid) {
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    for (;;) {
+        int ms = ms_left(&deadline);
+        struct timeval left = { ms / 1000, (ms % 1000) * 1000 };
+        fd_set rds;
+        int ret;
+        FD_ZERO(&rds);
+        FD_SET(verdict[0], &rds);
+        ret = select(verdict[0] + 1, &rds, NULL, NULL, &left);
+
+        if (ret < 0 && errno == EINTR) {
+            continue;
         }
 
-        if (ended < 0 && errno != EINTR) {
-            return 0;
+        if (ret <= 0) {
+            break;
         }
 
-        nanosleep(&step, NULL);
+        /* A verdict, or the pipe's end: the child has done. */
+        if (read(verdict[0], &dead, 1) != 1) {
+            dead = 0;
+        }
+
+        close(verdict[0]);
+
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            continue;
+        }
+
+        return dead;
     }
 
+    close(verdict[0]);
+    /* A hung mount holds the child: it is killed, not waited for */
     kill(pid, SIGKILL);
     return 0;
 }
@@ -681,6 +1033,23 @@ int release_dead_mount(const char *path)
 }
 
 /*!
+ * @brief Find a recorded daemon by its process
+ *
+ * @param[in] pid  the daemon's process
+ * @returns its record, or NULL once it has been reaped
+ */
+static struct manager_child *find_child_by_pid(pid_t pid)
+{
+    struct manager_child *child = child_list;
+
+    while (child && child->pid != pid) {
+        child = child->next;
+    }
+
+    return child;
+}
+
+/*!
  * @brief Reap ended children; forget each daemon and release any mount it left
  *
  * Any child is reaped, so neither an unrecorded one nor an orphan that a
@@ -692,12 +1061,8 @@ static void reap_children(void)
     int status;
 
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-        struct manager_child *child = child_list;
+        const struct manager_child *child = find_child_by_pid(pid);
         char safe_mountpoint[PATH_MAX * 4];
-
-        while (child && child->pid != pid) {
-            child = child->next;
-        }
 
         if (child == NULL) {
             continue;
@@ -721,99 +1086,229 @@ static void reap_children(void)
     }
 }
 
-/* A daemon's exit unmounts and logs out, each a request of up to 5 s */
-#define EXIT_WAIT_MS 10000
+/*!
+ * @brief Whether a socket is a recorded daemon's
+ *
+ * @param[in] path  the socket's path
+ * @returns 1 for a recorded daemon's socket, 0 otherwise
+ */
+static int records_socket(const char *path)
+{
+    for (const struct manager_child *child = child_list; child;
+            child = child->next) {
+        if (strcmp(child->socket_id, path) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
 
 /*!
- * @brief Wait until every recorded daemon has ended, or a time has passed
+ * @brief Wait for a recorded daemon's ready byte, or its end
  *
- * @param[in] limit_ms  the longest wait, in milliseconds
+ * The byte comes once the daemon listens; its end comes as SIGCHLD.
+ *
+ * @param[in,out] child     the daemon's record, freed once it has ended
+ * @param[in]     limit_ms  the longest wait, in milliseconds
+ * @returns 1 on its byte, 0 once it has ended and been reaped, or -1 at the
+ *          limit or at a termination
  */
-static void wait_for_children(int limit_ms)
+static int await_ready(struct manager_child *child, int limit_ms)
 {
-    const struct timespec step = { 0, SPAWN_WAIT_STEP_MS * 1000000L };
-    reap_children();
+    struct timespec deadline;
+    pid_t pid = child->pid;
+    deadline_in(&deadline, limit_ms);
 
-    for (int waited = 0; child_list != NULL && waited < limit_ms;
-            waited += SPAWN_WAIT_STEP_MS) {
-        nanosleep(&step, NULL);
+    for (;;) {
+        int woke = manager_wait(child->ready_fd, ms_left(&deadline));
+
+        if (woke == MANAGER_READY) {
+            char byte;
+            ssize_t got;
+
+            do {
+                got = read(child->ready_fd, &byte, 1);
+            } while (got < 0 && errno == EINTR);
+
+            close(child->ready_fd);
+            child->ready_fd = -1;
+
+            if (got == 1) {
+                return 1;
+            }
+
+            /* Its end closed the pipe; SIGCHLD follows. */
+            continue;
+        }
+
+        if (woke != MANAGER_WOKEN || manager_terminated) {
+            return -1;
+        }
+
         reap_children();
+
+        if ((child = find_child_by_pid(pid)) == NULL) {
+            return 0;
+        }
     }
 }
 
 /*!
- * @brief Ask every mount daemon to exit; stop the recorded ones that do not
+ * @brief Tell each recorded daemon to exit, once
  *
- * A recorded daemon that ends is reaped, and any mount it left released.
+ * A daemon refuses while it starts, ends or is wedged; one still refusing
+ * at the deadline is killed.
+ *
+ * @param[in] deadline  the end of the exit's spawn wait, on CLOCK_MONOTONIC
  */
-static void cleanup_all_children(void)
+static void tell_recorded(const struct timespec *deadline)
 {
-    struct manager_child *child = child_list;
-    /* Also notify any stray per-mount daemons that were not tracked. */
-    {
-        glob_t g = {0};
-        char pattern[PATH_MAX];
-        int len = snprintf(pattern, sizeof(pattern), "%s-%d-*",
-                           AFPFSD_IPC_SOCKET_PATH, (int) geteuid());
+    for (;;) {
+        struct manager_child *child = child_list;
+        char safe_mountpoint[PATH_MAX * 4];
+        int ready;
 
-        if (len > 0 && (size_t)len < sizeof(pattern)) {
-            if (glob(pattern, 0, NULL, &g) == 0) {
-                for (size_t i = 0; i < g.gl_pathc; i++) {
-                    const char *path = g.gl_pathv[i];
+        while (child && child->told) {
+            child = child->next;
+        }
 
-                    /* Skip our own manager socket to avoid recursion. */
-                    if (strcmp(path, commandfilename) == 0) {
-                        continue;
-                    }
+        if (child == NULL) {
+            return;
+        }
 
-                    send_exit_to_socket(path);
-                }
+        if (send_exit_to_socket(child->socket_id) == 0) {
+            child->told = 1;
+            continue;
+        }
+
+        /* A reap in the wait can free any record: the walk starts over. */
+        ready = await_ready(child, ms_left(deadline));
+
+        if (manager_terminated) {
+            return;
+        }
+
+        /* A byte written long before reads the same: the send decides. */
+        if (ready >= 0) {
+            continue;
+        }
+
+        if (send_exit_to_socket(child->socket_id) != 0) {
+            sanitize_text(child->mountpoint, safe_mountpoint,
+                          sizeof(safe_mountpoint));
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "The daemon of %s gave no answer", safe_mountpoint);
+            kill(child->pid, SIGKILL);
+        }
+
+        child->told = 1;
+    }
+}
+
+/*!
+ * @brief Tell every mount daemon to exit, and wait for the recorded ones to end
+ *
+ * The wait for the ends has no timer: a slow end on a live server cannot be
+ * told from a hang.
+ */
+static void exit_all_daemons(void)
+{
+    struct timespec deadline;
+    const char **again = NULL;
+    size_t queued = 0;
+    glob_t g = {0};
+    char pattern[PATH_MAX];
+    int len = snprintf(pattern, sizeof(pattern), "%s-%d-*",
+                       AFPFSD_IPC_SOCKET_PATH, (int) geteuid());
+    deadline_in(&deadline, SPAWN_WAIT_LIMIT_MS);
+
+    if (len > 0 && (size_t)len < sizeof(pattern)
+            && glob(pattern, 0, NULL, &g) == 0) {
+        again = calloc(g.gl_pathc, sizeof(*again));
+
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            const char *path = g.gl_pathv[i];
+
+            /* The manager's own socket, and a recorded daemon's, which is
+             * told from its record */
+            if (strcmp(path, commandfilename) == 0 || records_socket(path)) {
+                continue;
             }
 
-            globfree(&g);
+            /* Linux's EAGAIN is a live daemon's full queue; any other
+             * refusal is mostly a stale name that a dead daemon left. */
+            if (send_exit_to_socket(path) != 0 && errno == EAGAIN && again) {
+                again[queued++] = path;
+            }
         }
     }
 
-    while (child) {
-        send_exit_to_socket(child->socket_id);
-        child = child->next;
+    tell_recorded(&deadline);
+
+    /* A full queue's second connect comes at the deadline. */
+    while (queued > 0 && !manager_terminated
+            && manager_wait(-1, ms_left(&deadline)) == MANAGER_WOKEN) {
+        reap_children();
     }
 
-    wait_for_children(EXIT_WAIT_MS);
-
-    for (child = child_list; child; child = child->next) {
-        kill(child->pid, SIGTERM);
+    for (size_t i = 0; i < queued && !manager_terminated; i++) {
+        if (send_exit_to_socket(again[i]) != 0) {
+            char safe_path[PATH_MAX * 4];
+            sanitize_text(again[i], safe_path, sizeof(safe_path));
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "The daemon at %s gave no answer", safe_path);
+        }
     }
 
-    wait_for_children(1000);
+    while (child_list != NULL && !manager_terminated) {
+        reap_children();
 
-    for (child = child_list; child; child = child->next) {
-        kill(child->pid, SIGKILL);
+        if (child_list != NULL && manager_wait(-1, -1) == MANAGER_FAILED) {
+            break;
+        }
     }
 
-    wait_for_children(1000);
-
-    while (child_list) {
-        remove_child(child_list->pid);
+    /* A termination during the exit ends its daemons too, unwaited for. */
+    if (manager_terminated) {
+        for (const struct manager_child *child = child_list; child;
+                child = child->next) {
+            kill(child->pid, SIGKILL);
+        }
     }
+
+    free(again);
+    globfree(&g);
 }
 
 /*!
  * @brief Start the daemon of a mount point and keep its record
  *
- * In the foreground the daemon keeps the pid that the manager waits for.
+ * In the foreground the daemon keeps the pid that the manager waits for. It
+ * writes a byte to its --ready-fd once it listens.
  *
  * @param[in] socket_id   the socket the daemon listens on
  * @param[in] mountpoint  the mount point it serves
  * @param[in] volumename  the volume it mounts, or NULL
- * @returns 0, or -1 when the fork fails
+ * @returns 0, or -1 when the pipe or the fork fails
  */
 static int start_mount_daemon(char *socket_id, const char *mountpoint,
                               const char *volumename)
 {
-    pid_t pid = fork();
+    char ready_arg[12];
+    int ready[2];
+    pid_t pid;
+
+    if (pipe(ready) != 0) {
+        return -1;
+    }
+
+    /* Only the write end crosses the daemon's exec. */
+    pid = fcntl(ready[0], F_SETFD, FD_CLOEXEC) == 0 ? fork() : -1;
 
     if (pid < 0) {
+        close(ready[0]);
+        close(ready[1]);
         return -1;
     }
 
@@ -823,8 +1318,9 @@ static int start_mount_daemon(char *socket_id, const char *mountpoint,
                                ? "stdout" : "syslog";
         /* Type cast away const for execvp() */
         char *log_level_str = (char *) log_level_to_string(current_log_level);
-        char *argv[9];
+        char *argv[11];
         int argc = 0;
+        snprintf(ready_arg, sizeof(ready_arg), "%d", ready[1]);
         argv[argc++] = "afpfsd";
         argv[argc++] = "--socket-id";
         argv[argc++] = socket_id;
@@ -833,6 +1329,8 @@ static int start_mount_daemon(char *socket_id, const char *mountpoint,
         argv[argc++] = "--loglevel";
         argv[argc++] = log_level_str;
         argv[argc++] = "--foreground";
+        argv[argc++] = "--ready-fd";
+        argv[argc++] = ready_arg;
         argv[argc] = NULL;
         execvp("afpfsd", argv);
         /* If exec fails */
@@ -840,7 +1338,8 @@ static int start_mount_daemon(char *socket_id, const char *mountpoint,
     }
 
     /* Parent process */
-    add_child(pid, socket_id, mountpoint, volumename);
+    close(ready[1]);
+    add_child(pid, socket_id, mountpoint, volumename, ready[0]);
     return 0;
 }
 
@@ -889,29 +1388,42 @@ static int unmount_without_daemon(int client_fd, const char *mountpoint)
  *
  * @param[in] mountpoint  the mount point
  * @returns 0 once no daemon of the mount point is left, 1 when one listens,
- *          -1 when one neither listens nor ends in time
+ *          -1 when one neither listens nor ends in time, or at a termination
  */
 static int wait_for_mount_daemon(const char *mountpoint)
 {
-    const struct timespec step = { 0, SPAWN_WAIT_STEP_MS * 1000000L };
-    const struct manager_child *child;
+    struct manager_child *child;
 
-    for (int waited = 0;
-            (child = find_child_by_mountpoint(mountpoint, -1)) != NULL;
-            waited += SPAWN_WAIT_STEP_MS) {
+    while ((child = find_child_by_mountpoint(mountpoint, -1)) != NULL) {
         int sock = connect_to_child_socket(child->socket_id, mountpoint, -1);
+        int ready;
 
         if (sock >= 0) {
             close(sock);
             return 1;
         }
 
-        if (waited >= SPAWN_WAIT_LIMIT_MS) {
-            return -1;
+        ready = await_ready(child, SPAWN_WAIT_LIMIT_MS);
+
+        /* A byte written long before reads the same: the connect decides. */
+        if (ready > 0) {
+            continue;
         }
 
-        nanosleep(&step, NULL);
-        reap_children();
+        if (ready < 0) {
+            if (manager_terminated) {
+                return -1;
+            }
+
+            sock = connect_to_child_socket(child->socket_id, mountpoint, -1);
+
+            if (sock < 0) {
+                return -1;
+            }
+
+            close(sock);
+            return 1;
+        }
     }
 
     return 0;
@@ -952,6 +1464,11 @@ static int handle_manager_command(int client_fd)
         int serving = request_is_valid ? wait_for_mount_daemon(req.mountpoint)
                       : 0;
 
+        /* A termination ends the manager; the client sees its socket end. */
+        if (manager_terminated) {
+            return -1;
+        }
+
         if (serving > 0) {
             /* The mount point's daemon answers the client's mount itself. */
             result = AFPFSD_IPC_RESULT_OK;
@@ -959,11 +1476,31 @@ static int handle_manager_command(int client_fd)
             log_for_client(NULL, AFPFSD, LOG_WARNING,
                            "A mount point's daemon neither listens nor ends");
         } else if (request_is_valid) {
+            struct manager_child *child;
+            int ready = 1;
             release_dead_mount(req.mountpoint);
             command_result = start_mount_daemon(req.socket_id, req.mountpoint,
                                                 req.volumename);
+            child = find_child_by_mountpoint(req.mountpoint, -1);
 
-            if (command_result == 0) {
+            /* Answered once it listens; a daemon left unrecorded runs on
+             * unwatched, for afpc to reach. */
+            if (child != NULL) {
+                ready = await_ready(child, SPAWN_WAIT_LIMIT_MS);
+            }
+
+            /* One that ended may have met a foreground daemon of the mount
+             * point on its socket, which then serves the mount. */
+            if (ready == 0) {
+                int sock = connect_nonblocking(req.socket_id);
+
+                if (sock >= 0) {
+                    close(sock);
+                    ready = 1;
+                }
+            }
+
+            if (command_result == 0 && ready > 0) {
                 result = AFPFSD_IPC_RESULT_OK;
             }
         }
@@ -1212,46 +1749,45 @@ static int handle_manager_command(int client_fd)
 /*!
  * @brief Run the manager, one client command at a time
  *
- * @returns 0 once asked to exit or when its wait fails, or -1 when the
- *          listener cannot be made
+ * A termination alone ends the manager and leaves its daemons running. An
+ * exit it has answered tells them to exit; a termination then kills its own.
+ *
+ * @returns 0 once asked to exit, at a termination or when its wait fails,
+ *          or -1 when the signals or the listener cannot be taken
  */
 static int run_manager_daemon(void)
 {
-    int listen_fd = startup_listener();
+    char safe_commandfilename[PATH_MAX * 4];
+    int exiting = 0;
+    int listen_fd;
+
+    if (manager_signals() != 0) {
+        log_for_client(NULL, AFPFSD, LOG_ERR,
+                       "Could not take the manager's signals: %s",
+                       strerror(errno));
+        return -1;
+    }
+
+    listen_fd = startup_listener();
 
     if (listen_fd < 0) {
         return -1;
     }
 
-    /* An inherited SIG_IGN would let no daemon be waited for. */
-    signal(SIGCHLD, SIG_DFL);
-    char safe_commandfilename[PATH_MAX * 4];
     sanitize_text(commandfilename, safe_commandfilename,
                   sizeof(safe_commandfilename));
     log_for_client(NULL, AFPFSD, LOG_NOTICE,
                    "Starting manager daemon on %s", safe_commandfilename);
 
-    while (1) {
-        fd_set rds;
-        FD_ZERO(&rds);
-        FD_SET(listen_fd, &rds);
-        struct timeval tv = {0, MANAGER_SWEEP_USEC};
+    while (!manager_terminated) {
         reap_children();
-        int ret = select(listen_fd + 1, &rds, NULL, NULL, &tv);
+        int woke = manager_wait(listen_fd, -1);
 
-        if (ret < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-
+        if (woke == MANAGER_FAILED) {
             break;
         }
 
-        if (ret == 0) {
-            continue;
-        }
-
-        if (FD_ISSET(listen_fd, &rds)) {
+        if (woke == MANAGER_READY) {
             struct sockaddr_un client_addr;
             socklen_t client_len = sizeof(client_addr);
             int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
@@ -1277,13 +1813,19 @@ static int run_manager_daemon(void)
 
             if (result == -2) {
                 /* Exit requested */
+                exiting = 1;
                 break;
             }
         }
     }
 
     close_commands(listen_fd);
-    cleanup_all_children();
+
+    /* An exit that was answered ends the daemons, a termination or not. */
+    if (exiting) {
+        exit_all_daemons();
+    }
+
     return 0;
 }
 

@@ -34,7 +34,6 @@
 #endif
 
 #include "afp_internal.h"
-#include "dsi.h"
 #include "uam_registry.h"
 #include "uams.h"
 #include "utils.h"

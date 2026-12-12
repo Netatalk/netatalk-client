@@ -25,7 +25,6 @@
 #include <string.h>
 
 #include "afp_internal.h"
-#include "dsi.h"
 #include "forklist.h"
 #include "midlevel.h"
 #include "utils.h"
@@ -82,36 +81,46 @@ int add_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
 }
 
 /*!
+ * @brief Take a record off a list of the volume's, under its lock
+ *
+ * @param[in,out] list  the list's head
+ * @param[in]     fp    the record
+ * @returns 1 when the list held it, 0 otherwise
+ */
+static int unlink_record(struct afp_file_info **list,
+                         const struct afp_file_info *fp)
+{
+    for (struct afp_file_info **link = list; *link;
+            link = &(*link)->largelist_next) {
+        if (*link == fp) {
+            *link = fp->largelist_next;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
  * @brief Take an open fork off the volume's list and its writable count
  *
+ * A record a new session left without its fork leaves its own list.
+ *
  * @param[in,out] volume  volume of the fork
- * @param[in]     fp      the fork's record, if the list holds it
+ * @param[in]     fp      the fork's record, if a list holds it
  */
 void remove_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
 {
-    struct afp_file_info * p, *prev = NULL;
     pthread_mutex_lock(&volume->open_forks_mutex);
 
-    for (p = volume->open_forks; p; p = p->largelist_next) {
-        if (p == fp) {
-            if (prev) {
-                prev->largelist_next = p->largelist_next;
-            } else {
-                volume->open_forks = p->largelist_next;
-            }
-
-            if (fp->writable) {
-                __atomic_sub_fetch(&volume->writable_forks, 1,
-                                   __ATOMIC_RELAXED);
-            }
-
-            goto done;
+    if (unlink_record(&volume->open_forks, fp)) {
+        if (fp->writable) {
+            __atomic_sub_fetch(&volume->writable_forks, 1, __ATOMIC_RELAXED);
         }
-
-        prev = p;
+    } else {
+        unlink_record(&volume->forgotten_forks, fp);
     }
 
-done:
     pthread_mutex_unlock(&volume->open_forks_mutex);
 }
 
@@ -180,8 +189,7 @@ void flush_dirty_forks_for_file(struct afp_volume * volume,
         int rc = afp_flushfork(volume,
                                afpc_dsi_fork(volume->server,
                                              records[i].session,
-                                             records[i].forkid),
-                               DSI_DEFAULT_TIMEOUT);
+                                             records[i].forkid));
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "flush_dirty_forks_for_file: flushed dirty fork %u with rc=%d",
                        records[i].forkid, rc);
@@ -268,11 +276,13 @@ int other_writer_open(struct afp_volume * volume, struct afp_file_info * fp)
 }
 
 /*!
- * @brief Whether a record is on a volume's open-fork list
+ * @brief Whether a record is on one of a volume's lists, whose records the
+ *        unmount frees
  *
  * @param[in] volume  the volume
  * @param[in] fp      the record
- * @returns 1 when listed, 0 when not
+ * @returns 1 for an open fork's record and for one a new session left
+ *          without its fork, 0 otherwise
  */
 int fork_is_listed(struct afp_volume *volume,
                    const struct afp_file_info *fp)
@@ -280,12 +290,14 @@ int fork_is_listed(struct afp_volume *volume,
     int listed = 0;
     pthread_mutex_lock(&volume->open_forks_mutex);
 
-    for (const struct afp_file_info *p = volume->open_forks; p;
+    for (const struct afp_file_info *p = volume->open_forks; p && !listed;
             p = p->largelist_next) {
-        if (p == fp) {
-            listed = 1;
-            break;
-        }
+        listed = p == fp;
+    }
+
+    for (const struct afp_file_info *p = volume->forgotten_forks;
+            p && !listed; p = p->largelist_next) {
+        listed = p == fp;
     }
 
     pthread_mutex_unlock(&volume->open_forks_mutex);
@@ -296,7 +308,8 @@ int fork_is_listed(struct afp_volume *volume,
  * @brief Forget the volume's forks as a reconnect starts a new session
  *
  * The new session may give their numbers to other files. A record left
- * without its fork fails reads and writes with EIO; its owner still frees it.
+ * without its fork fails reads and writes with EIO, and stays the volume's
+ * until its close or the unmount frees it.
  *
  * @param[in,out] volume  the volume
  */
@@ -307,7 +320,8 @@ void forget_open_forks(struct afp_volume * volume)
 
     for (struct afp_file_info *p = volume->open_forks; p; p = next) {
         next = p->largelist_next;
-        p->largelist_next = NULL;
+        p->largelist_next = volume->forgotten_forks;
+        volume->forgotten_forks = p;
         /* Request threads read the number without the list's lock, and a
          * close that finds none frees the record: the store comes last. */
         __atomic_store_n(&p->forkid, 0, __ATOMIC_RELEASE);
@@ -399,7 +413,7 @@ void close_unclosed_forks(struct afp_server *server)
             int rc = afp_closefork(server,
                                    afpc_dsi_fork(server, forks[i].session,
                                                  forks[i].forkid));
-            away = rc != kFPNoErr && afpc_dsi_fork_unsent();
+            away = rc == AFP_NEVER_LEFT;
         }
 
         if (away) {
@@ -426,7 +440,7 @@ int close_fork(struct afp_volume *volume, const struct afp_file_info *fp)
     unsigned short forkid = __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED);
     int rc = afp_closefork(server, afpc_dsi_fork(server, fp->session, forkid));
 
-    if (rc != kFPNoErr && afpc_dsi_fork_unsent()) {
+    if (rc == AFP_NEVER_LEFT) {
         keep_unclosed_fork(server, forkid, fp->session);
 
         /* A reconnect that ended meanwhile missed this fork. */
@@ -561,28 +575,36 @@ void exchange_opened_forks(struct afp_volume *volume,
 }
 
 /*!
- * @brief Close and free every fork still open on the volume, at unmount
+ * @brief Close and free every fork still open on the volume, and free the
+ *        records a new session left without their fork, at unmount
  *
- * Taking the list whole first frees every record even if a close reconnects;
+ * Taking the lists whole first frees every record even if a close reconnects;
  * an unsent close keeps its fork, as the session may outlive the volume.
  *
  * @param[in,out] volume  volume to unmount
  */
 void remove_fork_list(struct afp_volume * volume)
 {
-    struct afp_file_info *p, *next;
+    struct afp_file_info *p, *forgotten, *next;
     pthread_mutex_lock(&volume->open_forks_mutex);
     p = volume->open_forks;
     volume->open_forks = NULL;
+    forgotten = volume->forgotten_forks;
+    volume->forgotten_forks = NULL;
     __atomic_store_n(&volume->writable_forks, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&volume->open_forks_mutex);
     close_unclosed_forks(volume->server);
 
+    /* At unmount, the kernel drops the releases it has not sent. */
     for (; p; p = next) {
         next = p->largelist_next;
-        /* At unmount, the kernel drops the releases it has not sent. */
         ml_close_flush(volume, p);
         close_fork(volume, p);
         free(p);
+    }
+
+    for (; forgotten; forgotten = next) {
+        next = forgotten->largelist_next;
+        free(forgotten);
     }
 }

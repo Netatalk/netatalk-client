@@ -13,7 +13,7 @@
  * @file
  * @brief AFP server parameter, message, and sleep requests, and their replies
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: session.
  * Northbound: the session layer.
  * Southbound: the DSI layer.
@@ -130,8 +130,8 @@ int afp_getsrvrparms(struct afp_server *server)
     memcpy(&afp_getsrvrparms_request.dsi_header, &hdr, sizeof(struct dsi_header));
     afp_getsrvrparms_request.command = afpGetSrvrParms;
     return afpc_dsi_send(server, (char *) &afp_getsrvrparms_request,
-                         sizeof(afp_getsrvrparms_request),
-                         DSI_DEFAULT_TIMEOUT, afpGetSrvrParms, NULL);
+                         sizeof(afp_getsrvrparms_request), afpGetSrvrParms,
+                         NULL);
 }
 
 
@@ -207,6 +207,8 @@ int afp_getsrvrparms_reply(struct afp_server *server, char *msg,
         vol->server = server;
         dir_cache_init(vol);
         pthread_mutex_init(&vol->open_forks_mutex, NULL);
+        pthread_mutex_init(&vol->startup_mutex, NULL);
+        pthread_cond_init(&vol->startup_condition_cond, NULL);
         afp_open_lock_init(&vol->open_lock);
         p++;
         p += copy_from_pascal(vol->volume_name, p,
@@ -310,13 +312,12 @@ int afp_getsrvrmsg_reply(struct afp_server *server _U_,
  * @param[in]  server       the server
  * @param[in]  messagetype  AFPMESG_LOGIN or AFPMESG_SERVER
  * @param[in]  utf8         1 to ask for the message in UTF-8
- * @param[in]  wait         the reply's wait, as afpc_dsi_send() takes it
  * @param[out] mesg         receives AFP_LOGINMESG_LEN bytes, or NULL
  * @returns the server's AFP result, or afpc_dsi_send()'s error when the
  *          request fails
  */
 int afp_getsrvrmsg(struct afp_server *server, unsigned short messagetype,
-                   unsigned char utf8, int wait, char *mesg)
+                   unsigned char utf8, char *mesg)
 {
     int rc;
     struct afp_getsrvrmsg_request_packet {
@@ -336,7 +337,7 @@ int afp_getsrvrmsg(struct afp_server *server, unsigned short messagetype,
         htons(AFP_GETSRVRMSG_GETMSG | (utf8 ? AFP_GETSRVRMSG_UTF8 : 0));
     /* Get the message, and yes, we support UTF8 */
     rc = afpc_dsi_send(server, (char *) &afp_getsrvrmsg_request,
-                       sizeof(afp_getsrvrmsg_request), wait, afpGetSrvrMsg,
+                       sizeof(afp_getsrvrmsg_request), afpGetSrvrMsg,
                        (void *) mesg);
     return rc;
 }
@@ -362,6 +363,6 @@ int afp_zzzzz(struct afp_server *server)
     request.command = afpZzzzz;
     request.pad = 0;
     request.reserved = 0;
-    return afpc_dsi_send(server, (char *) &request,
-                         sizeof(request), DSI_DEFAULT_TIMEOUT, afpZzzzz, NULL);
+    return afpc_dsi_send(server, (char *) &request, sizeof(request), afpZzzzz,
+                         NULL);
 }

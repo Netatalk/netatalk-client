@@ -149,12 +149,68 @@ You should generally not use these functions.
 
 ### Protocol
 
-This is the raw API that exposes individual AFP functions, this
-includes things like afp_listextattr().
+This is the raw API that exposes individual AFP functions, such as afp_listextattr().
 
-These are implemented in lib/proto_* files and exposed in afp.h.
+Most calls are primitives: one call sends one AFP command and returns its reply. A sequence whose later commands
+need nothing from the earlier replies, or block no other command, is a pipelined operation: a type of its own in
+`proto_pipeline.c`, built on the primitives' request builders.
+
+A pipelined operation's ask sends its request and returns. Its caller keeps the request's record, a
+`struct afp_call`, and waits for the reply (`afp_call_wait()`), tests for it (`afp_call_done()`) or gives it up
+(`afp_call_give_up()`); it gives up every call it holds before the record's storage goes. The callers decide how
+far ahead to ask, when to stop and what an answer means: the directory cache's walk sends lookups of up to eight
+names in their directories together, and the low level, outside the volume's root and from AFP 3.1 on, asks a
+listing's first page with the directory's count, then the later pages ahead.
+
+The primitives are implemented in the lib/proto_*.c files, and both kinds are declared in
+lib/afp_internal.h. Besides the protocol layer, only the session layer's lib/afp.c, the event loop, the status
+text's request lines and the public transport's raw command call the DSI layer below it. The fork list and the
+mid level use two of its helpers, `afpc_dsi_fork()` and `afpc_dsi_unanswered()`.
 
 You should almost never use this set of functions.
+
+### DSI
+
+lib/dsi.c frames the requests of a session's connection and hands the server's replies to their parsers. Its
+call interface, lib/dsi_call.h, carries every request that gets a reply: `afpc_dsi_call_send()` puts a request
+on the wire, and `afpc_dsi_call_wait()`, `afpc_dsi_call_done()` and `afpc_dsi_call_give_up()` wait for its
+reply, test for it and give it up. The primitives' waited sends in lib/dsi.h, `afpc_dsi_send()` and its two
+siblings, are one such send and its wait, with the record on the caller's stack; `afpc_dsi_send_no_reply()`
+sends with none.
+
+Each connection has one ring of request slots, `DSI_RING_MAX` (128) of them, made with the server. Every request
+that gets a reply takes a slot, a logout sent without a wait among them; a tickle takes none. The ring holds as
+many requests as the server's replay cache has places, as its DSIOpenSession reply names them, 128 at most, so
+the client never has more requests out than a replay could cover; where the server names none, the ring holds
+128. A send that finds every place taken waits for one, every thread's sends alike, with no timer: only a
+reply, the place of a send refused before it left, or the connection's end frees a place. A reply ends its
+request's wait at once, in whatever order replies come; its slot frees once the server is done with every
+request sent before it too, never when its caller collects the reply. Turns, request IDs and the frames on
+the wire follow one order.
+
+A send returns 0 once its frame left whole. A frame that did not leave whole, or was refused before it left,
+returns `AFP_NEVER_LEFT`, or -EINVAL for a server removed or never set up and for a frame too long for the DSI
+length field. `afpc_dsi_unanswered()` counts `AFP_NEVER_LEFT` as no answer, as it counts every result but 0 and
+the AFP results from -5000 down, and `close_fork()` keeps a close that never left. A request sent and not
+answered ends with -EIO when its connection ends, or ETIMEDOUT at the connection's deadline.
+
+A connection has one deadline, which the event loop derives at each walk and never stores: the time of its
+reply clock's last restart, plus a length. Once the session end has shut the connection's write side after its
+logout, the length is `DSI_REPLY_WAIT` (120 seconds), whatever the ring holds. Otherwise a ring with no request
+out has no deadline, and the length is the oldest request's own wait: `DSI_REPLY_WAIT`, or none for FPCopyFile,
+FPSyncFork, FPFlushFork and FPMoveAndRename, whose work on the server's disks takes as long as it takes; once
+the server's session end or suspend has begun, `DSI_REPLY_WAIT` whatever the oldest request is. The clock
+restarts at a request written into a ring with none out, at each piece, of 64 KiB at most, that the socket takes
+of the oldest request's frame, at the end of every receive pass that took bytes of a reply, when a session end or
+a suspend begins, at the logout's half-close, and when a connecting connection gives a request up. The server's
+own frames, its tickles and attentions, restart nothing, and neither does a frame written behind the oldest. A
+thread that waits for a reply waits with no timer.
+
+At its deadline, a connection that is connecting gives its oldest request up with ETIMEDOUT, while that
+request's caller still waits for it, and restarts the clock. Every other expiry ends the connection, and every
+request out on it fails with ETIMEDOUT. The loop tickles a connected connection that is not half-closed once
+its last frame is `DSI_TICKLE_WAIT` (30 seconds) old. The public transport's raw command takes its caller's
+timeout as its wait, up to 65,535 seconds: 0 is `DSI_REPLY_WAIT`, and a negative timeout no limit.
 
 Other topics
 
@@ -180,6 +236,10 @@ network interruptions and reconnections.
 3. **Dynamic Behavior**:
    - If server advertises replay cache support → persistent request IDs enabled
    - If server doesn't support replay cache → legacy behavior (reset to 0 on reconnect)
+
+4. **Requests Within the Cache**: A connection to a server that names a replay cache never has more requests
+   out than the cache has places, as the DSI section above describes. A request given up keeps its place until
+   its reply comes. The status text counts the sends that waited, as `waited for a place`.
 
 ----
 
@@ -291,13 +351,24 @@ Compared to a single shared daemon with per-mount multi threading or multiplexin
 1. Client connects to manager socket `afpfsd-501` (NULL mountpoint)
 2. Sends `AFP_SERVER_COMMAND_EXIT`
 3. Manager daemon:
-   - Sends the exit command to every daemon socket of its user
-   - Waits up to 10 seconds for the daemons to unmount and end
-   - Sends SIGTERM to a recorded daemon that still runs, and SIGKILL a second later
-   - Waits for its children with `waitpid()`, and releases a mount that a daemon left
+   - Answers at once, and stops listening
+   - Sends the exit command once to every daemon of its user: each daemon it started from its record, every
+     other daemon socket from a scan of its user's sockets. It reads no answer: a mount daemon that reads the
+     command ends its sessions, unmounts and exits
+   - Gives a daemon it started that cannot be told yet, its socket not made, gone or refusing, until two
+     seconds into the exit to send its ready byte or to end. At the byte, or at the two seconds, it connects
+     once more; one refused again is logged as giving no answer and sent SIGKILL
+   - Passes over an unrecorded socket that refuses, mostly a stale name a dead daemon left, but for Linux's
+     full listen queue (EAGAIN), which gets one more connect at the two seconds and is logged if refused again
+   - Waits, with no timer, for the end of every daemon it started: each SIGCHLD wakes it through a self-pipe,
+     and the reap releases a mount that a daemon left. A daemon it did not start, a foreground mount's, is
+     told and not waited for
+   - At SIGINT or SIGTERM during the exit, sends SIGKILL to the daemons it started that still run
    - Exits manager daemon
 
-Result: All mounts unmounted cleanly, no orphaned processes
+Result: `afpc fs exit` returns at the manager's answer, before the daemons end. Unless a termination cuts it short, the
+manager ends once every daemon it started has ended and its mount is released. A daemon killed at the two seconds does
+not log its session out; a foreground mount's daemon ends on its own.
 
 **Key Functions**:
 
@@ -319,7 +390,8 @@ Result: All mounts unmounted cleanly, no orphaned processes
   - Listens on shared socket (e.g., `afpfsd-501`)
   - Handles `SPAWN_MOUNT`, `EXIT`, `PING` commands
   - Tracks child daemon PIDs in linked list
-  - Reaps dead children periodically via `waitpid(..., WNOHANG)`
+  - Reaps ended children with `waitpid(..., WNOHANG)` before each wait, which every SIGCHLD wakes through a
+    self-pipe
 
 - `main()` in `fuse/daemon.c`
   - Detects `--manager` flag → calls `run_manager_daemon()`

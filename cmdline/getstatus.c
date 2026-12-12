@@ -182,13 +182,13 @@ static int getstatus(char *address_string, unsigned int port)
         return -1;
     }
 
+    /* The server owns res now, and frees it with itself. */
     ret = afp_server_probe(res, &status, &answered);
 
     if (ret < 0) {
         errno = -ret;
         perror("Connecting to server");
         afp_server_release(server);
-        freeaddrinfo(res);
         return -1;
     }
 
@@ -282,14 +282,12 @@ static int getstatus(char *address_string, unsigned int port)
     if (!(server->supported_uams & UAM_NOUSERAUTHENT)) {
         printf("Shared volumes:\n\t(guest access not supported)\n");
         afp_server_release(server);
-        freeaddrinfo(res);
         return 0;
     }
 
     if (afp_server_connect(server, 0) != 0) {
         perror("Connecting to server");
         afp_server_release(server);
-        freeaddrinfo(res);
         return -1;
     }
 
@@ -298,14 +296,12 @@ static int getstatus(char *address_string, unsigned int port)
         fprintf(stderr,
                 "Connecting to server: another address answered the status\n");
         afp_server_remove(server);
-        freeaddrinfo(res);
         return -1;
     }
 
     if (afp_server_complete_connection(NULL, server, "", "", 0,
                                        UAM_NOUSERAUTHENT) == NULL) {
         /* afp_server_complete_connection calls afp_server_remove on failure */
-        freeaddrinfo(res);
         return -1;
     }
 
@@ -315,8 +311,7 @@ static int getstatus(char *address_string, unsigned int port)
         printf("\t%s\n", server->volumes[i].volume_name_printable);
     }
 
-    afp_server_logout(server, 1);
-    freeaddrinfo(res);
+    afp_server_logout(server);
     return 0;
 }
 

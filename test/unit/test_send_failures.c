@@ -291,9 +291,10 @@ static int utest_volume_open_fails_unmounted(void)
  *
  * The caller's listing is emptied, whatever count it held.
  *
+ * @param[in] name  the listed folder's AFP name in the root, "" for the root
  * @returns 0, or the number of the step that failed
  */
-static int utest_failed_listing_leaves_an_empty_list(void)
+static int utest_failed_listing_leaves_an_empty_list(const char *name)
 {
     struct afp_server *server;
     struct afp_volume volume;
@@ -307,7 +308,7 @@ static int utest_failed_listing_leaves_an_empty_list(void)
     memset(&files, 0, sizeof(files));
     files.count = 1;
 
-    if (ll_readdir(&volume, AFP_ROOT_DID, "", &files) != -EIO) {
+    if (ll_readdir(&volume, AFP_ROOT_DID, name, -1, &files) != -EIO) {
         ret = 2;
     } else if (files.count != 0 || files.entries != NULL) {
         ret = 3;
@@ -373,8 +374,11 @@ int main(int argc, char **argv)
              "a link's read the transport refused returns -EIO");
     TEST_int(utest_volume_open_fails_unmounted(), 0,
              "a volume open the transport refused leaves it unmounted");
-    TEST_int(utest_failed_listing_leaves_an_empty_list(), 0,
+    TEST_int(utest_failed_listing_leaves_an_empty_list(""), 0,
              "a listing the transport refused leaves an empty list");
+    TEST_int(utest_failed_listing_leaves_an_empty_list("dir"), 0,
+             "a folder's listing the transport refused at its first page "
+             "leaves an empty list");
     TEST_int(utest_appledouble_listing_fails_with_the_listing(), 0,
              "an AppleDouble listing fails with the listing beneath it");
     return test_tap_finish();

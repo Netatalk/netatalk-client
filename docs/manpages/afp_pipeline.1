@@ -1,0 +1,130 @@
+.Dd December 8, 2026
+.Dt AFP_PIPELINE 1
+.Os Netatalk Client
+.Sh NAME
+.Nm afp_pipeline
+.Nd Lookup benchmark with a window of requests in flight
+.Sh SYNOPSIS
+.Nm
+.Op Fl k Ar files
+.Op Fl N Ar netcsv
+.Op Fl n Ar lookups
+.Op Fl P Ar port
+.Op Fl w Ar window Ns Op , Ns Ar window ...
+.Fl u Ar user
+.Fl p Ar password
+.Ar host
+.Ar volume
+.Ar directory
+.Sh DESCRIPTION
+.Nm
+logs in to the AFP server at
+.Ar host
+through libafpclient, attaches
+.Ar volume
+and times lookups of the files
+.Pa f0 , f1
+and on in
+.Ar directory ,
+a path from the volume's root.
+Each lookup is one FPGetFileDirParms that names its file from the volume's
+root and asks for the node ID alone, the lightest lookup the Netatalk server
+serves, sent through the pipelined lookup the client itself uses.
+For each window,
+.Nm
+keeps up to that many lookups in flight and sends the next one as the oldest
+reply comes; a lookup that finds every place of the server's replay cache
+taken waits for a reply.
+The lookups go round the files.
+.Pp
+Before the first window it looks each file up once, one at a time, and
+writes no time for that pass: a missing file fails the run before any row.
+Every window runs in the one session, which logs out at the end.
+.Pp
+Results go to standard output; the library's warnings and errors and the
+program's diagnostics go to standard error.
+SIGINT or SIGTERM gives up the lookups in flight and ends the run with the
+rows of the windows before it written; a second one ends it at once.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl k Ar files
+How many files the lookups go round,
+.Pa f0
+upwards in
+.Ar directory ,
+1 or more (default: 64).
+.It Fl N Ar netcsv
+Write each window's TCP counts to the file
+.Ar netcsv
+too, as described below.
+.It Fl n Ar lookups
+Lookups to time per window, 1 or more (default: 1024).
+.It Fl P Ar port
+The server's port (default: 548).
+.It Fl p Ar password
+The password of
+.Ar user .
+.It Fl u Ar user
+The account to log in as.
+.It Fl w Ar window Ns Op , Ns Ar window ...
+The windows to run, in order: each is the number of lookups in flight at
+once, from 1 to 128 (default: 1).
+.El
+.Sh OUTPUT
+Standard output is CSV: a header row, then a row per window of
+.Bl -tag -width Ds
+.It Cm window
+the lookups in flight at once,
+.It Cm lookups
+the lookups the window made,
+.It Cm seconds
+the window's time, to the microsecond, and
+.It Cm lookups_per_second
+the lookups divided by the seconds.
+.El
+.Pp
+With
+.Fl N ,
+.Ar netcsv
+is CSV too: a header row, then a row per window of the session socket's TCP
+counts, which
+.Dv TCP_INFO
+gives before and after the window
+.Pq Xr tcp 7 :
+.Bl -tag -width Ds
+.It Cm window , lookups
+as above,
+.It Cm tx_segments , tx_bytes
+the segments sent, retransmissions included, and the payload bytes they
+carried,
+.It Cm rx_segments , rx_bytes
+the segments received, and the payload bytes received in order,
+.It Cm tx_segments_per_lookup , rx_segments_per_lookup
+the two segment counts divided by the window's lookups,
+.It Cm tx_bytes_per_lookup , rx_bytes_per_lookup
+the two byte counts divided by them, and
+.It Cm round_trip_ms
+the smallest round trip TCP has measured on the session as the window
+ends, in milliseconds.
+.El
+.Pp
+A window whose lookup fails ends the run, with the rows of the windows
+before it written.
+.Sh EXIT STATUS
+.Ex -std
+A failed connection, volume, lookup or TCP count, or a
+.Ar netcsv
+that cannot be written, exits with status 2; a usage error exits with
+status 1; a run that SIGINT or SIGTERM stops exits with 128 plus the
+signal's number.
+.Sh EXAMPLES
+Six windows against a server whose link
+.Xr tc-netem 8
+delays 1 ms each way, with the TCP counts:
+.Pp
+.Dl $ afp_pipeline -w 1,2,4,8,16,32 -N net.csv -u alice -p secret server Share pipeline > pipeline.csv
+.Sh SEE ALSO
+.Xr vfs_lantest 1 ,
+.Xr vfs_speedtest 1 ,
+.Xr tcp 7 ,
+.Xr tc-netem 8

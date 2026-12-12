@@ -12,17 +12,18 @@
  * @file
  * @brief FPGetUserInfo, FPMapID and FPMapName: user and group IDs and names
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: metadata.
  * Northbound: a volume's ID mapping.
  * Southbound: the DSI layer.
  */
 
-#include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "afp_replies.h"
 #include "compat.h"
 #include "dsi.h"
 #include "dsi_protocol.h"
@@ -71,7 +72,7 @@ int afp_getuserinfo(struct afp_server * server, int thisuser,
     request.bitmap = htons(bitmap);
     uidgid.bitmap = bitmap;
     ret = afpc_dsi_send(server, (char *) &request, sizeof(request),
-                        DSI_DEFAULT_TIMEOUT, afpGetUserInfo, (void *) &uidgid);
+                        afpGetUserInfo, (void *) &uidgid);
 
     if (ret != 0) {
         return ret;
@@ -188,7 +189,7 @@ int afp_mapid(struct afp_server * server, unsigned char subfunction,
     request.subfunction = subfunction;
     request.id = htonl(id);
     ret = afpc_dsi_send(server, (char *) &request, sizeof(request),
-                        DSI_DEFAULT_TIMEOUT, afpMapID, &mapped);
+                        afpMapID, &mapped);
     return ret;
 }
 
@@ -252,6 +253,16 @@ int afp_mapid_reply(struct afp_server *server _U_,
     return 0;
 }
 
+/*!
+ * @brief Ask the server for the ID of a user or group name with FPMapName
+ *
+ * @param[in]  server       the logged-in server
+ * @param[in]  subfunction  the name's kind and encoding
+ * @param[in]  name         the name
+ * @param[out] id           receives the ID
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_mapname(struct afp_server * server, unsigned char subfunction,
                 char *name, unsigned int *id)
 {
@@ -260,28 +271,24 @@ int afp_mapname(struct afp_server * server, unsigned char subfunction,
         uint8_t command;
         uint8_t subfunction;
     }  __attribute__((__packed__)) * request;
-    unsigned int len = sizeof(*request) +
-                       1 + strlen(name);
-    char *msg, *nameptr;
-    int ret;
+    size_t len = sizeof(*request) + 1 + strlen(name);
+    char frame[AFP_FRAME_MAX];
+    char *nameptr;
 
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    memset(msg, 0x4b, len);
-    nameptr = msg + sizeof(*request);
-    request = (void *) msg;
+    memset(frame, 0x4b, len);
+    nameptr = frame + sizeof(*request);
+    request = (void *) frame;
     copy_to_pascal(nameptr, name);
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request->dsi_header, &hdr, sizeof(struct dsi_header));
     request->command = afpMapName;
     request->subfunction = subfunction;
-    ret = afpc_dsi_send(server, (char *) request, len,
-                        DSI_DEFAULT_TIMEOUT, afpMapName, (void *) id);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, (int) len, afpMapName, (void *) id);
 }
 
 

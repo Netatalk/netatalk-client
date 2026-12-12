@@ -12,6 +12,7 @@
 #define AFPCLIENT_INTERNAL_H
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <netdb.h>
@@ -28,6 +29,7 @@
 #include "afp_protocol.h"
 #include "compat.h"
 #include "client.h"
+#include "dsi_call.h"
 #include "xattr.h"
 
 /* This is the maximum AFP version this library supports */
@@ -102,6 +104,8 @@ struct afp_listing {
     char *pool;
     uint32_t pool_used;
     uint32_t pool_cap;
+    /*! The bytes of the reply its last page came in */
+    uint32_t reply_size;
 };
 
 /*! @brief An open fork: the file it names and the open's client state */
@@ -240,16 +244,24 @@ struct afp_volume {
     /* Our journal of open forks, and how many of them are writable */
     struct afp_file_info *open_forks;
     unsigned int writable_forks;
+    /* Records a new session left without their fork, until a close or the
+     * unmount frees them */
+    struct afp_file_info *forgotten_forks;
     pthread_mutex_t open_forks_mutex;
     /* Read-locked by an open; write-locked by a copy, rename or exchange */
     pthread_rwlock_t open_lock;
 
-    /* Used to trigger startup */
+    /* The start of the volume's FUSE thread; made with the volume list */
     pthread_cond_t  startup_condition_cond;
-    pthread_mutex_t startup_mutex; /*!< guards starting, with the condition */
+    /*! guards starting, priv and destroyed_while_unmounting, with the
+     * condition: a leaf lock, under which no thread is joined */
+    pthread_mutex_t startup_mutex;
     int starting; /*!< 1 until the mount runs or its thread ends */
+    /*! FUSE's destroy came while an unmount of the volume was under way,
+     * which then joins the FUSE thread */
+    unsigned char destroyed_while_unmounting;
 
-    void *priv;   /* This is a private structure for fuse/cmdline, etc */
+    void *priv;   /* The FUSE handle, under startup_mutex */
     pthread_t thread; /* This is the per-volume thread */
 
     int mapping;
@@ -276,13 +288,70 @@ struct afpc_server_version {
 
 extern struct afp_versions afp_versions[];
 
+/* A connection never has more requests out than afpd's replay cache covers */
+#define DSI_RING_MAX 128U
+
+/* A slot is free, its request is the server's, or its reply is in */
+#define DSI_SLOT_FREE 0
+#define DSI_SLOT_OUT 1
+#define DSI_SLOT_DONE 2
+
+/*! @brief A request's place on the wire, in its connection's ring */
+struct dsi_slot {
+    /* Written once under the state lock, by the sender holding the wire
+     * lock, before it is OUT; read with no lock after a look-up */
+    uint64_t turn;              /*!< its place in the order sent */
+    unsigned short requestid;
+    /*! the AFP command, or the DSI command of DSI's own exchanges */
+    unsigned char command;
+    unsigned char dsi_command;  /*!< the DSI command its reply repeats */
+    /*! seconds the head may go without a reply, DSI_NO_LIMIT for none */
+    unsigned short wait;
+    unsigned int generation;    /*!< the connection it went out on */
+    /* Under the state lock */
+    unsigned char state;        /*!< DSI_SLOT_FREE, _OUT or _DONE */
+    /*! a receive pass is filling the caller's storage */
+    unsigned char receiving;
+    /*! the caller's record: NULL for no wait, once given up, after a failed
+     * write, at done, and at every free */
+    struct dsi_call *call;
+    /*! made with the ring; broadcast at each pass's end and at done */
+    pthread_cond_t done;
+};
+
+/*! @brief A connection's request ring, its reply clock and its ending marks */
+struct dsi_ring {
+    pthread_mutex_t lock;       /*!< the state lock */
+    /*! a place given back, and the connection-state event the end sends */
+    pthread_cond_t place;
+    /*! a turn's slot is slots[turn % DSI_RING_MAX] */
+    struct dsi_slot slots[DSI_RING_MAX];
+    /*! the places the full check counts, 1 to DSI_RING_MAX: the session's
+     * replay cache, or DSI_RING_MAX where its open names none */
+    unsigned int length;
+    uint64_t head;      /*!< the oldest turn the server is not done with */
+    uint64_t tail;      /*!< the next turn */
+    unsigned int reserved;  /*!< places of senders not yet holding a turn */
+    /*! the last generation whose slots the end has failed and freed */
+    unsigned int ended;
+    /*! CLOCK_MONOTONIC time of the reply clock's last restart */
+    struct timespec restarted;
+    /*! the generation whose write side the session end shut, or 0 */
+    unsigned int half_closed;
+    /*! the server's session end or suspend has begun */
+    unsigned char ending;
+    uint64_t place_waits;       /*!< the sends that waited for a place */
+    /*! CLOCK_MONOTONIC seconds of the last frame written, a tickle's too;
+     * stored and loaded by atomics, outside the state lock */
+    int64_t last_frame;
+};
+
 struct afp_server {
 
     /* The quantum is the largest read or write one request carries. */
     unsigned int quantum;
 
     unsigned int tx_delay;
-    int dsi_default_timeout;
 
     /* Connection information */
     //the linked list returned by getaddrinfo
@@ -297,7 +366,6 @@ struct afp_server {
         uint64_t incoming_dsi;
         uint64_t rx_bytes;
         uint64_t tx_bytes;
-        uint64_t requests_pending;
         /* It counts AFP requests sent, by command code. */
         uint64_t commands[UINT8_MAX + 1];
     } stats;
@@ -334,6 +402,9 @@ struct afp_server {
     /* Authentication */
     char username[AFP_MAX_USERNAME_LEN];
     char password[AFP_MAX_PASSWORD_LEN];
+    /*! whether the session's last login sent a password, which a reconnect
+     * then needs; stored and loaded by atomics */
+    unsigned char password_login;
 
     /* Session */
     struct afp_token token;
@@ -353,15 +424,10 @@ struct afp_server {
     void *dsi;
     unsigned int exit_flag;
 
-    /* Our DSI request queue */
-    pthread_mutex_t requestid_mutex;
-    pthread_mutex_t request_queue_mutex;
-    /* Signalled under request_queue_mutex when the receiver lets a
-     * request go. */
-    pthread_cond_t request_queue_cond;
+    struct dsi_ring ring;
+    /* The last request ID taken: written under send_mutex and the ring's
+     * state lock, read under either */
     unsigned short lastrequestid;
-    unsigned short expectedrequestid;
-    struct dsi_request *command_requests;
     unsigned int connection_generation;  /* Incremented on each reconnect */
     /* Incremented when a reconnect starts a new AFP session */
     unsigned int session_generation;
@@ -370,9 +436,10 @@ struct afp_server {
     unsigned int num_unclosed_forks;
     pthread_mutex_t unclosed_forks_mutex;
 
-    /* AFP 3.3+ Replay cache support */
+    /* AFP 3.3+ replay cache, as the last DSIOpenSession reply names it: both
+     * written under the ring's state lock */
     unsigned int replay_cache_size;  /* Server's replay cache size */
-    unsigned char supports_replay_cache;  /* 1 if server supports replay cache */
+    unsigned char supports_replay_cache;
 
 
     char loginmesg[200];
@@ -390,8 +457,13 @@ struct afp_server {
     /* The receive low-water mark afpc_dsi_recv() last set on the socket, or
      * -1 where the socket refused one and holds back nothing. */
     int rx_lowat;
+    /* The turn of the slot the reply in progress answers while rx_match is
+     * 1; rx_match is 0 for a reply of no slot, -1 until its header is in */
+    uint64_t rx_turn;
+    signed char rx_match;
 
-    /* And this is for the outgoing queue */
+    /* The wire lock: a sender holds it to take its turn and ID and to write
+     * its frame, never while it waits for a place */
     pthread_mutex_t send_mutex;
 
     /* Serialises the stateless daemon's commands on this server */
@@ -592,7 +664,11 @@ struct afp_server *afp_server_full_connect(void *priv,
 void *just_end_it_now(void *other);
 void add_fd_and_signal(int fd);
 void loop_disconnect(struct afp_server *s);
+int loop_end_generation(struct afp_server *s, unsigned int generation,
+                        int error);
 void loop_close_descriptor(struct afp_server *s, int fd);
+int loop_has_ended(void);
+int loop_runs_elsewhere(void);
 void afp_wait_for_started_loop(void);
 
 
@@ -680,13 +756,15 @@ struct afp_volume *afp_volume_find_by_mountpoint_hold(const char *mountpoint);
 
 void afp_server_hold(struct afp_server *s);
 void afp_server_release(struct afp_server *s);
+struct afp_server **afp_server_hold_listed(size_t *count);
 
 void afp_lock_server_list(void);
 void afp_unlock_server_list(void);
 
 struct afp_server *get_server_base(void);
 int afp_server_remove(struct afp_server * server);
-int afp_server_logout(struct afp_server *s, int wait);
+void afp_server_prepare_end(struct afp_server *s);
+int afp_server_logout(struct afp_server *s);
 
 int afp_detach_volume(struct afp_volume * volume);
 int afp_unmount_volume(struct afp_volume * volume);
@@ -715,10 +793,30 @@ int afp_getappl(struct afp_volume *volume, unsigned int filecreator,
                 unsigned short index, unsigned short bitmap,
                 struct afp_appl *appl);
 
+/* The protocol layer's calls (afp_*): one per AFP command, and the pipelined
+ * operations of proto_pipeline.c, sent ahead of their replies */
+
+/* A send's result for a frame that did not leave whole: no answer */
+#define AFP_NEVER_LEFT (-ESHUTDOWN)
+
+int afpc_dsi_unanswered(int rc);
+unsigned short afpc_dsi_fork(const struct afp_server *server,
+                             unsigned int session, unsigned short forkid);
+
+/*! @brief A pipelined operation's request, in its owner's storage */
+struct afp_call {
+    struct dsi_call dsi;        /*!< the DSI layer's record of it */
+    struct afp_server *server;  /*!< the server its ask sent it to */
+};
+
+int afp_call_wait(struct afp_call *call);
+int afp_call_done(const struct afp_call *call);
+void afp_call_give_up(struct afp_call *call);
+
 /* Things you want to do to a server */
 
 int afp_getsrvrmsg(struct afp_server *server, unsigned short messagetype,
-                   unsigned char utf8, int wait, char *mesg);
+                   unsigned char utf8, char *mesg);
 
 int afp_login(struct afp_server *server, const char *uaname,
               char *userauthinfo, unsigned int userauthinfo_len,
@@ -745,7 +843,7 @@ int afp_disconnectoldsession(struct afp_server * server, int type,
 
 int afp_getsrvrparms(struct afp_server *server);
 
-int afp_logout(struct afp_server *server, int wait);
+int afp_logout(struct afp_server *server);
 
 int afp_mapname(struct afp_server * server, unsigned char subfunction,
                 char *name, unsigned int *id);
@@ -762,6 +860,18 @@ int afp_zzzzz(struct afp_server *server);
 int afp_volopen(struct afp_volume * volume,
                 unsigned short bitmap, char *password);
 
+/* Lookups of names in directories, AFP_LOOKUPS_TOGETHER at most at once */
+#define AFP_LOOKUPS_TOGETHER 8
+int afp_getfiledirparms_ask(struct afp_volume *volume, unsigned int did,
+                            unsigned int filebitmap, unsigned int dirbitmap,
+                            const char *pathname, struct afp_call *call,
+                            struct afp_dirent *e);
+void afp_getfiledirparms_all(struct afp_volume *volume,
+                             const unsigned int *dids,
+                             unsigned int filebitmap, unsigned int dirbitmap,
+                             const char *const *pathnames,
+                             unsigned int count, struct afp_dirent *entries,
+                             int *results);
 int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
                         unsigned int filebitmap, unsigned int dirbitmap, const char *pathname,
                         struct afp_dirent *e);
@@ -790,6 +900,26 @@ int afp_enumerateext2(struct afp_volume * volume,
                       const char *path,
                       struct afp_listing *l);
 
+/* A listing's first page with its count, and its pages ahead: at most
+ * AFP_LISTING_PAGES asked for and not taken */
+#define AFP_LISTING_PAGES 16
+struct afp_listing_queue;
+int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_listing *l,
+                              unsigned int *entries);
+struct afp_listing_queue *afp_enumerateext2_queue(struct afp_volume *volume,
+                                                  unsigned int dirid,
+                                                  unsigned int filebitmap,
+                                                  unsigned int dirbitmap,
+                                                  unsigned short reqcount,
+                                                  unsigned long startindex,
+                                                  const char *pathname);
+int afp_enumerateext2_ask(struct afp_listing_queue *q);
+int afp_enumerateext2_take(struct afp_listing_queue *q,
+                           struct afp_listing *page);
+void afp_enumerateext2_end(struct afp_listing_queue *q);
+
 int afp_openfork(struct afp_volume * volume,
                  unsigned char forktype,
                  unsigned int dirid,
@@ -817,7 +947,7 @@ int afp_delete(struct afp_volume * volume,
 
 int afp_copyfile(struct afp_volume * volume,
                  unsigned int srcdid, char *srcname,
-                 unsigned int dstdid, char *dstname, int wait);
+                 unsigned int dstdid, char *dstname);
 
 
 int afp_createfile(struct afp_volume * volume, unsigned char flag,
@@ -831,11 +961,9 @@ int afp_writeext(struct afp_volume * volume, unsigned short forkid,
                  unsigned char flag, uint64_t offset, uint64_t reqcount,
                  char *data, uint64_t *written);
 
-int afp_flushfork(struct afp_volume * volume, unsigned short forkid,
-                  int wait);
+int afp_flushfork(struct afp_volume * volume, unsigned short forkid);
 
-int afp_syncfork(struct afp_volume * volume, unsigned short forkid,
-                 int wait);
+int afp_syncfork(struct afp_volume * volume, unsigned short forkid);
 
 int afp_closefork(struct afp_server *server, unsigned short forkid);
 int afp_setfiledirparms(struct afp_volume * volume,
@@ -911,6 +1039,10 @@ int afp_listing_reserve(struct afp_listing *l, uint32_t entries,
                         size_t bytes);
 int afp_listing_append(struct afp_listing *l, const struct afp_dirent *e,
                        const char *suffix, unsigned int kind, uint64_t size);
+int afp_listing_take(struct afp_listing *l, struct afp_listing *page);
+uint32_t *afp_listing_by_name(const struct afp_listing *l, uint32_t count);
+void afp_listing_drop_repeats(struct afp_listing *l, uint32_t from,
+                              const uint32_t *named, uint32_t count);
 void afp_listing_commit(struct afp_listing *l);
 void afp_listing_drop_unnamed(struct afp_listing *l);
 void afp_listing_free(struct afp_listing *l);

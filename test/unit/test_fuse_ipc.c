@@ -9,11 +9,18 @@
 
 /*!
  * @file
- * @brief Unit tests of the check of a mount daemon's whole commands
+ * @brief Unit tests of the check of a mount daemon's whole commands, and of
+ *        the user a daemon socket's listener runs as
  */
 
+#include <sys/socket.h>
+#include <sys/un.h>
+
 #include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "fuse/fuse_ipc.h"
 #include "lib/mapping.h"
@@ -212,6 +219,58 @@ static int utest_mount_point_commands_must_end(void)
 }
 
 /*!
+ * @brief A connection tells the user its socket's listener runs as
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_peer_is_the_listeners_user(void)
+{
+    char directory[] = "/tmp/fuse-ipc-peer-XXXXXX"; //NOSONAR c:S5443: mkdtemp() makes it, with a random name and mode 0700
+    char path[sizeof(directory) + sizeof("/socket")];
+    struct sockaddr_un address;
+    uid_t peer = geteuid() + 1;
+    int listener = -1;
+    int connected = -1;
+    int ret = 0;
+
+    if (mkdtemp(directory) == NULL) {
+        return 1;
+    }
+
+    snprintf(path, sizeof(path), "%s/socket", directory);
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+
+    if ((listener = socket(AF_UNIX, SOCK_STREAM, 0)) < 0
+            || bind(listener, (struct sockaddr *) &address,
+                    sizeof(address)) != 0
+            || listen(listener, 1) != 0) {
+        ret = 2;
+    } else if ((connected = socket(AF_UNIX, SOCK_STREAM, 0)) < 0
+               || connect(connected, (struct sockaddr *) &address,
+                          sizeof(address)) != 0) {
+        ret = 3;
+    } else if (afpfsd_ipc_peer_uid(connected, &peer) != 0) {
+        ret = 4;
+    } else if (peer != geteuid()) {
+        ret = 5;
+    }
+
+    if (connected >= 0) {
+        close(connected);
+    }
+
+    if (listener >= 0) {
+        close(listener);
+    }
+
+    unlink(path);
+    rmdir(directory);
+    return ret;
+}
+
+/*!
  * @brief Run the command checks as TAP
  *
  * @param[in] argc  argument count
@@ -232,5 +291,7 @@ int main(int argc, char **argv)
     TEST_int(utest_mount_point_commands_must_end(), 0,
              "an unmount, suspend or resume whose mount point fills its "
              "field is refused");
+    TEST_int(utest_peer_is_the_listeners_user(), 0,
+             "a connection tells the user its socket's listener runs as");
     return test_tap_finish();
 }

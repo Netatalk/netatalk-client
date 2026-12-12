@@ -40,7 +40,6 @@
 #include "lib/client.h"
 #include "lib/codepage.h"
 #include "lib/compat.h"
-#include "lib/dsi.h"
 #include "lib/mapping.h"
 #include "lib/uam_registry.h"
 #include "lib/utils.h"
@@ -74,7 +73,8 @@ static int fuse_log_min_rank = 2; /* Default rank: notice */
 /* One mount at a time, so a second mount of the daemon's mount point finds
  * the first one's volume. */
 static pthread_mutex_t mount_mutex = PTHREAD_MUTEX_INITIALIZER;
-/* Mounts waiting for mount_mutex; under it, whether the daemon is ending */
+/* Mounts in their checks or waiting for mount_mutex; under it, whether the
+ * daemon is ending */
 static int mounts_waiting = 0;
 static int daemon_ending = 0;
 
@@ -454,10 +454,15 @@ static void *start_fuse_thread(void *other)
     }
 
     /* An abandoned start that failed leaves the volume to this thread. */
-    if (fuse_result != 0 && abandoned
-            && volume->mounted != AFP_VOLUME_UNMOUNTED) {
-        volume->mounted = AFP_VOLUME_UNMOUNTED;
-        afp_detach_volume(volume);
+    if (fuse_result != 0 && abandoned) {
+        /* An unmount under way fails the swap and stays the only detach */
+        unsigned char expected = AFP_VOLUME_MOUNTED;
+
+        if (__atomic_compare_exchange_n(&volume->mounted, &expected,
+                                        AFP_VOLUME_UNMOUNTED, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            afp_detach_volume(volume);
+        }
     }
 
     afp_server_release(server);
@@ -592,17 +597,14 @@ static unsigned char process_resume(struct afpfsd_client * c)
  * @brief Unmount the volume at a mount point, for afpc fs unmount
  *
  * @param[in] c  the client, whose command names the mount point
- * @returns AFPFSD_IPC_RESULT_OK, or AFPFSD_IPC_RESULT_ERROR for an unknown
- *          mount point, a volume not mounted, or a failed unmount
+ * @returns AFPFSD_IPC_RESULT_OK, or AFPFSD_IPC_RESULT_ERROR when no volume is
+ *          mounted there, the build cannot unmount, or the unmount fails
  */
 static unsigned char process_unmount(struct afpfsd_client * c)
 {
     struct afpfsd_ipc_unmount_request req;
     struct afp_server * s;
     struct afp_volume * v;
-    char mountpoint[AFP_MOUNTPOINT_LEN];
-    int starting;
-    int ret;
     memcpy(&req, (void *)((uintptr_t)c->incoming_string + 1), sizeof(req));
 
     if ((v = afp_volume_find_by_mountpoint_hold(req.mountpoint)) == NULL) {
@@ -618,6 +620,10 @@ static unsigned char process_unmount(struct afpfsd_client * c)
         return AFPFSD_IPC_RESULT_ERROR;
     }
 
+#if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
+    char mountpoint[AFP_MOUNTPOINT_LEN];
+    int starting;
+    int ret;
     /* A start still pending has no FUSE handle to unmount yet; the mount
      * command sets the start up under mount_mutex. */
     pthread_mutex_lock(&mount_mutex);
@@ -648,6 +654,13 @@ static unsigned char process_unmount(struct afpfsd_client * c)
     log_for_client((void *) c, AFPFSD, LOG_NOTICE,
                    "Volume %s unmounted", mountpoint);
     return AFPFSD_IPC_RESULT_OK;
+#else
+    log_for_client((void *) c, AFPFSD, LOG_ERR,
+                   "Unmount of %s is not supported by this build; try using 'umount'",
+                   v->mountpoint);
+    afp_server_release(s);
+    return AFPFSD_IPC_RESULT_ERROR;
+#endif
 notfound:
     log_for_client((void *)c, AFPFSD, LOG_WARNING,
                    "Netatalk Client doesn't have anything mounted on %s", req.mountpoint);
@@ -787,7 +800,60 @@ static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
 }
 
 /*!
+ * @brief Test whether a volume is already mounted on a mount point
+ *
+ * @param[in,out] c           the client, told when one is, or NULL
+ * @param[in]     mountpoint  the mount point
+ * @returns 1 when one is, 0 otherwise
+ */
+static int already_mounted(struct afpfsd_client *c, const char *mountpoint)
+{
+    struct afp_volume *volume = afp_volume_find_by_mountpoint_hold(mountpoint);
+    int mounted;
+
+    if (volume == NULL) {
+        return 0;
+    }
+
+    mounted = volume->mounted != AFP_VOLUME_UNMOUNTED;
+    afp_server_release(volume->server);
+
+    if (mounted && c != NULL) {
+        log_for_client((void *)c, AFPFSD, LOG_ERR,
+                       "A volume is already mounted on %s", mountpoint);
+    }
+
+    return mounted;
+}
+
+/*!
+ * @brief Make a mount command's checks that come before mount_mutex
+ *
+ * A hung mount point holds check_mountpoint()'s stat() and access() without
+ * end, and an EXIT waits for mount_mutex.
+ *
+ * @param[in,out] c  the client, whose command is whole, told why a check fails
+ * @returns 0, or -1 once the client has been told
+ */
+static int check_mount(struct afpfsd_client *c)
+{
+    struct afpfsd_ipc_mount_request req;
+    memcpy(&req, (void *)((uintptr_t)c->incoming_string + 1), sizeof(req));
+
+    /* A mount there has made these checks. One still starting can fail: the
+     * test under mount_mutex decides. */
+    if (already_mounted(NULL, req.mountpoint)) {
+        return 0;
+    }
+
+    return check_mountpoint(c, req.mountpoint);
+}
+
+/*!
  * @brief Connect to a mount command's server and mount its volume
+ *
+ * The caller holds mount_mutex, and check_mount() has passed; the
+ * already-mounted test repeats for another mount that finished meanwhile.
  *
  * @param[in,out] c  the client, whose command is whole
  * @returns AFPFSD_IPC_RESULT_OK, also for a mount still starting when its
@@ -803,20 +869,7 @@ static int process_mount(struct afpfsd_client * c)
     int ret;
     memcpy(&req, (void *)((uintptr_t)c->incoming_string + 1), sizeof(req));
 
-    if ((volume = afp_volume_find_by_mountpoint_hold(req.mountpoint))
-            != NULL) {
-        int mounted = volume->mounted != AFP_VOLUME_UNMOUNTED;
-        afp_server_release(volume->server);
-
-        if (mounted) {
-            log_for_client((void *)c, AFPFSD, LOG_ERR,
-                           "A volume is already mounted on %s",
-                           req.mountpoint);
-            goto error;
-        }
-    }
-
-    if (check_mountpoint(c, req.mountpoint) != 0) {
+    if (already_mounted(c, req.mountpoint)) {
         goto error;
     }
 
@@ -887,8 +940,6 @@ static int process_mount(struct afpfsd_client * c)
         ts.tv_sec = tv.tv_sec;
         ts.tv_sec += 5;
         ts.tv_nsec = tv.tv_usec * 1000;
-        pthread_mutex_init(&volume->startup_mutex, NULL);
-        pthread_cond_init(&volume->startup_condition_cond, NULL);
         volume->starting = 1;
         /* The thread's own hold, which start_fuse_thread() releases */
         afp_server_hold(s);
@@ -981,7 +1032,7 @@ static int process_mount(struct afpfsd_client * c)
 error:
 
     if ((s) && (!something_is_mounted(s))) {
-        afp_server_logout(s, DSI_DONT_WAIT);
+        afp_server_logout(s);
     }
 
     signal_main_thread();
@@ -1005,19 +1056,25 @@ static void run_command(struct afpfsd_client * c)
 {
     int ret = 0;
     int ending = 0;
+    int checked;
     char tosend[sizeof(struct afpfsd_ipc_response) + AFPFSD_IPC_MAX_RESPONSE];
     struct afpfsd_ipc_response response;
     memset(c->client_string, 0, sizeof(c->client_string));
 
     switch (c->incoming_string[0]) {
     case AFPFSD_IPC_COMMAND_MOUNT:
+        /* Counted from before the checks a hung mount point can hold; a
+         * failed check still takes the lock, for the auto-shutdown's test */
         __atomic_add_fetch(&mounts_waiting, 1, __ATOMIC_ACQ_REL);
+        checked = check_mount(c);
         pthread_mutex_lock(&mount_mutex);
         __atomic_sub_fetch(&mounts_waiting, 1, __ATOMIC_ACQ_REL);
 
         if (daemon_ending) {
             log_for_client((void *)c, AFPFSD, LOG_ERR,
                            "The daemon of this mount point is ending");
+            ret = AFPFSD_IPC_RESULT_ERROR;
+        } else if (checked != 0) {
             ret = AFPFSD_IPC_RESULT_ERROR;
         } else {
             ret = process_mount(c);
@@ -1048,6 +1105,12 @@ static void run_command(struct afpfsd_client * c)
         break;
 
     case AFPFSD_IPC_COMMAND_EXIT:
+        /* No MOUNT command runs behind the exit's hook: one in progress
+         * returns first, and a later one is refused. A FUSE start still
+         * pending when its command returned can finish behind the hook. */
+        pthread_mutex_lock(&mount_mutex);
+        daemon_ending = 1;
+        pthread_mutex_unlock(&mount_mutex);
         ret = process_exit(c);
         break;
 
