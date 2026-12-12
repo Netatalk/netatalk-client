@@ -15,6 +15,12 @@
 typedef int (*afpc_dsi_reply_handler)(struct afp_server *server, char *buffer,
                                       unsigned int size, void *context);
 
+/* Told as a request ends, under the queue's lock: it must not send or wait */
+struct dsi_notice {
+    void (*ended)(void *context);
+    void *context;
+};
+
 /* A queued request, in its sender's storage until it is off the queue */
 struct dsi_request {
     unsigned short requestid;
@@ -38,6 +44,8 @@ struct dsi_request {
     unsigned int connection_generation;
     afpc_dsi_reply_handler reply_handler;
     struct afp_rx_buffer *stream_buffer;
+    /*! what the request tells once it ends, if anything */
+    struct dsi_notice notice;
 };
 
 int afpc_dsi_parse_status(const char *buf, size_t len,
@@ -71,8 +79,18 @@ int afpc_dsi_send_async(struct afp_server *server,
                         struct dsi_request *request, char *msg, int size,
                         int wait, unsigned char subcommand, void *other,
                         afpc_dsi_reply_handler reply_handler);
+int afpc_dsi_send_data_async(struct afp_server *server,
+                             struct dsi_request *request, char *msg,
+                             int size, const char *data, size_t data_len,
+                             int wait, unsigned char subcommand, void *other,
+                             const struct dsi_notice *notice);
+void afpc_dsi_start_no_reconnect(void);
 int afpc_dsi_wait(struct afp_server *server, struct dsi_request *request);
 int afpc_dsi_abandon(struct afp_server *server, struct dsi_request *request);
+int afpc_dsi_ended(struct dsi_request *request);
+void afpc_dsi_mark(void);
+void afpc_dsi_unmark(void);
+int afpc_dsi_waited_out(const struct afp_server *server);
 void afpc_dsi_wait_all(struct afp_server *server,
                        struct dsi_request *requests, unsigned int count,
                        int *results);
@@ -96,5 +114,7 @@ void afpc_dsi_incoming_closesession(struct afp_server *server);
 #define DSI_MAX_TRANSFER_WAIT (7 * 24 * 3600)
 /* A wait for a request's or reply's data allows for a link this slow */
 #define AFP_DATA_BYTES_PER_SECOND (32U * 1024U)
+/* Seconds a send waits for room in the socket between looks at its wait */
+#define DSI_SEND_LOOK 1
 
 #endif

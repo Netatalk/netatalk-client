@@ -30,6 +30,8 @@
 #include <fcntl.h>
 
 #include "afp_internal.h"
+#include "ahead.h"
+#include "behind.h"
 #include "did.h"
 #include "dsi.h"
 #include "codepage.h"
@@ -457,6 +459,30 @@ static int held_count(struct afp_volume *volume, const struct ml_target *t)
 }
 
 /*!
+ * @brief Read a listed object's parameters again, into its entry
+ *
+ * @param[in,out] volume  volume of the listing
+ * @param[in]     name    the entry's name
+ * @param[in,out] e       the entry
+ */
+static void list_again(struct afp_volume *volume, const char *name,
+                       struct afp_dirent *e)
+{
+    struct afp_dirent fresh;
+    uint32_t parent_did = e->parent_did;
+    uint32_t name_off = e->name_off;
+    memset(&fresh, 0, sizeof(fresh));
+
+    if (dir_cache_fetch(volume, parent_did, name, &fresh) != 0) {
+        return;
+    }
+
+    *e = fresh;
+    e->parent_did = parent_did;
+    e->name_off = name_off;
+}
+
+/*!
  * @brief List the directory at a UNIX path
  *
  * A listing refused under cached IDs is retried once if a fresh walk finds
@@ -525,31 +551,39 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
                              sent);
     }
 
+    if (ret == 0) {
+        for (uint32_t i = 0; i < l->count; i++) {
+            struct afp_dirent *entry = &l->entries[i];
+            const char *name = afp_dirent_name(l, entry);
+
+            /* The answer may predate a change the mount made meanwhile. */
+            if (!entry->isdir
+                    && !write_behind_merge(volume, entry->parent_did, name,
+                                           sent, entry)
+                    && dir_cache_changed_since(volume, entry->parent_did,
+                                               name, sent)) {
+                list_again(volume, name, entry);
+            }
+
+            read_ahead_shown(volume, entry->parent_did, name, entry);
+        }
+    }
+
     return ret;
 }
 
 /*!
  * @brief Open a file's data fork for reading and truncate the file
  *
- * A fork opened for reading cannot take a new length, so the open goes
- * first, as the kernel's does before it truncates, and the truncation then
- * goes through a fork opened for writing beside it, which the first fork,
- * denying nothing, admits. A file the open made is empty and needs none. The
- * truncation goes only to the file the open found, as the node IDs in the two
- * opens' answers confirm; a server's open answers with one only where
- * afp_server_copies_files() holds, as ll_open() asks for it there. A local
- * exchange of the file between the opens clears the listed reader's ID, and
- * after the second open both forks hold one file whatever follows. Another
- * session's exchange in between leaves the IDs with the names and is not
- * seen.
+ * A fork open for reading takes no new length: a second, open for writing,
+ * truncates. An exchange between the opens is seen only if it is local.
  *
  * @param[in]     volume  volume of the file
  * @param[in]     path    UTF-8 path of the file
  * @param[in]     flags   open(2) flags, O_TRUNC among them
  * @param[in,out] fp      the resolved record, which the open fills
  * @returns 0, or a negative errno: the opens' or the truncation's, -EACCES
- *          for a truncation no node ID can confirm, as the fork for reading
- *          refuses it, or -ESTALE when another file took the path in between
+ *          where it cannot be made, or -ESTALE where another file took the path
  */
 static int open_reading_truncated(struct afp_volume *volume, const char *path,
                                   int flags, struct afp_file_info *fp)
@@ -639,6 +673,8 @@ int ml_open(struct afp_volume * volume, const char *path, int flags,
         return ret;
     }
 
+    write_behind_start(volume, fp, flags);
+    read_ahead_start(volume, fp, flags);
     *newfp = fp;
     return 0;
 }
@@ -820,9 +856,27 @@ int ml_read(struct afp_volume * volume,
         if (ret == 1) {
             return amount_copied;
         }
+    } else {
+        /* The read finds the bytes the file's forks hold at the server. */
+        ret = write_behind_drain_file(volume, fp);
+
+        if (ret) {
+            return ret;
+        }
+
+        ret = read_ahead(volume, fp, buf, size, offset, eof);
+
+        if (ret != READ_AHEAD_MISS) {
+            return ret;
+        }
     }
 
     ret = ll_read(volume, buf, size, offset, fp, eof);
+
+    if (ret < 0) {
+        read_ahead_failed(fp);
+    }
+
     return ret;
 }
 
@@ -912,6 +966,13 @@ int ml_setattr(struct afp_volume * vol, const char *path, unsigned int which,
     }
 
     ret = ml_resolve(vol, path, &t);
+
+    if (ret) {
+        return ret;
+    }
+
+    /* A write landing after the time set would move the time. */
+    ret = write_behind_drain_named(vol, t.did, t.name);
 
     if (ret) {
         return ret;
@@ -1224,6 +1285,17 @@ int ml_mkdir(struct afp_volume * vol, const char *path, mode_t mode)
 }
 
 /*!
+ * @brief Send what an open fork holds and wait for its writes, for close(2)
+ *
+ * @param[in,out] fp  the open fork, or an AppleDouble pseudo-file
+ * @returns 0, or the fork's first write-behind failure as a negative errno
+ */
+int ml_flush(struct afp_file_info *fp)
+{
+    return write_behind_drain(fp);
+}
+
+/*!
  * @brief Close an open fork and take it off the volume's open-fork list
  *
  * A flush_on_close mount flushes a written fork first. A handle without a
@@ -1238,6 +1310,7 @@ int ml_close(struct afp_volume * volume, struct afp_file_info * fp)
 {
     int ret = 0;
     int synced = 0;
+    int behind;
 
     /* The logic here is that if we don't have an fp anymore, then the
        fork must already be closed. */
@@ -1249,28 +1322,30 @@ int ml_close(struct afp_volume * volume, struct afp_file_info * fp)
         return appledouble_close(volume, fp);
     }
 
+    read_ahead_stop(volume, fp);
+    behind = write_behind_end(fp);
+
     /* Fork 0: a failed server-side copy, a new session or an open that named
      * fork 0 left no fork; the last leaves its record listed. */
-    if (__atomic_load_n(&fp->forkid, __ATOMIC_ACQUIRE) == 0) {
-        remove_opened_fork(volume, fp);
-        return 0;
-    }
+    if (__atomic_load_n(&fp->forkid, __ATOMIC_ACQUIRE) != 0) {
+        synced = ml_close_flush(volume, fp);
 
-    synced = ml_close_flush(volume, fp);
+        switch (close_fork(volume, fp)) {
+        case kFPNoErr:
+            break;
 
-    switch (close_fork(volume, fp)) {
-    case kFPNoErr:
-        break;
-
-    default:
-    case kFPParamErr:
-    case kFPMiscErr:
-        ret = EIO;
-        break;
+        default:
+        case kFPParamErr:
+        case kFPMiscErr:
+            ret = EIO;
+            break;
+        }
     }
 
     remove_opened_fork(volume, fp);
-    return ret ? -ret : synced;
+    write_behind_free(fp);
+    read_ahead_free(volume, fp);
+    return ret ? -ret : behind ? behind : synced;
 }
 
 /* The write speed of the slowest disk the server flushes or copies to. */
@@ -1279,19 +1354,15 @@ int ml_close(struct afp_volume * volume, struct afp_file_info * fp)
 /*!
  * @brief Flush an open data or resource fork to the server's disk
  *
- * From AFP 3.1 it sends FPSyncFork, and FPFlushFork below that or to a
- * server that refuses FPSyncFork. A pseudo-file other than a resource fork
- * has nothing to flush.
- *
  * @param[in]     volume  volume of the fork
  * @param[in,out] fp      the open fork, dirty again if the flush fails or a
  *                        write lands during it
- * @returns 0, -EACCES when the server denies access, or -EIO for any other
- *          failure, also for a handle without a fork
+ * @returns 0, or a negative errno: a write behind's failure, else the flush's
  */
 int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp)
 {
-    unsigned char was_dirty = fp->dirty;
+    unsigned char was_dirty;
+    int behind;
     int wait;
     int rc;
 
@@ -1303,6 +1374,19 @@ int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp)
         return -EIO;
     }
 
+    behind = write_behind_drain_file(volume, fp);
+
+    if (behind == 0) {
+        behind = write_behind_drain(fp);
+    }
+
+    /* After a write the server refused it flushes what did land; after an
+     * I/O error it may answer nothing, or bytes are still to leave. */
+    if (behind == -EIO || behind == -ENOMEM) {
+        return behind;
+    }
+
+    was_dirty = fp->dirty;
     /* A write that completes during the flush marks the fork again. */
     fp->dirty = 0;
     /* The reply follows the server's fsync(2) of what the fork holds. */
@@ -1323,14 +1407,14 @@ int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp)
     }
 
     if (rc == kFPNoErr) {
-        return 0;
+        return behind;
     }
 
     if (was_dirty) {
         fp->dirty = 1;
     }
 
-    return rc == kFPAccessDenied ? -EACCES : -EIO;
+    return behind ? behind : rc == kFPAccessDenied ? -EACCES : -EIO;
 }
 
 /*!
@@ -1376,8 +1460,7 @@ int ml_dirent_to_stat(struct afp_volume *volume, const struct ml_target *t,
 /*!
  * @brief Read the attributes of the object at path
  *
- * A pseudo-file's come from its file's record as appledouble_getattr()
- * reads it, whatever fresh says, and show no Finder info.
+ * A pseudo-file's attributes ignore fresh and show no Finder info.
  *
  * @param[in]  volume      volume of the object
  * @param[in]  path        UTF-8 path, of a file, a directory or a
@@ -1394,6 +1477,7 @@ static int read_attributes(struct afp_volume *volume, const char *path,
 {
     struct ml_target t;
     struct afp_dirent e;
+    uint64_t sent;
     int ret;
     memset(stbuf, 0, sizeof(struct stat));
 
@@ -1407,8 +1491,23 @@ static int read_attributes(struct afp_volume *volume, const char *path,
         return ret < 0 ? ret : 0;
     }
 
-    ret = ml_entry(volume, path, fresh ? ML_ENTRY_FRESH : ML_ENTRY_CACHED,
-                   &t, &e);
+    memset(&e, 0, sizeof(e));
+    ret = ml_resolve(volume, path, &t);
+
+    if (ret) {
+        return ret;
+    }
+
+    /* A file's time is its last write's: its writes behind land first. */
+    ret = write_behind_drain_shown(volume, t.did, t.name);
+
+    if (ret) {
+        return ret;
+    }
+
+    sent = dir_cache_changes(volume);
+    ret = read_entry(volume, &t, fresh ? ML_ENTRY_FRESH : ML_ENTRY_CACHED,
+                     &e);
 
     if (ret) {
         return ret;
@@ -1418,6 +1517,8 @@ static int read_attributes(struct afp_volume *volume, const char *path,
         memcpy(finderinfo, e.finderinfo, sizeof(e.finderinfo));
     }
 
+    read_ahead_shown(volume, t.did, t.name, &e);
+    (void) write_behind_merge(volume, t.did, t.name, sent, &e);
     return ml_dirent_to_stat(volume, &t, &e, stbuf);
 }
 
@@ -1490,6 +1591,7 @@ int ml_write(struct afp_volume * volume,
              struct afp_file_info * fp)
 {
     int ret;
+    int alone;
     size_t totalwritten = 0;
 
     if (volume_is_readonly(volume)) {
@@ -1511,6 +1613,32 @@ int ml_write(struct afp_volume * volume,
 
     if (ret == 1) {
         return totalwritten;
+    }
+
+    /* A file's writes keep one order: only a lone writer writes behind. */
+    alone = __atomic_load_n(&volume->writable_forks, __ATOMIC_RELAXED) <= 1
+            || !other_writer_of_file(volume, fp);
+
+    if (fp->behind && !append && alone) {
+        ret = write_behind(fp, data, size, offset);
+
+        if (ret >= 0 && (uint64_t) offset + size > fp->size) {
+            fp->size = (uint64_t) offset + size;
+        }
+
+        /* A session that is going to sleep takes the write itself. */
+        if (ret != WRITE_BEHIND_THROUGH) {
+            return ret;
+        }
+    }
+
+    /* Held bytes land first, as an append goes to the end the server has. */
+    if (!alone && (ret = write_behind_drain_file(volume, fp)) != 0) {
+        return ret;
+    }
+
+    if ((ret = write_behind_drain(fp)) != 0) {
+        return ret;
     }
 
     ret = ll_write(volume, data, size, offset, append, fp, &totalwritten);
@@ -1706,6 +1834,7 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
 
     /* The name holds a new file, or the destination as it was. */
     dir_cache_remove(volume, out->did, out->name);
+    read_ahead_changed(volume, out->did, out->name, 0);
 
     if (rc != kFPNoErr) {
         return 0;
@@ -1728,7 +1857,7 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
  * @param[in]     off_out  offset in the destination, 0 to qualify
  * @param[in]     len      bytes to copy, the source's whole data fork
  * @returns the bytes copied, 0 with the fork open when the server made no
- *          copy, or -EIO with the handle left without a fork
+ *          copy, or -EIO for held bytes that cannot leave or a lost fork
  */
 static ssize_t copy_range_on_server(struct afp_volume *volume,
                                     struct afp_file_info *fp_in,
@@ -1757,6 +1886,12 @@ static ssize_t copy_range_on_server(struct afp_volume *volume,
             || len < AFP_COPY_OFFLOAD_MIN_BYTES || len > cap
             || !afp_server_copies_files(volume->server)) {
         return 0;
+    }
+
+    /* The server copies the files as it has them. */
+    if (write_behind_drain_file(volume, fp_in)
+            || write_behind_drain_file(volume, fp_out)) {
+        return -EIO;
     }
 
     /* Every ll_open() in flight has listed its record once this returns. */
@@ -2458,8 +2593,7 @@ static void rename_done(struct afp_volume *vol, const struct ml_target *from,
 /*!
  * @brief Carry an exchange's answer into the open forks and the cache
  *
- * The names keep their node IDs over swapped contents, so every answer
- * forgets both. The forks lose their node IDs, and swap names when done.
+ * The names keep their node IDs over swapped contents.
  *
  * @param[in,out] vol  volume of the files
  * @param[in]     rc   the exchange's answer, or its request's failure
@@ -2472,6 +2606,9 @@ static void exchange_outcome(struct afp_volume *vol, int rc,
 {
     if (rc == kFPNoErr || afpc_dsi_unanswered(rc)) {
         exchange_opened_forks(vol, a, b, rc == kFPNoErr);
+        /* Either name's forks may read the other file's bytes ahead. */
+        read_ahead_changed(vol, a->did, a->name, 0);
+        read_ahead_changed(vol, b->did, b->name, 0);
     }
 
     dir_cache_remove(vol, a->did, a->name);
@@ -2519,6 +2656,11 @@ static int rename_object(struct afp_volume *vol, const char *path_from,
 
     if (ret < 0) {
         return ret;
+    }
+
+    if (write_behind_drain_named(vol, from.did, from.name)
+            || write_behind_drain_named(vol, to.did, to.name)) {
+        return -EIO;
     }
 
     if (dir_cache_lookup(vol, from.did, from.name, &dst_info)
@@ -2723,6 +2865,11 @@ int ml_exchange(struct afp_volume * vol,
 
     if (ret) {
         return ret;
+    }
+
+    if (write_behind_drain_named(vol, from.did, from.name)
+            || write_behind_drain_named(vol, to.did, to.name)) {
+        return -EIO;
     }
 
     /* No ll_open() runs on the server between the exchange and its walk. */

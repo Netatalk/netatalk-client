@@ -21,6 +21,7 @@
 
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <errno.h>
@@ -57,7 +58,8 @@ struct dsi_frame {
 static int afpc_dsi_write_frame(struct afp_server *server,
                                 const struct dsi_frame *frame,
                                 unsigned char subcommand, int tied,
-                                unsigned int session);
+                                unsigned int session,
+                                struct dsi_request *request);
 int convert_utf8dec_to_utf8pre(const char *src, int src_len,
                                char *dest, int dest_len);
 int convert_utf8pre_to_utf8dec(const char *src, int src_len,
@@ -157,7 +159,8 @@ static void afpc_dsi_tickle_unless_busy(struct afp_server *server)
         };
         afpc_dsi_setup_header(server, &header, DSI_DSITickle);
         header.requestid = take_request_id(server, NULL);
-        (void) afpc_dsi_write_frame(server, &frame, DSI_DSITickle, 0, 0);
+        (void) afpc_dsi_write_frame(server, &frame, DSI_DSITickle, 0, 0,
+                                    NULL);
     }
 
     pthread_mutex_unlock(&server->send_mutex);
@@ -217,7 +220,7 @@ static int later(const struct timespec *a, const struct timespec *b)
 /*!
  * @brief Whether a request of the connection awaits its reply with a limit
  *
- * Only a written request has a deadline.
+ * A request has a deadline once its frame is written or finds no room.
  *
  * @param[in] request     a queued request
  * @param[in] generation  the connection's generation
@@ -227,6 +230,40 @@ static int awaited(const struct dsi_request *request, unsigned int generation)
 {
     return !request->done_waiting && request->deadline.tv_sec != 0
            && request->connection_generation == generation;
+}
+
+/*!
+ * @brief End a queued request's wait with a result, unless it has one
+ *
+ * Caller holds request_queue_mutex.
+ *
+ * @param[in,out] request  the request
+ * @param[in]     result   the result its sender's wait returns
+ * @returns 1 for a request the call ended, 0 for one that had a result
+ */
+static int end_request(struct dsi_request *request, int result)
+{
+    int ended = 0;
+    pthread_mutex_lock(&request->waiting_mutex);
+
+    if (!request->done_waiting) {
+        request->return_code = result;
+        request->done_waiting = 1;
+        ended = 1;
+    }
+
+    pthread_mutex_unlock(&request->waiting_mutex);
+
+    if (ended && request->notice.ended) {
+        request->notice.ended(request->notice.context);
+    }
+
+    /* The sender wakes last: it finds nothing left to wait for. */
+    if (ended) {
+        pthread_cond_signal(&request->waiting_cond);
+    }
+
+    return ended;
 }
 
 /*!
@@ -250,16 +287,9 @@ static int drop_request_under(struct afp_server *server, unsigned short id,
             continue;
         }
 
-        pthread_mutex_lock(&p->waiting_mutex);
-
-        if (!p->done_waiting) {
-            p->return_code = ETIMEDOUT;
-            p->done_waiting = 1;
-            pthread_cond_signal(&p->waiting_cond);
+        if (end_request(p, ETIMEDOUT)) {
             dropped = p->subcommand;
         }
-
-        pthread_mutex_unlock(&p->waiting_mutex);
     }
 
     return dropped;
@@ -309,6 +339,45 @@ static void restart_waits(struct afp_server *server, unsigned int generation)
         p->deadline = deadline;
         pthread_mutex_unlock(&p->waiting_mutex);
     }
+}
+
+/*!
+ * @brief Read the clock a call's start and a deadline's end are kept by
+ *
+ * @returns the time in nanoseconds
+ */
+static int64_t mark_clock(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+/*!
+ * @brief Keep the moment a request's deadline passed unanswered
+ *
+ * A deadline a reply renewed counts as now. Caller holds no queue lock.
+ *
+ * @param[in,out] server   the server
+ * @param[in]     request  the caller's request, given up at its deadline
+ */
+static void note_ran_out(struct afp_server *server,
+                         const struct dsi_request *request)
+{
+    struct timespec now;
+    int64_t late;
+    int64_t at;
+    pthread_mutex_lock(&server->request_queue_mutex);
+    clock_gettime(CLOCK_REALTIME, &now);
+    late = (int64_t)(now.tv_sec - request->deadline.tv_sec) * 1000000000
+           + (now.tv_nsec - request->deadline.tv_nsec);
+    at = mark_clock() - max(late, 0);
+
+    if (at > __atomic_load_n(&server->ran_out, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&server->ran_out, at, __ATOMIC_RELEASE);
+    }
+
+    pthread_mutex_unlock(&server->request_queue_mutex);
 }
 
 /*!
@@ -374,16 +443,7 @@ void afpc_dsi_flush_request_queue(struct afp_server *server)
         next = p->next;
         p->next = NULL;
         server->stats.requests_pending--;
-        pthread_mutex_lock(&p->waiting_mutex);
-
-        /* A request already answered keeps its result. */
-        if (!p->done_waiting) {
-            p->return_code = -EIO;
-            p->done_waiting = 1;
-            pthread_cond_signal(&p->waiting_cond);
-        }
-
-        pthread_mutex_unlock(&p->waiting_mutex);
+        end_request(p, -EIO);
         p = next;
     }
 
@@ -410,16 +470,7 @@ void afpc_dsi_fail_request_queue(struct afp_server *server, int error,
             continue;
         }
 
-        pthread_mutex_lock(&p->waiting_mutex);
-
-        /* A request already answered keeps its result. */
-        if (!p->done_waiting) {
-            p->return_code = error;
-            p->done_waiting = 1;
-            pthread_cond_signal(&p->waiting_cond);
-        }
-
-        pthread_mutex_unlock(&p->waiting_mutex);
+        end_request(p, error);
     }
 
     pthread_mutex_unlock(&server->request_queue_mutex);
@@ -477,33 +528,46 @@ int afpc_dsi_transfer_wait(const struct afp_server *server, uint64_t bytes,
 }
 
 /*!
- * @brief Set a written request's deadline
+ * @brief Set the deadline of a request that was written or found no room
  *
- * It joins the awaited requests' deadline unless that has passed. The caller
- * holds send_mutex.
+ * A frame that waited for room shares a deadline that was running when the
+ * wait began. Caller holds send_mutex.
  *
  * @param[in]     server   server whose request queue to read
- * @param[in,out] request  request just written, with a wait above 0
+ * @param[in,out] request  the request, with a wait above 0
+ * @param[in]     waited   milliseconds its frame waited for room, 0 for one
+ *                         written
  */
 static void afpc_dsi_set_deadline(struct afp_server *server,
-                                  struct dsi_request *request)
+                                  struct dsi_request *request, int64_t waited)
 {
     const struct dsi_request *other = NULL;
     struct timespec now;
+    struct timespec began;
+    int64_t ns;
     pthread_mutex_lock(&server->request_queue_mutex);
     clock_gettime(CLOCK_REALTIME, &now);
+    ns = (int64_t) now.tv_sec * 1000000000 + now.tv_nsec - waited * 1000000;
+    began.tv_sec = (time_t)(ns / 1000000000);
+    began.tv_nsec = (long)(ns % 1000000000);
 
     /* Under send_mutex, only a request written ahead of this one counts. */
     for (const struct dsi_request *p = server->command_requests;
             p && other == NULL; p = p->next) {
         if (awaited(p, request->connection_generation)
-                && later(&p->deadline, &now)) {
+                && later(&p->deadline, &began)) {
             other = p;
         }
     }
 
     if (other != NULL) {
         request->deadline = other->deadline;
+    } else if (waited > 0
+               && __atomic_load_n(&server->ran_out, __ATOMIC_RELAXED)
+               > mark_clock() - waited * 1000000) {
+        /* A deadline ran out in the wait, its request gone: the frame's is
+         * the wait's start, which leaves ran_out at that deadline's moment. */
+        request->deadline = began;
     } else {
         request->deadline = now;
         request->deadline.tv_sec += max(request->wait, server->reply_wait);
@@ -515,6 +579,20 @@ static void afpc_dsi_set_deadline(struct afp_server *server,
 static _Thread_local const struct afp_server *tied_server;
 static _Thread_local unsigned int tied_session;
 static _Thread_local int fork_unsent;
+static _Thread_local int no_reconnect;
+/* The start of the thread's marked call, 0 outside one, and its nesting */
+static _Thread_local int64_t call_mark;
+static _Thread_local unsigned int call_marks;
+
+/*!
+ * @brief Have the calling thread's requests start no reconnect from now on
+ *
+ * Its requests fail with EIO when disconnected, and send no kept close.
+ */
+void afpc_dsi_start_no_reconnect(void)
+{
+    no_reconnect = 1;
+}
 
 /*!
  * @brief Tie the calling thread's next request to the session of a fork
@@ -606,23 +684,110 @@ int afpc_dsi_failed_send_ends_connection(size_t counted, int err)
 }
 
 /*!
+ * @brief The realtime clock in milliseconds, the clock of the deadlines
+ *
+ * @returns the milliseconds since the epoch
+ */
+static int64_t realtime_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/*!
+ * @brief Whether a frame's write goes on after a wait for room brought none
+ *
+ * Caller holds send_mutex.
+ *
+ * @param[in,out] server   the server
+ * @param[in]     fd       the connection's descriptor
+ * @param[in,out] request  the frame's request, or NULL for a frame without one
+ * @param[in,out] since    the millisecond the socket last had room, 0 before
+ *                         the first look that brought none
+ * @param[in]     started  the millisecond the send that brought none began
+ * @returns 1 for a write that waits for room again, 0 for one that ends
+ */
+static int write_goes_on(struct afp_server *server, int fd,
+                         struct dsi_request *request, int64_t *since,
+                         int64_t started)
+{
+    struct timeval look = { 0, 0 };
+    socklen_t len = sizeof(look);
+    struct timespec now;
+    int64_t ms;
+    int goes_on;
+
+    /* Without a send timeout the socket did not wait: the frame ends. */
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &look, &len) != 0
+            || (look.tv_sec == 0 && look.tv_usec == 0)) {
+        return 0;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &now);
+    ms = (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+
+    /* A send that returns late puts no deadline of its look after it. */
+    if (*since == 0) {
+        *since = started;
+
+        if (request != NULL && request->wait > 0) {
+            afpc_dsi_set_deadline(server, request, ms - *since);
+        }
+    }
+
+    if (request == NULL) {
+        return ms - *since < (int64_t) server->dsi_default_timeout * 1000;
+    }
+
+    pthread_mutex_lock(&server->request_queue_mutex);
+    goes_on = request->wait < 0 || later(&request->deadline, &now);
+    pthread_mutex_unlock(&server->request_queue_mutex);
+    return goes_on;
+}
+
+/*!
+ * @brief Fail the requests whose frames wait behind one the server took none of
+ *
+ * The socket is as full for each. Caller holds send_mutex.
+ *
+ * @param[in,out] server   the server
+ * @param[in]     request  the request whose frame failed
+ */
+static void fail_unwritten(struct afp_server *server,
+                           const struct dsi_request *request)
+{
+    pthread_mutex_lock(&server->request_queue_mutex);
+
+    for (struct dsi_request *p = server->command_requests; p; p = p->next) {
+        if (p->wait > 0 && p->deadline.tv_sec == 0
+                && p->connection_generation
+                == request->connection_generation) {
+            end_request(p, -EIO);
+        }
+    }
+
+    pthread_mutex_unlock(&server->request_queue_mutex);
+}
+
+/*!
  * @brief Write one DSI frame to the server's socket
  *
- * The caller holds send_mutex: frames never interleave, and the descriptor
- * loaded at the start stays open until the frame ends.
+ * Caller holds send_mutex: frames never interleave, the descriptor stays open.
  *
  * @param[in,out] server      server with a connected socket
  * @param[in]     frame       the frame's head, at any address, and data
- * @param[in]     subcommand  the AFP command the frame carries, counted for
- *                            DSICommand and DSIWrite frames
+ * @param[in]     subcommand  the AFP command the frame carries
  * @param[in]     tied        1 for a frame tied to a fork
  * @param[in]     session     that fork's session generation
- * @returns 0, or -EIO when may_write() refuses the frame or the write fails
+ * @param[in,out] request     the frame's queued request, or NULL for none
+ * @returns 0 once the frame is written, or -EIO
  */
 static int afpc_dsi_write_frame(struct afp_server *server,
                                 const struct dsi_frame *frame,
                                 unsigned char subcommand, int tied,
-                                unsigned int session)
+                                unsigned int session,
+                                struct dsi_request *request)
 {
     /* The head may be unaligned, so its command is read as a byte. */
     unsigned char command =
@@ -640,29 +805,61 @@ static int afpc_dsi_write_frame(struct afp_server *server,
     };
     ssize_t ret;
     size_t sent = 0;
+    int64_t since = 0;
+    int last = 0;
 
     if (!may_write(server, tied, session)) {
         return -EIO;
     }
 
     while (msg.msg_iovlen > 0) {
+        int flags = MSG_NOSIGNAL | (last ? MSG_DONTWAIT : 0);
+        int64_t started = since == 0 ? realtime_ms() : since;
         /* A part on its own goes by send(): FreeBSD's sendmsg() allocates
          * in the kernel for the iovec it copies in. */
         ret = msg.msg_iovlen == 1
-              ? send(fd, msg.msg_iov->iov_base, msg.msg_iov->iov_len,
-                     MSG_NOSIGNAL)
-              : sendmsg(fd, &msg, MSG_NOSIGNAL);
+              ? send(fd, msg.msg_iov->iov_base, msg.msg_iov->iov_len, flags)
+              : sendmsg(fd, &msg, flags);
 
         if (ret < 0) {
             int err = errno;
+            int none = err == EAGAIN || err == EWOULDBLOCK;
 
             if (err == EINTR) {
                 continue;
             }
 
-            /* A connection the server has closed ends when the loop reads
-             * the close; the write only reports it. */
-            if (err != EPIPE && err != EBADF) {
+            /* The socket took nothing in its wait for room. */
+            if (none && !last) {
+                last = !write_goes_on(server, fd, request, &since, started);
+
+                /* A reply from here on tells what the frame left behind. */
+                if (last) {
+                    afp_server_await_room(server);
+                }
+
+                continue;
+            }
+
+            if (none && since != 0) {
+                log_for_client(NULL, AFPFSD, LOG_WARNING,
+                               "dsi_send: no room on fd=%d within the wait: "
+                               "a frame of DSI command %u stopped at %zu of "
+                               "%zu bytes", fd, command, sent,
+                               frame->head_len + frame->data_len);
+
+                if (request != NULL) {
+                    note_ran_out(server, request);
+                }
+
+                /* The connection stays, and the socket is as full for the
+                 * frames in line. */
+                if (sent == 0 && request != NULL) {
+                    fail_unwritten(server, request);
+                }
+            } else if (err != EPIPE && err != EBADF) {
+                /* A connection the server has closed ends when the loop
+                 * reads the close; the write only reports it. */
                 perror("writing to server");
             }
 
@@ -679,6 +876,17 @@ static int afpc_dsi_write_frame(struct afp_server *server,
         }
 
         sent += (size_t) ret;
+
+        /* Room again: the deadline comes at the frame's end or a later look. */
+        if (since != 0 && request != NULL) {
+            pthread_mutex_lock(&server->request_queue_mutex);
+            request->deadline.tv_sec = 0;
+            request->deadline.tv_nsec = 0;
+            pthread_mutex_unlock(&server->request_queue_mutex);
+        }
+
+        since = 0;
+        last = 0;
 
         while (msg.msg_iovlen > 0
                 && (size_t) ret >= msg.msg_iov->iov_len) {
@@ -747,7 +955,7 @@ static int take_tie(const struct afp_server *server,
  * @brief Make a session ready for a request, and set its frame's length
  *
  * A request with a wait reconnects a disconnected session that is not
- * suspended; one without a wait starts no reconnect.
+ * suspended; one without a wait, or of a thread that starts none, does not.
  *
  * @param[in]     server      server to send to
  * @param[in,out] frame       the request's head, DSI header first and at any
@@ -755,10 +963,8 @@ static int take_tie(const struct afp_server *server,
  * @param[in,out] wait        the request's own wait in seconds, where
  *                            DSI_DEFAULT_TIMEOUT becomes the server's default
  * @param[in]     subcommand  AFP command, or DSI's own for its exchanges
- * @param[in]     tied        whether the request names a fork tied to its
- *                            session
- * @returns 0, -EINVAL for an unusable server or a frame too long for DSI's
- *          length field, or -EIO for a session that cannot take the request
+ * @param[in]     tied        1 for a request tied to a fork
+ * @returns 0, -EINVAL for an unusable server or frame, or -EIO otherwise
  */
 static int prepare_send(struct afp_server *server,
                         const struct dsi_frame *frame, int *wait,
@@ -779,6 +985,11 @@ static int prepare_send(struct afp_server *server,
 
     if (!server || !server_still_valid(server)) {
         return -EINVAL;
+    }
+
+    /* The call would wait as long again; a reconnect it began sends on. */
+    if (afpc_dsi_waited_out(server) && !afp_server_reconnects_here(server)) {
+        return -EIO;
     }
 
     if (afp_server_reconnect_is_in_progress(server)
@@ -804,7 +1015,7 @@ static int prepare_send(struct afp_server *server,
         unsigned int l = 0;
         unsigned int session = afp_server_session_generation(server);
 
-        if (afp_server_is_suspended(server)) {
+        if (afp_server_is_suspended(server) || no_reconnect) {
             return -EIO;
         }
 
@@ -836,6 +1047,31 @@ static int prepare_send(struct afp_server *server,
         if (afp_server_session_generation(server) != session
                 && subcommand != afpLogout) {
             return -EIO;
+        }
+    }
+
+    if (afp_server_room(server) == AFP_ROOM_BACK && !no_reconnect
+            && !afp_server_reconnect_is_in_progress(server)) {
+        unsigned int session = afp_server_session_generation(server);
+        int closed;
+        int waited;
+        /* A close the server leaves unanswered ends the closes after it,
+         * which are kept again, and this request. */
+        afpc_dsi_mark();
+        closed = afp_server_close_kept(server);
+        waited = afpc_dsi_waited_out(server);
+        afpc_dsi_unmark();
+
+        /* The closes kept overwrite fork_unsent and may make a new session. */
+        if (closed) {
+            if (tied) {
+                fork_unsent = 1;
+            }
+
+            if ((afp_server_session_generation(server) != session
+                    && subcommand != afpLogout) || waited) {
+                return -EIO;
+            }
         }
     }
 
@@ -903,28 +1139,25 @@ static int replay_cache_is_full(const struct afp_server *server)
  *
  * @param[in]     server         server to send to
  * @param[out]    request        the caller's storage for the request
- * @param[in,out] frame          the request's head and data; the call sets
- *                               its request ID
- * @param[in]     wait           the request's own wait in seconds, -1 for
- *                               no limit
+ * @param[in,out] frame          head and data, whose request ID the call sets
+ * @param[in]     wait           its own wait in seconds, -1 for no limit
  * @param[in]     subcommand     AFP command, or DSI's own for its exchanges
  * @param[in,out] other          destination of the reply's contents
- * @param[in]     reply_handler  parser of the reply, or NULL for the
- *                               command's own
+ * @param[in]     reply_handler  the reply's parser, or NULL for the command's
  * @param[in,out] stream_buffer  buffer for a read's data, or NULL for other
- * @param[in]     tied           whether the request names a fork tied to a
- *                               session
- * @param[in]     tie_session    that session's generation
+ * @param[in]     tied           1 for a request tied to a fork
+ * @param[in]     tie_session    that fork's session generation
  * @param[in]     apart          whether the thread sends the request apart
- * @returns 0, -EAGAIN for a request apart the replay cache has no place
- *          for, with nothing queued, or -EIO for a request not written
+ * @param[in]     notice         told as it ends, or NULL; it can end unwritten
+ * @returns 0, -EAGAIN with nothing queued for a full replay cache, or -EIO
  */
 static int queue_frame(struct afp_server *server, struct dsi_request *request,
                        const struct dsi_frame *frame, int wait,
                        unsigned char subcommand, void *other,
                        afpc_dsi_reply_handler reply_handler,
                        struct afp_rx_buffer *stream_buffer, int tied,
-                       unsigned int tie_session, int apart)
+                       unsigned int tie_session, int apart,
+                       const struct dsi_notice *notice)
 {
     struct dsi_header header;
     struct dsi_request **link;
@@ -941,6 +1174,11 @@ static int queue_frame(struct afp_server *server, struct dsi_request *request,
     request->sender = sender_number();
     request->reply_handler = reply_handler;
     request->stream_buffer = stream_buffer;
+
+    if (notice) {
+        request->notice = *notice;
+    }
+
     pthread_mutex_lock(&server->request_queue_mutex);
 
     if (apart && replay_cache_is_full(server)) {
@@ -981,20 +1219,26 @@ static int queue_frame(struct afp_server *server, struct dsi_request *request,
              || request->connection_generation
              != afp_server_connection_generation(server);
     pthread_mutex_unlock(&request->waiting_mutex);
+
+    /* Nor one whose call a deadline ran out on while it waited. */
+    if (afpc_dsi_waited_out(server) && !afp_server_reconnects_here(server)) {
+        failed = 1;
+    }
+
 #ifdef DEBUG_DSI
     log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** Sending %d, %s",
                    request->requestid,
                    afp_get_command_name(request->subcommand));
 #endif
     rc = failed ? -EIO : afpc_dsi_write_frame(server, frame, subcommand,
-                                              tied, tie_session);
+                                              tied, tie_session, request);
 
     if (tied) {
         fork_unsent = rc != 0;
     }
 
     if (rc == 0 && wait > 0) {
-        afpc_dsi_set_deadline(server, request);
+        afpc_dsi_set_deadline(server, request, 0);
     }
 
     pthread_mutex_unlock(&server->send_mutex);
@@ -1022,6 +1266,58 @@ int afpc_dsi_abandon(struct afp_server *server, struct dsi_request *request)
 {
     afpc_dsi_remove_from_request_queue(server, request);
     return request->done_waiting ? request->return_code : ETIMEDOUT;
+}
+
+/*!
+ * @brief Whether a queued request has its answer or its failure
+ *
+ * @param[in,out] request  a request sent apart and still its sender's
+ * @returns 1 when afpc_dsi_wait() would not wait, 0 otherwise
+ */
+int afpc_dsi_ended(struct dsi_request *request)
+{
+    int ended;
+    pthread_mutex_lock(&request->waiting_mutex);
+    ended = request->done_waiting;
+    pthread_mutex_unlock(&request->waiting_mutex);
+    return ended;
+}
+
+/*!
+ * @brief Begin a call that may wait for a lock of the mount's before it sends
+ *
+ * Once a deadline runs out, the thread's requests, but a reconnect's, fail
+ * until the unmark; a nested call keeps the outer start.
+ */
+void afpc_dsi_mark(void)
+{
+    if (call_marks++ == 0) {
+        call_mark = mark_clock();
+    }
+}
+
+/*!
+ * @brief End a call that afpc_dsi_mark() began
+ */
+void afpc_dsi_unmark(void)
+{
+    if (--call_marks == 0) {
+        call_mark = 0;
+    }
+}
+
+/*!
+ * @brief Whether a deadline of the server ran out since the thread's call began
+ *
+ * Such a call's next request would wait as long again.
+ *
+ * @param[in] server  the server
+ * @returns 1 when one did, 0 otherwise, and outside such a call
+ */
+int afpc_dsi_waited_out(const struct afp_server *server)
+{
+    return call_mark != 0
+           && __atomic_load_n(&server->ran_out, __ATOMIC_ACQUIRE) > call_mark;
 }
 
 /*!
@@ -1082,6 +1378,7 @@ int afpc_dsi_wait(struct afp_server *server, struct dsi_request *request)
                        "Timed out waiting %ld second(s) for request %d, %s",
                        waited, request->requestid,
                        afp_get_command_name(request->subcommand));
+        note_ran_out(server, request);
     }
 
 #ifdef DEBUG_DSI
@@ -1164,7 +1461,8 @@ static int send_frame(struct afp_server *server,
         memcpy(&header, frame->head, sizeof(header));
         header.requestid = take_request_id(server, NULL);
         memcpy(frame->head, &header, sizeof(header));
-        rc = afpc_dsi_write_frame(server, frame, subcommand, tied, tie_session);
+        rc = afpc_dsi_write_frame(server, frame, subcommand, tied, tie_session,
+                                  NULL);
         pthread_mutex_unlock(&server->send_mutex);
 
         if (tied) {
@@ -1175,7 +1473,8 @@ static int send_frame(struct afp_server *server,
     }
 
     rc = queue_frame(server, &request, frame, wait, subcommand, other,
-                     reply_handler, stream_buffer, tied, tie_session, 0);
+                     reply_handler, stream_buffer, tied, tie_session, 0,
+                     NULL);
 
     if (rc != 0) {
         return rc;
@@ -1241,6 +1540,44 @@ int afpc_dsi_send_data(struct afp_server *server, char *msg, int size,
 }
 
 /*!
+ * @brief Queue and write a frame whose reply the caller waits for apart
+ *
+ * @param[in]     server         server to send to
+ * @param[out]    request        storage until it is waited for or abandoned
+ * @param[in]     frame          the request's head and data
+ * @param[in]     wait           as afpc_dsi_send_async() takes it
+ * @param[in]     subcommand     AFP command
+ * @param[in,out] other          destination of the reply's contents
+ * @param[in]     reply_handler  the reply's parser, or NULL for the command's
+ * @param[in]     notice         what the request tells once it ends, or NULL
+ * @returns what afpc_dsi_send_async() returns
+ */
+static int send_frame_async(struct afp_server *server,
+                            struct dsi_request *request,
+                            const struct dsi_frame *frame, int wait,
+                            unsigned char subcommand, void *other,
+                            afpc_dsi_reply_handler reply_handler,
+                            const struct dsi_notice *notice)
+{
+    unsigned int tie_session;
+    int tied = take_tie(server, &tie_session);
+    int rc;
+
+    if (wait == DSI_DONT_WAIT) {
+        return -EINVAL;
+    }
+
+    rc = prepare_send(server, frame, &wait, subcommand, tied);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    return queue_frame(server, request, frame, wait, subcommand, other,
+                       reply_handler, NULL, tied, tie_session, 1, notice);
+}
+
+/*!
  * @brief Send a DSI request whose reply the caller waits for apart
  *
  * A request the replay cache has no place for stays with its caller, which
@@ -1266,22 +1603,42 @@ int afpc_dsi_send_async(struct afp_server *server,
                         afpc_dsi_reply_handler reply_handler)
 {
     const struct dsi_frame frame = { .head = msg, .head_len = (size_t) size };
-    unsigned int tie_session;
-    int tied = take_tie(server, &tie_session);
-    int rc;
+    return send_frame_async(server, request, &frame, wait, subcommand, other,
+                            reply_handler, NULL);
+}
 
-    if (wait == DSI_DONT_WAIT) {
-        return -EINVAL;
-    }
-
-    rc = prepare_send(server, &frame, &wait, subcommand, tied);
-
-    if (rc != 0) {
-        return rc;
-    }
-
-    return queue_frame(server, request, &frame, wait, subcommand, other,
-                       reply_handler, NULL, tied, tie_session, 1);
+/*!
+ * @brief Send a DSI request and its data; the caller waits for the reply apart
+ *
+ * The data have left the caller's buffer once the call returns.
+ *
+ * @param[in]     server      server to send to
+ * @param[out]    request     storage until it is waited for or abandoned
+ * @param[in,out] msg         the header and parameters, whose length field
+ *                            the call sets to count the data too
+ * @param[in]     size        bytes of msg
+ * @param[in]     data        the data, sent as they are
+ * @param[in]     data_len    bytes of data
+ * @param[in]     wait        as afpc_dsi_send_async() takes it
+ * @param[in]     subcommand  the AFP command
+ * @param[in,out] other       destination of the reply's contents
+ * @param[in]     notice      what the request tells once it ends, or NULL
+ * @returns what afpc_dsi_send_async() returns
+ */
+int afpc_dsi_send_data_async(struct afp_server *server,
+                             struct dsi_request *request, char *msg,
+                             int size, const char *data, size_t data_len,
+                             int wait, unsigned char subcommand, void *other,
+                             const struct dsi_notice *notice)
+{
+    const struct dsi_frame frame = {
+        .head = msg,
+        .head_len = (size_t) size,
+        .data = data,
+        .data_len = data_len,
+    };
+    return send_frame_async(server, request, &frame, wait, subcommand, other,
+                            NULL, notice);
 }
 
 /*!
@@ -1784,12 +2141,7 @@ void afpc_dsi_incoming_tickle(struct afp_server * server)
 /*!
  * @brief Act on an attention the server sent, on a thread of its own
  *
- * Reads the server's message when the attention asks for it, and ends the
- * connection for a shutdown notice, unless a connect has replaced the
- * connection that carried it.
- *
- * @param[in] other  the attention's context, which the call frees with its
- *                   reference to the server
+ * @param[in] other  the attention's context, freed with its server hold
  * @returns NULL
  */
 void *afpc_dsi_incoming_attention(void *other)
@@ -1860,6 +2212,13 @@ void *afpc_dsi_incoming_attention(void *other)
         log_for_client(NULL, AFPFSD, LOG_ERR,
                        "Got a shutdown notice in packet %d, going down in %d mins",
                        ntohs(packet->header.requestid), mins);
+
+        /* What the open files hold lands first; a drain may reconnect. */
+        if (context->connection_generation
+                == afp_server_connection_generation(server)) {
+            afp_server_drain_writes(server);
+        }
+
         current_generation = afp_server_connection_generation(server);
 
         if (context->connection_generation == current_generation) {
@@ -1881,10 +2240,8 @@ void *afpc_dsi_incoming_attention(void *other)
 /*!
  * @brief Find the queued request a reply answers, and hold it
  *
- * A reconnect to a server without a replay cache restarts the IDs, so a
- * request of the replaced connection can carry a later request's; a reply
- * answers a request of its own connection and DSI command. Its sender's call
- * waits until afpc_dsi_release_request() lets it go.
+ * IDs restart at a reconnect without a replay cache: the connection and the
+ * DSI command match too. Its sender waits until the receiver lets it go.
  *
  * @param[in,out] server      server whose queue to search
  * @param[in]     request_id  the reply's request ID
@@ -2196,6 +2553,10 @@ gotenough:
      * searched for it: a tickle whose id equals a pending request's would
      * otherwise be taken for that request's reply. */
     if (header->flags == DSI_REPLY) {
+        if (afp_server_room(server) == AFP_ROOM_AWAITED) {
+            afp_server_answers_again(server);
+        }
+
         request = afpc_dsi_find_request(server, ntohs(header->requestid),
                                         generation, header->command,
                                         server->stream_read > 0
@@ -2358,10 +2719,9 @@ gotenough:
                 return -1;
             }
 
-            /* The late reply of a read that timed out carries its data,
-             * more than the buffer holds. The buffer holds less than the
-             * payload, so the difference is what remains to drop. */
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
+            /* A late reply to a read carries more than the buffer holds: the
+             * rest is dropped. With no request to fail it is no warning. */
+            log_for_client(NULL, AFPFSD, request ? LOG_WARNING : LOG_INFO,
                            "dsi_recv: dropping a DSI payload of %zu bytes over the receive buffer's %zu, id %d",
                            payload_length,
                            (size_t)server->bufsize - sizeof(struct dsi_header),
@@ -2544,15 +2904,11 @@ out:
 #endif
         /* A disconnect or flush that ended the wait first keeps its result. */
         pthread_mutex_lock(&server->request_queue_mutex);
-        pthread_mutex_lock(&request->waiting_mutex);
-
-        if (!request->done_waiting) {
-            request->return_code = result;
-            request->done_waiting = 1;
-            pthread_cond_signal(&request->waiting_cond);
-        }
-
-        pthread_mutex_unlock(&request->waiting_mutex);
+        /* The receiver lets the request go before its sender wakes. */
+        request->receiving = 0;
+        pthread_cond_broadcast(&server->request_queue_cond);
+        *found = NULL;
+        end_request(request, result);
         /* The server is at work, whether the reply is collected or not. */
         restart_waits(server, request->connection_generation);
         pthread_mutex_unlock(&server->request_queue_mutex);

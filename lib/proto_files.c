@@ -391,24 +391,21 @@ int afp_read_reply(struct afp_server *server _U_,
 }
 
 /*!
- * @brief Read from an open fork with FPReadExt, the AFP 3 read
+ * @brief Send FPReadExt, and wait for its reply unless the caller waits apart
  *
- * The request's own wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
- *
- * @param[in]     volume  volume of the fork
- * @param[in]     forkid  the open fork
- * @param[in]     offset  byte offset to read from
- * @param[in]     count   bytes to read
- * @param[in,out] rx      receives the data and its length
- * @returns the server's AFP result, kFPEOFErr at the end of the fork, or
- *          afpc_dsi_send()'s error when the request fails
+ * @param[in]     volume   volume of the fork
+ * @param[out]    request  storage for a request waited for apart, or NULL
+ * @param[in]     forkid   the open fork
+ * @param[in]     offset   byte offset to read from
+ * @param[in]     count    bytes to read
+ * @param[in,out] rx       receives the data and its length
+ * @returns the server's AFP result or the send's error; for a request waited
+ *          for apart, 0 once it is sent
  */
-int afp_readext(struct afp_volume * volume, unsigned short forkid,
-                uint64_t offset,
-                uint64_t count,
-                struct afp_rx_buffer * rx)
+static int readext(struct afp_volume *volume, struct dsi_request *request,
+                   unsigned short forkid, uint64_t offset, uint64_t count,
+                   struct afp_rx_buffer *rx)
 {
-    int rc;
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
         uint8_t command;
@@ -418,6 +415,8 @@ int afp_readext(struct afp_volume * volume, unsigned short forkid,
         uint64_t reqcount;
     }  __attribute__((__packed__)) readext_packet;
     struct dsi_header hdr;
+    int wait = afpc_dsi_transfer_wait(volume->server, count,
+                                      AFP_DATA_BYTES_PER_SECOND);
     afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&readext_packet.dsi_header, &hdr, sizeof(struct dsi_header));
     readext_packet.command = afpReadExt;
@@ -425,12 +424,56 @@ int afp_readext(struct afp_volume * volume, unsigned short forkid,
     readext_packet.forkrefnum = htons(forkid);
     readext_packet.offset = hton64(offset);
     readext_packet.reqcount = hton64(count);
-    rc = afpc_dsi_send(volume->server, (char *) &readext_packet,
-                       sizeof(readext_packet),
-                       afpc_dsi_transfer_wait(volume->server, count,
-                                              AFP_DATA_BYTES_PER_SECOND),
-                       afpReadExt, (void *) rx);
-    return rc;
+
+    if (request) {
+        return afpc_dsi_send_async(volume->server, request,
+                                   (char *) &readext_packet,
+                                   sizeof(readext_packet), wait, afpReadExt,
+                                   rx, NULL);
+    }
+
+    return afpc_dsi_send(volume->server, (char *) &readext_packet,
+                         sizeof(readext_packet), wait, afpReadExt, rx);
+}
+
+/*!
+ * @brief Read from an open fork with FPReadExt, the AFP 3 read
+ *
+ * The request's own wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
+ *
+ * @param[in]     volume  volume of the fork
+ * @param[in]     forkid  the open fork
+ * @param[in]     offset  byte offset to read from
+ * @param[in]     count   bytes to read
+ * @param[in,out] rx      receives the data and its length
+ * @returns the AFP result, kFPEOFErr at the end, or afpc_dsi_send()'s error
+ */
+int afp_readext(struct afp_volume * volume, unsigned short forkid,
+                uint64_t offset,
+                uint64_t count,
+                struct afp_rx_buffer * rx)
+{
+    return readext(volume, NULL, forkid, offset, count, rx);
+}
+
+/*!
+ * @brief Send FPReadExt, whose reply the caller waits for apart
+ *
+ * @param[in]     volume   volume of the fork
+ * @param[out]    request  storage for the request until afpc_dsi_wait() or
+ *                         afpc_dsi_abandon() returns
+ * @param[in]     forkid   the open fork
+ * @param[in]     offset   byte offset to read from
+ * @param[in]     count    bytes to read
+ * @param[in,out] rx       receives the data and its length; the request's until
+ *                         afpc_dsi_wait() or afpc_dsi_abandon() returns
+ * @returns 0 once the request is sent, or afpc_dsi_send_async()'s error
+ */
+int afp_readext_async(struct afp_volume *volume, struct dsi_request *request,
+                      unsigned short forkid, uint64_t offset, uint64_t count,
+                      struct afp_rx_buffer *rx)
+{
+    return readext(volume, request, forkid, offset, count, rx);
 }
 
 /*!
@@ -751,6 +794,7 @@ int afp_createfile(struct afp_volume * volume, unsigned char flag,
  * @brief Frame a write's parameters and send them with its data
  *
  * @param[in]     server    the fork's server
+ * @param[out]    request   storage for a request waited for apart, or NULL
  * @param[in,out] packet    room for the DSI header, which the call fills
  *                          in, then the command's parameters
  * @param[in]     size      bytes of packet
@@ -759,22 +803,31 @@ int afp_createfile(struct afp_volume * volume, unsigned char flag,
  * @param[in]     command   afpWrite or afpWriteExt
  * @param[out]    written   receives the offset past the last byte written,
  *                          or NULL
- * @returns the server's AFP result, or afpc_dsi_send_data()'s error when the
- *          request fails
+ * @param[in]     notice    what the request tells once it ends, or NULL
+ * @returns the server's AFP result or the send's error; for a request waited
+ *          for apart, 0 once it is written
  */
-static int send_write(struct afp_server *server, char *packet, int size,
-                      char *data, uint64_t reqcount, unsigned char command,
-                      void *written)
+static int send_write(struct afp_server *server, struct dsi_request *request,
+                      char *packet, int size, const char *data,
+                      uint64_t reqcount, unsigned char command, void *written,
+                      const struct dsi_notice *notice)
 {
     struct dsi_header hdr;
+    int wait = afpc_dsi_transfer_wait(server, reqcount,
+                                      AFP_DATA_BYTES_PER_SECOND);
     afpc_dsi_setup_header(server, &hdr, DSI_DSIWrite);
     /* The data begin where the command's parameters end. */
     hdr.return_code.data_offset = htonl((uint32_t)(size - (int) sizeof(hdr)));
     memcpy(packet, &hdr, sizeof(hdr));
+
+    if (request) {
+        return afpc_dsi_send_data_async(server, request, packet, size, data,
+                                        (size_t) reqcount, wait, command,
+                                        written, notice);
+    }
+
     return afpc_dsi_send_data(server, packet, size, data, (size_t) reqcount,
-                              afpc_dsi_transfer_wait(server, reqcount,
-                                                     AFP_DATA_BYTES_PER_SECOND),
-                              command, written);
+                              wait, command, written);
 }
 
 /*!
@@ -811,9 +864,9 @@ int afp_write(struct afp_volume * volume, unsigned short forkid,
     request_packet.forkid = htons(forkid);
     request_packet.offset = htonl(offset);
     request_packet.reqcount = htonl(reqcount);
-    return send_write(volume->server, (char *) &request_packet,
+    return send_write(volume->server, NULL, (char *) &request_packet,
                       sizeof(request_packet), data, reqcount, afpWrite,
-                      written);
+                      written, NULL);
 }
 
 
@@ -853,25 +906,24 @@ int afp_write_reply(struct afp_server *server _U_,
 }
 
 /*!
- * @brief Write to an open fork with FPWriteExt, the AFP 3 write
- *
- * The request's own wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
+ * @brief Send FPWriteExt with its data, and wait unless the caller waits apart
  *
  * @param[in]  volume    the fork's volume
+ * @param[out] request   storage for a request waited for apart, or NULL
  * @param[in]  forkid    the open fork
- * @param[in]  flag      0, or AFP_WRITE_FROM_END for an offset from the
- *                       fork's end
+ * @param[in]  flag      0, or AFP_WRITE_FROM_END for an offset from the end
  * @param[in]  offset    where the data go
  * @param[in]  reqcount  bytes of data
  * @param[in]  data      the data
- * @param[out] written   receives the offset past the last byte written, or
- *                       NULL
- * @returns the server's AFP result, or afpc_dsi_send_data()'s error when the
- *          request fails
+ * @param[out] written   receives the offset past the last byte written, or NULL
+ * @param[in]  notice    what the request tells once it ends, or NULL
+ * @returns the server's AFP result or the send's error; for a request waited
+ *          for apart, 0 once it is written
  */
-int afp_writeext(struct afp_volume * volume, unsigned short forkid,
-                 unsigned char flag, uint64_t offset, uint64_t reqcount,
-                 char *data, uint64_t *written)
+static int writeext(struct afp_volume * volume, struct dsi_request *request,
+                    unsigned short forkid, unsigned char flag, uint64_t offset,
+                    uint64_t reqcount, const char *data, uint64_t *written,
+                    const struct dsi_notice *notice)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -886,9 +938,57 @@ int afp_writeext(struct afp_volume * volume, unsigned short forkid,
     request_packet.forkid = htons(forkid);
     request_packet.offset = hton64(offset);
     request_packet.reqcount = hton64(reqcount);
-    return send_write(volume->server, (char *) &request_packet,
+    return send_write(volume->server, request, (char *) &request_packet,
                       sizeof(request_packet), data, reqcount, afpWriteExt,
-                      written);
+                      written, notice);
+}
+
+/*!
+ * @brief Write to an open fork with FPWriteExt, the AFP 3 write
+ *
+ * The request's own wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
+ *
+ * @param[in]  volume    the fork's volume
+ * @param[in]  forkid    the open fork
+ * @param[in]  flag      0, or AFP_WRITE_FROM_END for an offset from the end
+ * @param[in]  offset    where the data go
+ * @param[in]  reqcount  bytes of data
+ * @param[in]  data      the data
+ * @param[out] written   receives the offset past the last byte written, or NULL
+ * @returns the server's AFP result, or afpc_dsi_send_data()'s error
+ */
+int afp_writeext(struct afp_volume * volume, unsigned short forkid,
+                 unsigned char flag, uint64_t offset, uint64_t reqcount,
+                 const char *data, uint64_t *written)
+{
+    return writeext(volume, NULL, forkid, flag, offset, reqcount, data,
+                    written, NULL);
+}
+
+/*!
+ * @brief Send FPWriteExt with its data, whose reply the caller waits for apart
+ *
+ * @param[in]  volume    the fork's volume
+ * @param[out] request   storage for the request until afpc_dsi_wait() or
+ *                       afpc_dsi_abandon() returns
+ * @param[in]  forkid    the open fork
+ * @param[in]  flag      0, or AFP_WRITE_FROM_END for an offset from the end
+ * @param[in]  offset    where the data go
+ * @param[in]  reqcount  bytes of data
+ * @param[in]  data      the data, the caller's again once the call returns
+ * @param[out] written   receives the fork offset at the write's end from a
+ *                       reply, 0 from an error reply; as it was without one
+ * @param[in]  notice    what the request tells once it ends, or NULL
+ * @returns 0 once written, or afpc_dsi_send_data_async()'s error
+ */
+int afp_writeext_async(struct afp_volume * volume,
+                       struct dsi_request *request, unsigned short forkid,
+                       unsigned char flag, uint64_t offset, uint64_t reqcount,
+                       const char *data, uint64_t *written,
+                       const struct dsi_notice *notice)
+{
+    return writeext(volume, request, forkid, flag, offset, reqcount, data,
+                    written, notice);
 }
 
 

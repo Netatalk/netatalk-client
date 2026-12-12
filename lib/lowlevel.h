@@ -51,6 +51,8 @@ int ll_openfork_errno(int rc);
 
 int ll_answer_errno(int rc);
 
+int ll_write_errno(int rc);
+
 void ll_set_thread_deny_write(int deny);
 unsigned char ll_write_access(const struct afp_volume * volume);
 

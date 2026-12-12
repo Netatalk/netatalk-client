@@ -29,6 +29,7 @@
 #include "did.h"
 #include "lowlevel.h"
 #include "resource.h"
+#include "utils.h"
 
 /* An object, or its absence, at a name in a listing's spelling; a name
  * beyond U+FFFF keeps each spelling, as its conversion copies it as is. */
@@ -48,6 +49,8 @@ struct dir_cache_entry {
     /*! The change a reply must postdate to store parameters: this object's,
      * or for a new entry the latest a dropped entry carried */
     uint64_t invalidated;
+    /*! What invalidated started as: a dropped entry's change, of any name */
+    uint64_t inherited;
     /*! The number of the request whose reply the entry holds */
     uint64_t stored;
     /*! The serial of the latest listing that showed the object, 0 for none */
@@ -85,22 +88,11 @@ static void clear_xattr(struct dir_cache_entry *entry)
 /*!
  * @brief The lives' clock, which no step of the wall clock moves
  *
- * Linux's CLOCK_BOOTTIME counts a suspend; FreeBSD's stops in one.
- *
- * @returns CLOCK_BOOTTIME's seconds where defined, else CLOCK_MONOTONIC's
+ * @returns monotonic_ms()'s clock, in seconds
  */
 static time_t clock_now(void)
 {
-    struct timespec ts;
-#ifdef CLOCK_BOOTTIME
-
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
-        return ts.tv_sec;
-    }
-
-#endif
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec;
+    return (time_t)(monotonic_ms() / 1000);
 }
 
 /*!
@@ -393,6 +385,7 @@ static struct dir_cache_entry *make(struct dir_cache *c,
     entry->name_len = (uint16_t) len;
     entry->negative = 1;
     entry->invalidated = c->dropped_change;
+    entry->inherited = entry->invalidated;
     memcpy(entry->name, name, len + 1U);
     head = &c->by_name[hash & (c->buckets - 1)];
     entry->next_name = *head;
@@ -758,6 +751,32 @@ unsigned int dir_cache_lookup(struct afp_volume *volume,
 uint64_t dir_cache_changes(struct afp_volume *volume)
 {
     return count_change(&volume->cache);
+}
+
+/*!
+ * @brief Whether the mount changed a named object after a request was numbered
+ *
+ * An entry's first stamp is a dropped entry's, of any name, and tells nothing.
+ *
+ * @param[in,out] volume      volume of the object
+ * @param[in]     parent_did  its directory's ID
+ * @param[in]     name        its name, as dir_cache_resolve() gives it
+ * @param[in]     sent        dir_cache_changes() before the request was sent
+ * @returns 1 when it did, 0 otherwise
+ */
+int dir_cache_changed_since(struct afp_volume *volume,
+                            unsigned int parent_did, const char *name,
+                            uint64_t sent)
+{
+    struct dir_cache *c = &volume->cache;
+    const struct dir_cache_entry *entry;
+    int changed;
+    pthread_rwlock_rdlock(&c->lock);
+    entry = find(c, parent_did, name);
+    changed = entry != NULL && entry->invalidated > sent
+              && entry->invalidated != entry->inherited;
+    pthread_rwlock_unlock(&c->lock);
+    return changed;
 }
 
 /*!

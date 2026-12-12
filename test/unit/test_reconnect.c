@@ -1,6 +1,6 @@
 /*
- * test_reconnect.c: a reconnect continues the session it lost, or starts
- * a new one without the old one's forks
+ * test_reconnect.c: a session whose connection drops, or whose socket takes
+ * no more, against the listening fake server
  *
  * Copyright (C) 2026 Andy Lemin (andylemin)
  *
@@ -10,19 +10,23 @@
 
 /*!
  * @file
- * @brief Unit tests of a reconnect against the fake AFP server
+ * @brief Unit tests of a session whose connection drops, or whose socket
+ *        takes no more, against the listening fake server
  */
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "afp_fake_server.h"
 #include "lib/afp_internal.h"
@@ -47,6 +51,14 @@ struct write_in_thread {
 struct params_in_thread {
     struct afp_server *server;
     int result;
+    int started;    /*!< set once suspend_once() is at its call */
+};
+
+struct read_in_thread {
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    off_t offset;
+    int result;
 };
 
 struct copy_in_thread {
@@ -55,13 +67,18 @@ struct copy_in_thread {
     struct afp_file_info *out;
 };
 
+/* The log lines of each kind the cases check. */
+static int frames_not_taken;
+static int sends_ended;
+static int stray_replies;
+
 /*!
- * @brief Swallow a log line of the library
+ * @brief Swallow a log line, counting the kinds the cases check
  *
  * @param[in] priv      unused
  * @param[in] logtype   unused
  * @param[in] loglevel  unused
- * @param[in] message   unused
+ * @param[in] message   the line
  */
 static void discard_log(void *priv, enum logtypes logtype, int loglevel,
                         const char *message)
@@ -69,7 +86,18 @@ static void discard_log(void *priv, enum logtypes logtype, int loglevel,
     (void) priv;
     (void) logtype;
     (void) loglevel;
-    (void) message;
+
+    if (strstr(message, "dsi_send: no room on fd=") != NULL) {
+        __atomic_add_fetch(&frames_not_taken, 1, __ATOMIC_RELEASE);
+    }
+
+    if (strstr(message, "ending the connection") != NULL) {
+        __atomic_add_fetch(&sends_ended, 1, __ATOMIC_RELEASE);
+    }
+
+    if (strstr(message, "no idea what this is a reply to") != NULL) {
+        __atomic_add_fetch(&stray_replies, 1, __ATOMIC_RELEASE);
+    }
 }
 
 /* The library's log lines would otherwise land in the TAP stream. */
@@ -89,6 +117,47 @@ static void sleep_ms(long ms)
 }
 
 /*!
+ * @brief Connect to a listening fake server and exchange one DSI request
+ *
+ * @param[in] fake     the fake server
+ * @param[in] command  DSI_DSIGetStatus or DSI_DSIOpenSession
+ * @returns the connection once the whole reply has come, or -1
+ */
+static int dsi_exchange(const struct afp_fake_server *fake, uint8_t command)
+{
+    struct dsi_header header;
+    char body[1024];
+    uint32_t length;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    int answered;
+    memset(&header, 0, sizeof(header));
+    header.flags = DSI_REQUEST;
+    header.command = command;
+    header.requestid = htons(1);
+    answered = fd >= 0
+               && connect(fd, (const struct sockaddr *) &fake->listen_addr,
+                          sizeof(fake->listen_addr)) == 0
+               && send(fd, &header, sizeof(header), 0)
+               == (ssize_t) sizeof(header)
+               && poll(&pfd, 1, 5000) == 1
+               && recv(fd, &header, sizeof(header), MSG_WAITALL)
+               == (ssize_t) sizeof(header);
+    length = answered ? ntohl(header.length) : 0;
+
+    if (answered && length <= sizeof(body)
+            && recv(fd, body, length, MSG_WAITALL) == (ssize_t) length) {
+        return fd;
+    }
+
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    return -1;
+}
+
+/*!
  * @brief Wait up to a second for the fake server to receive a logout
  *
  * @param[in] fake  a listening fake server
@@ -105,6 +174,21 @@ static unsigned int wait_for_logout(struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Count the requests on a server's queue
+ *
+ * @param[in] server  the server
+ * @returns the count
+ */
+static uint64_t queued(struct afp_server *server)
+{
+    uint64_t pending;
+    pthread_mutex_lock(&server->request_queue_mutex);
+    pending = server->stats.requests_pending;
+    pthread_mutex_unlock(&server->request_queue_mutex);
+    return pending;
+}
+
+/*!
  * @brief Wait up to a second for a request to join a server's queue
  *
  * @param[in] server  the server
@@ -115,9 +199,7 @@ static uint64_t wait_for_queued(struct afp_server *server)
     uint64_t pending = 0;
 
     for (int i = 0; i < 100 && pending == 0; i++) {
-        pthread_mutex_lock(&server->request_queue_mutex);
-        pending = server->stats.requests_pending;
-        pthread_mutex_unlock(&server->request_queue_mutex);
+        pending = queued(server);
 
         if (pending == 0) {
             sleep_ms(10);
@@ -144,6 +226,112 @@ static void *write_once(void *arg)
 }
 
 /*!
+ * @brief Write 16 bytes through the mount's write of a write_in_thread, once
+ *
+ * @param[in,out] arg  the write_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *write_behind_once(void *arg)
+{
+    struct write_in_thread *w = arg;
+    char data[16] = "";
+    w->result = ml_write(w->volume, data, sizeof(data), 0, 0, w->fp);
+    return NULL;
+}
+
+/*!
+ * @brief Write a quantum through the mount's write of a write_in_thread, once
+ *
+ * @param[in,out] arg  the write_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *write_quantum_once(void *arg)
+{
+    static char quantum[65536];
+    struct write_in_thread *w = arg;
+    w->result = ml_write(w->volume, quantum, w->volume->server->quantum, 0,
+                         0, w->fp);
+    return NULL;
+}
+
+/*!
+ * @brief Read 32 KiB at the offset of a read_in_thread, once
+ *
+ * @param[in,out] arg  the read_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *read_once(void *arg)
+{
+    static char bytes[32768];
+    struct read_in_thread *r = arg;
+    int eof = 0;
+    r->result = ml_read(r->volume, bytes, sizeof(bytes), r->offset, r->fp,
+                        &eof);
+    return NULL;
+}
+
+/*!
+ * @brief Wait up to 3 s for the log to tell of more replies to no request
+ *
+ * @param[in] seen  the count of them it had told of
+ * @returns 1 once it has, 0 otherwise
+ */
+static int stray_reply_after(int seen)
+{
+    for (int i = 0; i < 300; i++) {
+        if (__atomic_load_n(&stray_replies, __ATOMIC_ACQUIRE) > seen) {
+            return 1;
+        }
+
+        sleep_ms(10);
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Wait up to 5 s for a thread to be in a frame's write
+ *
+ * A sender holds the send lock from its frame's first byte to its last.
+ *
+ * @param[in,out] server  the server
+ * @returns 1 once one is, 0 otherwise
+ */
+static int wait_for_a_frame(struct afp_server *server)
+{
+    for (int i = 0; i < 1000; i++) {
+        if (pthread_mutex_trylock(&server->send_mutex) != 0) {
+            return 1;
+        }
+
+        pthread_mutex_unlock(&server->send_mutex);
+        sleep_ms(5);
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Set a server's default wait once a writer's frame is being written
+ *
+ * The writer read the wait before it queued its request: the queue's lock,
+ * taken here after it, puts the store behind that read.
+ *
+ * @param[in,out] server   the server
+ * @param[in]     seconds  the wait
+ * @returns 1, or 0 when no frame is being written or no request is queued
+ */
+static int set_wait_behind_a_frame(struct afp_server *server, int seconds)
+{
+    if (!wait_for_a_frame(server) || wait_for_queued(server) == 0) {
+        return 0;
+    }
+
+    server->dsi_default_timeout = seconds;
+    return 1;
+}
+
+/*!
  * @brief Ask for the server parameters of a params_in_thread, once
  *
  * @param[in,out] arg  the params_in_thread, which receives the result
@@ -153,6 +341,36 @@ static void *params_once(void *arg)
 {
     struct params_in_thread *p = arg;
     p->result = afp_getsrvrparms(p->server);
+    return NULL;
+}
+
+/*!
+ * @brief Suspend the server of a params_in_thread, once
+ *
+ * @param[in,out] arg  the params_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *suspend_once(void *arg)
+{
+    struct params_in_thread *p = arg;
+    __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->result, afp_server_suspend(p->server),
+                     __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
+ * @brief Resume the server of a params_in_thread, once
+ *
+ * @param[in,out] arg  the params_in_thread, which receives the result
+ * @returns NULL
+ */
+static void *resume_once(void *arg)
+{
+    struct params_in_thread *p = arg;
+    char mesg[MAX_ERROR_LEN] = "";
+    unsigned int len = 0;
+    p->result = afp_server_resume(p->server, mesg, &len, sizeof(mesg));
     return NULL;
 }
 
@@ -186,6 +404,8 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
     struct afp_server *server;
     char mesg[MAX_ERROR_LEN];
     unsigned int len = 0;
+    /* A stall's note tells of its own session. */
+    test_tap_note[0] = '\0';
     memset(&request, 0, sizeof(request));
     afp_default_url(&request.url);
     snprintf(request.url.servername, sizeof(request.url.servername),
@@ -206,6 +426,50 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
 }
 
 /*!
+ * @brief Count the connections a listening fake server has accepted
+ *
+ * @param[in,out] fake  the fake server
+ * @returns the count
+ */
+static unsigned int connections(struct afp_fake_server *fake)
+{
+    unsigned int accepted;
+    pthread_mutex_lock(&fake->lock);
+    accepted = fake->accepted;
+    pthread_mutex_unlock(&fake->lock);
+    return accepted;
+}
+
+/*!
+ * @brief Wait until the loop has ended a server's connection
+ *
+ * The loop signals request_queue_cond once it has set the state.
+ *
+ * @param[in,out] server  the server
+ * @returns 1 once the server is disconnected, 0 when the loop did not end the
+ *          connection within AFP_FAKE_SERVER_DEAD_WAIT seconds
+ */
+static int wait_disconnected(struct afp_server *server)
+{
+    struct timespec deadline;
+    int waited = 0;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
+    pthread_mutex_lock(&server->request_queue_mutex);
+
+    while (__atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+            != SERVER_STATE_DISCONNECTED && waited == 0) {
+        waited = pthread_cond_timedwait(&server->request_queue_cond,
+                                        &server->request_queue_mutex,
+                                        &deadline);
+    }
+
+    pthread_mutex_unlock(&server->request_queue_mutex);
+    return __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+           == SERVER_STATE_DISCONNECTED;
+}
+
+/*!
  * @brief End the connection from the server, and wait for the loop to see it
  *
  * @param[in,out] fake    the fake server
@@ -214,15 +478,72 @@ static struct afp_server *open_session(struct afp_fake_server *fake,
 static void drop_session(struct afp_fake_server *fake,
                          struct afp_server *server)
 {
+    const int fd = __atomic_load_n(&server->fd, __ATOMIC_ACQUIRE);
+    ssize_t end;
+    char byte;
+    int why;
     afp_fake_server_drop(fake);
 
-    for (int i = 0; i < 300
-            && __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
-            != SERVER_STATE_DISCONNECTED; i++) {
-        sleep_ms(10);
+    if (!wait_disconnected(server)) {
+        end = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        why = errno;
+        snprintf(test_tap_note, sizeof(test_tap_note),
+                 "the client's socket: %s; %u connections accepted",
+                 end == 0 ? "the server's end has come"
+                 : end > 0 ? "bytes wait" : strerror(why), connections(fake));
     }
 
     CHECK(server->connect_state == SERVER_STATE_DISCONNECTED);
+}
+
+/*!
+ * @brief Set whether a listening fake server refuses new sessions as busy
+ *
+ * @param[in,out] fake  the fake server
+ * @param[in]     busy  AFP_FAKE_SERVER_BUSY_ALWAYS, or 0
+ */
+static void set_busy(struct afp_fake_server *fake, uint8_t busy)
+{
+    pthread_mutex_lock(&fake->lock);
+    __atomic_store_n(&fake->busy, busy, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
+ * @brief Count the sessions a listening fake server has refused as busy
+ *
+ * @param[in,out] fake  the fake server
+ * @returns the count
+ */
+static unsigned int refusals(struct afp_fake_server *fake)
+{
+    unsigned int refused;
+    pthread_mutex_lock(&fake->lock);
+    refused = fake->refused;
+    pthread_mutex_unlock(&fake->lock);
+    return refused;
+}
+
+/*!
+ * @brief Stall the fake server, and note the stall's time and urgent byte
+ *
+ * The counts of frames not taken and of sends ended start at 0 after it.
+ *
+ * @param[in,out] fake    the fake server, which listens
+ * @param[in,out] server  the session's server
+ * @returns what afp_fake_server_stall() returns
+ */
+static int stall(struct afp_fake_server *fake, struct afp_server *server)
+{
+    int rc;
+    fake->hold = afpGetSrvrParms;
+    rc = afp_fake_server_stall(fake, server);
+    __atomic_store_n(&frames_not_taken, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sends_ended, 0, __ATOMIC_RELEASE);
+    snprintf(test_tap_note, sizeof(test_tap_note),
+             "the stall took %u ms, its urgent byte %s", fake->stall_ms,
+             fake->stall_urged ? "sent" : "refused");
+    return rc;
 }
 
 /*!
@@ -245,7 +566,7 @@ static void close_session(struct afp_fake_server *fake,
 }
 
 /*!
- * @brief Check the reconnect of a session against the fake AFP server
+ * @brief Check sessions whose connection drops or whose socket takes no more
  *
  * @param[in] argc  argument count
  * @param[in] argv  --tap for TAP output
@@ -507,6 +828,13 @@ int main(int argc, char **argv)
         afp_server_set_suspended(server, 1);
         CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 1);
         CHECK(afp_server_is_suspended(server));
+        /* So does one beside another thread's reconnect, which it leaves. */
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 1);
+        CHECK(afp_server_is_suspended(server));
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        CHECK(afp_server_reconnect_is_in_progress(server));
+        afp_server_reconnect_end(server);
         fake.refuse = 0;
         len = 0;
         CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 0);
@@ -696,10 +1024,10 @@ int main(int argc, char **argv)
         afp_fake_server_stop_listening(&fake);
     }
     {
-        /* A new session that forgets a copy's target while the server copies
-         * finds the target listed again, with the fork the copy reopens. */
+        /* A file a copy reopens in a new session is listed and tended. */
         struct copy_in_thread c;
         pthread_t copier;
+        uint64_t writes_out;
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
         fake.file_params = 1;
@@ -707,6 +1035,8 @@ int main(int argc, char **argv)
         fake.data_length = 1U << 20;
         CHECK(afp_fake_server_listen(&fake) == 0);
         server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
         CHECK(ml_open(volume, "/target", O_WRONLY | O_CREAT, &again) == 0);
         fake.params_empty = (uint16_t)(1U << (fake.params_answers + 1));
         fake.hold = afpCopyFile;
@@ -723,7 +1053,20 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_count(&fake, afpCopyFile) == 1);
         CHECK(volume->open_forks == again);
         CHECK(volume->writable_forks == 1);
-        ml_close(volume, again);
+        afp_fake_server_hold_again(&fake, afpWriteExt);
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, again)
+              == (int) sizeof(data));
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        CHECK(ml_write(volume, data, sizeof(data), sizeof(data), 0, again)
+              == (int) sizeof(data));
+        /* The second write's bytes are held. */
+        pthread_mutex_lock(&server->send_mutex);
+        writes_out = server->stats.commands[afpWriteExt];
+        pthread_mutex_unlock(&server->send_mutex);
+        CHECK(writes_out == 1);
+        afp_fake_server_release(&fake);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 2));
+        CHECK(ml_close(volume, again) == 0);
         free(again);
         close_session(&fake, server, volume, fp);
     }
@@ -777,6 +1120,811 @@ int main(int argc, char **argv)
         CHECK(volume->attached == AFP_VOLUME_DETACHED);
         CHECK(afp_unmount_volume(volume) == -1);
         afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* A suspend reconnects a dropped session, then has the server sleep. */
+        char mesg[MAX_ERROR_LEN] = "";
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        drop_session(&fake, server);
+        CHECK(afp_server_suspend(server) == 0);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 2);
+        CHECK(afp_fake_server_count(&fake, afpZzzzz) == 1);
+        CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 0);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* Held bytes start no reconnect, and leave on the next request's. */
+        struct afp_file_info *held = NULL;
+        struct afp_file_info *sent = NULL;
+        unsigned int attempts;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpWriteExt;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(ml_open(volume, "/sent", O_WRONLY, &sent) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, sent)
+              == (int) sizeof(data));
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        set_busy(&fake, AFP_FAKE_SERVER_BUSY_ALWAYS);
+        attempts = connections(&fake);
+        drop_session(&fake, server);
+
+        /* The second file's write has failed and left the queue. */
+        for (int i = 0; i < 200 && queued(server) != 0; i++) {
+            sleep_ms(10);
+        }
+
+        CHECK(queued(server) == 0);
+        sleep_ms(100);
+        CHECK(connections(&fake) == attempts);
+        afp_fake_server_release(&fake);
+        set_busy(&fake, 0);
+        CHECK(afp_getsrvrparms(server) == 0);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 2));
+        CHECK(ml_close(volume, held) == 0);
+        /* The second file's write ended with its connection. */
+        CHECK(ml_close(volume, sent) == -EIO);
+        free(held);
+        free(sent);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A flush reconnects for held bytes, past an unanswered continue. */
+        struct afp_file_info *held = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpDisconnectOldSession;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        drop_session(&fake, server);
+        CHECK(ml_fsync(volume, held) == -EIO);
+        CHECK(server->stats.commands[afpLogout] == 1);
+        CHECK(afp_fake_server_count(&fake, afpLogin) == 3);
+        CHECK(server->connect_state == SERVER_STATE_CONNECTED);
+        afp_fake_server_release(&fake);
+        /* The new session took the file's fork with its bytes. */
+        CHECK(ml_close(volume, held) == -EIO);
+        free(held);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* The closes kept go ahead of a flush's held bytes. Behind a close
+         * left unanswered, the next close and the bytes wait for a reply. */
+        struct afp_file_info *held = NULL;
+        struct afp_file_info *one = NULL;
+        struct afp_file_info *two = NULL;
+        uint64_t writes_out;
+        int own;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpCloseFork;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(ml_open(volume, "/one", O_RDONLY, &one) == 0);
+        CHECK(ml_open(volume, "/two", O_RDONLY, &two) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        /* Two closes are kept with the session away. */
+        afp_server_set_suspended(server, 1);
+        drop_session(&fake, server);
+        CHECK(ml_close(volume, one) == -EIO);
+        CHECK(ml_close(volume, two) == -EIO);
+        free(one);
+        free(two);
+        CHECK(server->num_unclosed_forks == 2);
+        afp_server_set_suspended(server, 0);
+        own = server->dsi_default_timeout;
+        server->dsi_default_timeout = 1;
+        CHECK(ml_fsync(volume, held) == -EIO);
+        server->dsi_default_timeout = own;
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        CHECK(server->num_unclosed_forks == 1);
+        /* The bytes were not sent behind the unanswered close. */
+        pthread_mutex_lock(&server->send_mutex);
+        writes_out = server->stats.commands[afpWriteExt];
+        pthread_mutex_unlock(&server->send_mutex);
+        CHECK(writes_out == 0);
+        /* The server answers the close it held, and the tender comes. */
+        afp_fake_server_release(&fake);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 1));
+        /* The kept close goes ahead of the file's close. */
+        CHECK(ml_close(volume, held) == 0);
+        free(held);
+        CHECK(server->num_unclosed_forks == 0);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* Bytes held at a socket without room leave once the server
+         * answers again, on the connection they were written on. */
+        struct afp_file_info *roomless = NULL;
+        struct write_in_thread held;
+        struct write_in_thread second;
+        struct stat st;
+        pthread_t writer;
+        pthread_t other;
+        unsigned int made;
+        int not_taken;
+        int cut;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/roomless", O_WRONLY, &roomless) == 0);
+        made = connections(&fake);
+        CHECK(stall(&fake, server) == 0);
+        /* The first write holds the fork's lock while its frame waits 3 s. */
+        held.volume = volume;
+        held.fp = roomless;
+        held.result = 0;
+        second = held;
+        server->dsi_default_timeout = 3;
+        CHECK(pthread_create(&writer, NULL, write_behind_once, &held) == 0);
+        CHECK(set_wait_behind_a_frame(server, 1));
+        CHECK(pthread_create(&other, NULL, write_behind_once, &second) == 0);
+        CHECK(ml_getattr_fresh(volume, "/roomless", &st) == -EIO);
+        pthread_join(writer, NULL);
+        pthread_join(other, NULL);
+        not_taken = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        cut = __atomic_load_n(&sends_ended, __ATOMIC_ACQUIRE);
+        CHECK(held.result == (int) sizeof(data));
+        /* The second write's bytes were its caller's still. */
+        CHECK(second.result == -EIO);
+        CHECK(not_taken == 1);
+        CHECK(cut == 0);
+        /* A stat afterwards tries the bytes once, and asks nothing itself. */
+        CHECK(ml_getattr_fresh(volume, "/roomless", &st) == -EIO);
+        not_taken = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        TEST_int(not_taken, 2,
+                 "frames the socket did not take, after the second stat");
+        /* A suspend cannot send them either, and leaves the session awake. */
+        CHECK(afp_server_suspend(server) == -EIO);
+        CHECK(!afp_server_is_suspended(server));
+        afp_fake_server_release(&fake);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 1));
+        CHECK(ml_close(volume, roomless) == 0);
+        CHECK(connections(&fake) == made);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* The tender, woken by a write that ends behind a frame not taken,
+         * sends nothing. */
+        struct afp_file_info *one = NULL;
+        struct afp_file_info *two = NULL;
+        struct write_in_thread first;
+        struct write_in_thread second;
+        pthread_t writer;
+        pthread_t other;
+        int not_taken;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/one", O_WRONLY, &one) == 0);
+        CHECK(ml_open(volume, "/two", O_WRONLY, &two) == 0);
+        CHECK(stall(&fake, server) == 0);
+        first.volume = volume;
+        first.fp = one;
+        first.result = 0;
+        second = first;
+        second.fp = two;
+        /* The first frame waits 3 s for room, the second write behind it. */
+        server->dsi_default_timeout = 3;
+        CHECK(pthread_create(&writer, NULL, write_behind_once, &first) == 0);
+        CHECK(set_wait_behind_a_frame(server, 1));
+        CHECK(pthread_create(&other, NULL, write_behind_once, &second) == 0);
+        pthread_join(writer, NULL);
+        pthread_join(other, NULL);
+        CHECK(first.result == (int) sizeof(data));
+        CHECK(second.result == (int) sizeof(data));
+        /* A frame of the tender's would give up 1.4 s after it began. */
+        sleep_ms(3000);
+        not_taken = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        CHECK(not_taken == 1);
+        afp_fake_server_release(&fake);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 2));
+        CHECK(ml_close(volume, one) == 0);
+        CHECK(ml_close(volume, two) == 0);
+        free(one);
+        free(two);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A write that waits for its fork's lock while a frame finds no room
+         * is not sent on a session marked for its sleep either. */
+        struct afp_file_info *roomless = NULL;
+        struct write_in_thread held;
+        struct write_in_thread second;
+        pthread_t writer;
+        pthread_t other;
+        int not_taken;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/roomless", O_WRONLY, &roomless) == 0);
+        CHECK(stall(&fake, server) == 0);
+        held.volume = volume;
+        held.fp = roomless;
+        held.result = 0;
+        second = held;
+        server->dsi_default_timeout = 3;
+        CHECK(pthread_create(&writer, NULL, write_behind_once, &held) == 0);
+        CHECK(set_wait_behind_a_frame(server, 1));
+        /* A suspend's mark: a write that finds it is its caller's to send. */
+        afp_server_set_suspended(server, 1);
+        CHECK(pthread_create(&other, NULL, write_behind_once, &second) == 0);
+        pthread_join(writer, NULL);
+        pthread_join(other, NULL);
+        afp_server_set_suspended(server, 0);
+        not_taken = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        CHECK(held.result == (int) sizeof(data));
+        CHECK(second.result == -EIO);
+        CHECK(not_taken == 1);
+        afp_fake_server_release(&fake);
+        CHECK(afp_fake_server_count_becomes(&fake, afpWriteExt, 1));
+        CHECK(ml_close(volume, roomless) == 0);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A flush behind a writer whose quantum finds no room is not sent. */
+        struct afp_file_info *roomless = NULL;
+        struct write_in_thread whole;
+        pthread_t writer;
+        int not_taken;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/roomless", O_WRONLY, &roomless) == 0);
+        CHECK(stall(&fake, server) == 0);
+        whole.volume = volume;
+        whole.fp = roomless;
+        whole.result = 0;
+        CHECK(pthread_create(&writer, NULL, write_quantum_once, &whole)
+              == 0);
+        CHECK(wait_for_a_frame(server));
+        CHECK(ml_fsync(volume, roomless) == -EIO);
+        not_taken = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        pthread_join(writer, NULL);
+        /* The quantum was the writer's still, and failed its write. */
+        CHECK(whole.result == -EIO);
+        CHECK(not_taken == 1);
+        afp_fake_server_release(&fake);
+        CHECK(ml_close(volume, roomless) == 0);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A close without room is tried once and kept for the next requests. */
+        struct afp_file_info *roomless = NULL;
+        unsigned int closed;
+        int tried;
+        int cut;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        CHECK(ml_open(volume, "/roomless", O_RDONLY, &roomless) == 0);
+        CHECK(stall(&fake, server) == 0);
+        CHECK(ml_close(volume, roomless) != 0);
+        free(roomless);
+        tried = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        cut = __atomic_load_n(&sends_ended, __ATOMIC_ACQUIRE);
+        CHECK(tried == 1);
+        CHECK(cut == 0);
+        CHECK(server->num_unclosed_forks == 1);
+        afp_fake_server_release(&fake);
+        /* The first request's answer comes behind the held one's. */
+        CHECK(afp_getsrvrparms(server) == 0);
+        CHECK(afp_getsrvrparms(server) == 0);
+        closed = afp_fake_server_count(&fake, afpCloseFork);
+        CHECK(closed == 1);
+        CHECK(server->num_unclosed_forks == 0);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* Behind an unanswered kept close, nothing more is sent. */
+        struct afp_file_info *one = NULL;
+        struct afp_file_info *two = NULL;
+        unsigned int asked;
+        int own;
+        int seen;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        CHECK(ml_open(volume, "/one", O_RDONLY, &one) == 0);
+        CHECK(ml_open(volume, "/two", O_RDONLY, &two) == 0);
+        CHECK(stall(&fake, server) == 0);
+        CHECK(ml_close(volume, one) != 0);
+        CHECK(ml_close(volume, two) != 0);
+        free(one);
+        free(two);
+        CHECK(server->num_unclosed_forks == 2);
+        /* The server answers the request it held: it takes frames again. */
+        seen = __atomic_load_n(&stray_replies, __ATOMIC_ACQUIRE);
+        afp_fake_server_release(&fake);
+        CHECK(stray_reply_after(seen));
+        /* It reads the first close, and nothing behind it. */
+        afp_fake_server_hold_again(&fake, afpCloseFork);
+        asked = afp_fake_server_count(&fake, afpGetSrvrParms);
+        own = server->dsi_default_timeout;
+        server->dsi_default_timeout = 1;
+        CHECK(afp_getsrvrparms(server) != 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        CHECK(server->num_unclosed_forks == 1);
+        server->dsi_default_timeout = own;
+        seen = __atomic_load_n(&stray_replies, __ATOMIC_ACQUIRE);
+        afp_fake_server_release(&fake);
+        CHECK(stray_reply_after(seen));
+        /* The unanswered close is not sent again; the kept one leaves first. */
+        CHECK(afp_getsrvrparms(server) == 0);
+        CHECK(server->num_unclosed_forks == 0);
+        CHECK(afp_fake_server_count(&fake, afpCloseFork) == 2);
+        /* The request behind the first close was not written. */
+        CHECK(afp_fake_server_count(&fake, afpGetSrvrParms) == asked + 1);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A read whose look finds no room fails and asks for nothing itself. */
+        static char bytes[32768];
+        struct afp_file_info *roomless = NULL;
+        int eof = 0;
+        int opened;
+        int tried;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        /* A look that falls due between two of the reads is answered. */
+        fake.file_params = 1;
+        fake.params_cnid = 7;
+        fake.cnid_by_name = 1;
+        fake.read_file = 1;
+        fake.data_length = 8U << 20;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->readahead = 4;
+        CHECK(ml_open(volume, "/roomless", O_RDONLY, &roomless) == 0);
+
+        /* Reads in a row open a window, which asks ahead of them. */
+        for (int i = 0; i < 6; i++) {
+            CHECK(ml_read(volume, bytes, sizeof(bytes),
+                          (off_t) i * (off_t) sizeof(bytes), roomless, &eof)
+                  == (int) sizeof(bytes));
+        }
+
+        /* The third request is the window's first: it asks for a quantum. */
+        opened = afp_fake_server_request_of(&fake, afpReadExt, 2);
+        CHECK(afp_fake_server_value_of(&fake, opened, 12) == server->quantum);
+        CHECK(stall(&fake, server) == 0);
+        /* The window's bytes are more than a second old: the read looks. */
+        sleep_ms(1200);
+        CHECK(ml_read(volume, bytes, sizeof(bytes),
+                      6 * (off_t) sizeof(bytes), roomless, &eof) == -EIO);
+        tried = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        CHECK(tried == 1);
+        afp_fake_server_release(&fake);
+        CHECK(ml_close(volume, roomless) == 0);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A window whose first request finds no room ends there. */
+        static char bytes[32768];
+        struct afp_file_info *roomless = NULL;
+        unsigned int asked;
+        int eof = 0;
+        int tried;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.read_file = 1;
+        fake.data_length = 8U << 20;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->readahead = 4;
+        CHECK(ml_open(volume, "/roomless", O_RDONLY, &roomless) == 0);
+
+        /* 64 KiB read in a row: the read after them opens a window. */
+        for (int i = 0; i < 2; i++) {
+            CHECK(ml_read(volume, bytes, sizeof(bytes),
+                          (off_t) i * (off_t) sizeof(bytes), roomless, &eof)
+                  == (int) sizeof(bytes));
+        }
+
+        CHECK(stall(&fake, server) == 0);
+        CHECK(ml_read(volume, bytes, sizeof(bytes),
+                      2 * (off_t) sizeof(bytes), roomless, &eof) == -EIO);
+        tried = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        CHECK(tried == 1);
+        afp_fake_server_release(&fake);
+        CHECK(ml_read(volume, bytes, sizeof(bytes),
+                      3 * (off_t) sizeof(bytes), roomless, &eof)
+              == (int) sizeof(bytes));
+        /* The close's answer follows every request written before it. */
+        CHECK(ml_close(volume, roomless) == 0);
+        asked = afp_fake_server_count(&fake, afpReadExt);
+        CHECK(asked == 3);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A reader behind another's request that finds no room asks nothing. */
+        static char bytes[32768];
+        struct afp_file_info *roomless = NULL;
+        struct read_in_thread first;
+        pthread_t reader;
+        off_t end;
+        int eof = 0;
+        int tried;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.read_file = 1;
+        fake.data_length = 8U << 20;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->readahead = 8;
+        CHECK(ml_open(volume, "/roomless", O_RDONLY, &roomless) == 0);
+
+        /* A window of four quanta from 64 KiB, with places free. */
+        for (int i = 0; i < 3; i++) {
+            CHECK(ml_read(volume, bytes, sizeof(bytes),
+                          (off_t) i * (off_t) sizeof(bytes), roomless, &eof)
+                  == (int) sizeof(bytes));
+        }
+
+        /* The answer to this request follows the window's replies. */
+        CHECK(afp_getsrvrparms(server) == 0);
+        end = 2 * (off_t) sizeof(bytes) + 4 * (off_t) server->quantum;
+        CHECK(stall(&fake, server) == 0);
+        /* The first reads at the window's end, which no read of the window
+         * holds: its request waits 3 s or more for room. */
+        first.volume = volume;
+        first.fp = roomless;
+        first.offset = end;
+        first.result = 0;
+        server->dsi_default_timeout = 3;
+        CHECK(pthread_create(&reader, NULL, read_once, &first) == 0);
+        CHECK(wait_for_a_frame(server));
+        CHECK(ml_read(volume, bytes, sizeof(bytes), end, roomless, &eof)
+              == -EIO);
+        tried = __atomic_load_n(&frames_not_taken, __ATOMIC_ACQUIRE);
+        pthread_join(reader, NULL);
+        server->dsi_default_timeout = 1;
+        CHECK(tried == 1);
+        CHECK(first.result == -EIO);
+        afp_fake_server_release(&fake);
+        CHECK(ml_close(volume, roomless) == 0);
+        free(roomless);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A read whose window cannot ask for its bytes, on a session whose
+         * reconnect fails, asks for none ahead: the read itself tries once. */
+        static char bytes[32768];
+        struct afp_file_info *away = NULL;
+        unsigned int refused;
+        int eof = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.read_file = 1;
+        fake.data_length = 8U << 20;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->readahead = 4;
+        CHECK(ml_open(volume, "/away", O_RDONLY, &away) == 0);
+
+        /* 64 KiB read in a row: the read after them opens a window. */
+        for (int i = 0; i < 2; i++) {
+            CHECK(ml_read(volume, bytes, sizeof(bytes),
+                          (off_t) i * (off_t) sizeof(bytes), away, &eof)
+                  == (int) sizeof(bytes));
+        }
+
+        set_busy(&fake, AFP_FAKE_SERVER_BUSY_ALWAYS);
+        drop_session(&fake, server);
+        refused = refusals(&fake);
+        CHECK(ml_read(volume, bytes, sizeof(bytes),
+                      2 * (off_t) sizeof(bytes), away, &eof) == -EIO);
+        /* A reconnect for the window's request, and one for the read alone. */
+        CHECK(refusals(&fake) == refused + 2);
+        set_busy(&fake, 0);
+        CHECK(ml_close(volume, away) == 0);
+        free(away);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A suspend beside another thread's reconnect waits for its end,
+         * and the session that makes takes what the open files hold. */
+        struct afp_file_info *held = NULL;
+        struct params_in_thread asks;
+        struct params_in_thread sleeps;
+        pthread_t asker;
+        pthread_t sleeper;
+        char mesg[MAX_ERROR_LEN] = "";
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpDisconnectOldSession;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        drop_session(&fake, server);
+        /* The server keeps the answer to the reconnect's hand-over back. */
+        asks.server = server;
+        CHECK(pthread_create(&asker, NULL, params_once, &asks) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        sleeps.server = server;
+        sleeps.started = 0;
+        __atomic_store_n(&sleeps.result, -2, __ATOMIC_RELEASE);
+        CHECK(pthread_create(&sleeper, NULL, suspend_once, &sleeps) == 0);
+
+        for (int i = 0; i < 500
+                && !__atomic_load_n(&sleeps.started, __ATOMIC_ACQUIRE); i++) {
+            sleep_ms(10);
+        }
+
+        CHECK(__atomic_load_n(&sleeps.started, __ATOMIC_ACQUIRE));
+        sleep_ms(300);
+        CHECK(__atomic_load_n(&sleeps.result, __ATOMIC_ACQUIRE) == -2);
+        CHECK(afp_fake_server_count(&fake, afpWriteExt) == 0);
+        afp_fake_server_release(&fake);
+        pthread_join(asker, NULL);
+
+        for (int i = 0; i < 500
+                && __atomic_load_n(&sleeps.result, __ATOMIC_ACQUIRE) == -2;
+                i++) {
+            sleep_ms(10);
+        }
+
+        CHECK(__atomic_load_n(&sleeps.result, __ATOMIC_ACQUIRE) == 0);
+        pthread_join(sleeper, NULL);
+        CHECK(afp_fake_server_count(&fake, afpWriteExt) == 1);
+        CHECK(afp_fake_server_count(&fake, afpZzzzz) == 1);
+        CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 0);
+        CHECK(ml_close(volume, held) == 0);
+        free(held);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* A suspend that waited for a resume whose reconnect then failed
+         * finds the session asleep again, and connects nothing. */
+        struct params_in_thread wakes;
+        struct params_in_thread sleeps;
+        pthread_t waker;
+        pthread_t sleeper;
+        unsigned int logins;
+        char mesg[MAX_ERROR_LEN] = "";
+        unsigned int len = 0;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpDisconnectOldSession;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        CHECK(afp_server_suspend(server) == 0);
+        logins = afp_fake_server_count(&fake, afpLogin);
+        wakes.server = server;
+        CHECK(pthread_create(&waker, NULL, resume_once, &wakes) == 0);
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        sleeps.server = server;
+        sleeps.started = 0;
+        __atomic_store_n(&sleeps.result, -2, __ATOMIC_RELEASE);
+        CHECK(pthread_create(&sleeper, NULL, suspend_once, &sleeps) == 0);
+
+        for (int i = 0; i < 500
+                && !__atomic_load_n(&sleeps.started, __ATOMIC_ACQUIRE); i++) {
+            sleep_ms(10);
+        }
+
+        CHECK(__atomic_load_n(&sleeps.started, __ATOMIC_ACQUIRE));
+        sleep_ms(300);
+        CHECK(__atomic_load_n(&sleeps.result, __ATOMIC_ACQUIRE) == -2);
+        /* The connection ends under the resume's hand-over. */
+        afp_fake_server_drop(&fake);
+        afp_fake_server_release(&fake);
+        pthread_join(waker, NULL);
+        pthread_join(sleeper, NULL);
+        CHECK(wakes.result != 0);
+        CHECK(sleeps.result == -1);
+        CHECK(server->connect_state == SERVER_STATE_DISCONNECTED);
+        CHECK(afp_server_is_suspended(server));
+        CHECK(afp_fake_server_count(&fake, afpLogin) == logins + 1);
+        CHECK(afp_server_resume(server, mesg, &len, sizeof(mesg)) == 0);
+        close_session(&fake, server, volume, fp);
+    }
+    {
+        /* An unmount tells of an open file whose held bytes cannot leave
+         * beside a reconnect that is under way. */
+        struct afp_file_info *held = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        snprintf(volume->mountpoint, sizeof(volume->mountpoint), "/mnt/afp");
+        afp_server_hold(server);
+        /* The unmount frees the records of both open files. */
+        CHECK(afp_unmount_volume(volume) == 1);
+        afp_server_reconnect_end(server);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* An unmount tells of an open file whose held bytes a new session
+         * took, the one its own send made: the record is on no list then. */
+        struct afp_file_info *held = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.refuse = afpDisconnectOldSession;
+        fake.refusal = kFPMiscErr;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        drop_session(&fake, server);
+        snprintf(volume->mountpoint, sizeof(volume->mountpoint), "/mnt/afp");
+        afp_server_hold(server);
+        CHECK(afp_unmount_volume(volume) == 1);
+        /* The new session left both records to their owner. */
+        ml_close(volume, held);
+        free(held);
+        ml_close(volume, fp);
+        free(fp);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* An unmount tells of a file whose written bytes the server refused. */
+        struct afp_file_info *refused = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.refuse = afpWriteExt;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/refused", O_WRONLY, &refused) == 0);
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, refused)
+              == (int) sizeof(data));
+        snprintf(volume->mountpoint, sizeof(volume->mountpoint), "/mnt/afp");
+        afp_server_hold(server);
+        /* The unmount frees the records of both open files. */
+        CHECK(afp_unmount_volume(volume) == 1);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* An unmount tells of an open file whose write failed with its
+         * connection before a new session took its record off the list. */
+        struct afp_file_info *sent = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.hold = afpWriteExt;
+        fake.refuse = afpDisconnectOldSession;
+        fake.refusal = kFPMiscErr;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/sent", O_WRONLY, &sent) == 0);
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, sent)
+              == (int) sizeof(data));
+        CHECK(afp_fake_server_wait_held(&fake) == 0);
+        drop_session(&fake, server);
+        afp_fake_server_release(&fake);
+        /* The flush takes the write's failure; the next request makes the
+         * new session, and fails as the old one's. */
+        CHECK(ml_fsync(volume, sent) == -EIO);
+        CHECK(afp_getsrvrparms(server) != 0);
+        CHECK(volume->open_forks == NULL);
+        snprintf(volume->mountpoint, sizeof(volume->mountpoint), "/mnt/afp");
+        afp_server_hold(server);
+        CHECK(afp_unmount_volume(volume) == 1);
+        /* The new session left both records to their owner. */
+        ml_close(volume, sent);
+        free(sent);
+        ml_close(volume, fp);
+        free(fp);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* An unmount tells of no file closed since a new session took it. */
+        struct afp_file_info *held = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        fake.refuse = afpDisconnectOldSession;
+        fake.refusal = kFPMiscErr;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        server = open_session(&fake, &volume, &fp);
+        volume->writebehind = 4;
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+        CHECK(ml_open(volume, "/held", O_WRONLY, &held) == 0);
+        CHECK(afp_server_reconnect_try_begin(server));
+        CHECK(ml_write(volume, data, sizeof(data), 0, 0, held)
+              == (int) sizeof(data));
+        afp_server_reconnect_end(server);
+        drop_session(&fake, server);
+        /* The request that makes the new session fails as the old one's. */
+        CHECK(afp_getsrvrparms(server) != 0);
+        CHECK(volume->open_forks == NULL);
+        CHECK(ml_close(volume, held) == -EIO);
+        free(held);
+        snprintf(volume->mountpoint, sizeof(volume->mountpoint), "/mnt/afp");
+        afp_server_hold(server);
+        CHECK(afp_unmount_volume(volume) == 0);
+        ml_close(volume, fp);
+        free(fp);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(&fake);
+    }
+    {
+        /* The fake server's drop ends a session's connection and spares a
+         * status's accepted after it, an order OpenBSD 8.0 accepts in. */
+        struct pollfd ended = { -1, POLLIN, 0 };
+        char byte;
+        int status;
+        memset(&fake, 0, sizeof(fake));
+        fake.status_flags = FAKE_FLAGS;
+        CHECK(afp_fake_server_listen(&fake) == 0);
+        ended.fd = dsi_exchange(&fake, DSI_DSIOpenSession);
+        status = dsi_exchange(&fake, DSI_DSIGetStatus);
+        CHECK(ended.fd >= 0 && status >= 0);
+        afp_fake_server_drop(&fake);
+        CHECK(poll(&ended, 1, 5000) == 1 && recv(ended.fd, &byte, 1, 0) == 0);
+        CHECK(recv(status, &byte, 1, MSG_DONTWAIT) == -1
+              && (errno == EAGAIN || errno == EWOULDBLOCK));
+        close(ended.fd);
+        close(status);
         afp_fake_server_stop_listening(&fake);
     }
     return test_tap_finish();

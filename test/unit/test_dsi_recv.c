@@ -25,10 +25,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __sun
+/* FIONREAD */
+#include <sys/filio.h>
+#endif
 
 #include "lib/afp_internal.h"
 #include "lib/afp_protocol.h"
@@ -38,9 +44,12 @@
 #include "lib/mapping.h"
 #include "lib/utils.h"
 #include "tap.h"
+#include "urgent_byte.h"
 
 /* Whether a log message has told of a connection a failed send ends. */
 static int logged_send_end;
+/* The log messages that told of a frame the server took no more of. */
+static int logged_frames_left;
 /* The log messages that told of a request timed out, and the seconds the
  * last of them named. */
 static int logged_timeouts;
@@ -52,6 +61,8 @@ static int logged_stray_reply_level = -1;
 static int logged_drops;
 static int logged_dropped_level = -1;
 static char logged_dropped_text[160];
+/* The level of the last log message that told of a payload dropped. */
+static int logged_payload_level = -1;
 
 /*!
  * @brief Swallow a log message, and note the ones a case checks
@@ -68,6 +79,10 @@ static void discard_log(void *priv, enum logtypes logtype, int loglevel,
         __atomic_store_n(&logged_send_end, 1, __ATOMIC_RELEASE);
     }
 
+    if (strstr(message, "dsi_send: no room on fd=") != NULL) {
+        __atomic_add_fetch(&logged_frames_left, 1, __ATOMIC_ACQ_REL);
+    }
+
     if (strstr(message, "no idea what this is a reply to") != NULL) {
         __atomic_store_n(&logged_stray_reply_level, loglevel,
                          __ATOMIC_RELEASE);
@@ -79,6 +94,10 @@ static void discard_log(void *priv, enum logtypes logtype, int loglevel,
                  message);
         __atomic_store_n(&logged_dropped_level, loglevel, __ATOMIC_RELEASE);
         __atomic_add_fetch(&logged_drops, 1, __ATOMIC_ACQ_REL);
+    }
+
+    if (strstr(message, "dropping a DSI payload") != NULL) {
+        __atomic_store_n(&logged_payload_level, loglevel, __ATOMIC_RELEASE);
     }
 
     if (seconds != NULL) {
@@ -289,6 +308,26 @@ static void queue_request(struct afp_server *server, struct dsi_request *r,
     r->next = server->command_requests;
     server->command_requests = r;
     server->stats.requests_pending++;
+    pthread_mutex_unlock(&server->request_queue_mutex);
+}
+
+/*!
+ * @brief Give a queued request a deadline ms from now, as a reply would
+ *
+ * @param[in,out] server  the server
+ * @param[in,out] r       an awaited request of its queue
+ * @param[in]     ms      the milliseconds to the deadline
+ */
+static void renew_deadline(struct afp_server *server, struct dsi_request *r,
+                           long ms)
+{
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    pthread_mutex_lock(&server->request_queue_mutex);
+    pthread_mutex_lock(&r->waiting_mutex);
+    r->deadline.tv_sec = now.tv_sec + ms / 1000;
+    r->deadline.tv_nsec = now.tv_usec * 1000;
+    pthread_mutex_unlock(&r->waiting_mutex);
     pthread_mutex_unlock(&server->request_queue_mutex);
 }
 
@@ -796,6 +835,49 @@ static int utest_oversize_reply_fails_its_request(void)
         ret = 5;
     } else if (!buffer_kept(&s)) {
         ret = 6;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A reply over the buffer is a warning only where it fails a request
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_dropped_reply_warns_for_its_request_alone(void)
+{
+    struct session s;
+    struct dsi_request pending;
+    char payload[5000];
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    memset(payload, 'p', sizeof(payload));
+    __atomic_store_n(&logged_payload_level, -1, __ATOMIC_RELEASE);
+
+    if (send_frame(s.peer, DSI_REPLY, DSI_DSICommand, 5, payload,
+                   sizeof(payload)) != 0 || receive_all(s.server) != 0) {
+        ret = 2;
+    } else if (__atomic_load_n(&logged_payload_level, __ATOMIC_ACQUIRE)
+               != LOG_INFO) {
+        ret = 3;
+    }
+
+    queue_request(s.server, &pending, 6, afpGetVolParms, NULL, NULL);
+
+    if (ret == 0 && (send_frame(s.peer, DSI_REPLY, DSI_DSICommand, 6, payload,
+                                sizeof(payload)) != 0
+                     || receive_all(s.server) != 0)) {
+        ret = 4;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_payload_level, __ATOMIC_ACQUIRE)
+               != LOG_WARNING) {
+        ret = 5;
     }
 
     session_close(&s);
@@ -3144,6 +3226,87 @@ static int utest_unsent_request_takes_no_answer(void)
     return ret;
 }
 
+/*!
+ * @brief Send one request from a call that afpc_dsi_mark() began
+ *
+ * @param[in,out] arg  the sender, as send_and_wait() takes it
+ * @returns NULL
+ */
+static void *send_marked(void *arg)
+{
+    afpc_dsi_mark();
+    (void) send_and_wait(arg);
+    afpc_dsi_unmark();
+    return NULL;
+}
+
+/*!
+ * @brief A marked call's request fails unsent once a deadline has run out
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_queued_before_a_wait_ran_out_fails_unsent(void)
+{
+    struct session s;
+    struct sender sender;
+    struct dsi_request timed;
+    pthread_t thread;
+    char byte;
+    int queued = 0;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    s.server->dsi_default_timeout = 1;
+    sender.server = s.server;
+    sender.wait = 1;
+    sender.result = 1;
+    /* Another sender's frame is being written. */
+    pthread_mutex_lock(&s.server->send_mutex);
+
+    if (pthread_create(&thread, NULL, send_marked, &sender) != 0) {
+        pthread_mutex_unlock(&s.server->send_mutex);
+        session_close(&s);
+        return 2;
+    }
+
+    for (int i = 0; i < 200 && !queued; i++) {
+        pthread_mutex_lock(&s.server->request_queue_mutex);
+        queued = s.server->command_requests != NULL;
+        pthread_mutex_unlock(&s.server->request_queue_mutex);
+
+        if (!queued) {
+            sleep_ms(10);
+        }
+    }
+
+    if (!queued) {
+        ret = 3;
+    } else {
+        /* A deadline runs out while the marked request waits for the lock. */
+        queue_request(s.server, &timed, 99, afpGetVolParms, NULL, NULL);
+        renew_deadline(s.server, &timed, 1000);
+
+        if (afpc_dsi_wait(s.server, &timed) != ETIMEDOUT) {
+            ret = 4;
+        }
+    }
+
+    pthread_mutex_unlock(&s.server->send_mutex);
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && sender.result != -EIO) {
+        ret = 5;
+    } else if (ret == 0 && recv(s.peer, &byte, 1, MSG_DONTWAIT) != -1) {
+        ret = 6;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
 /*! A tickle sent on its own thread, and whether it has returned. */
 struct tickler {
     struct afp_server *server;
@@ -3278,6 +3441,12 @@ static int small_tcp_pair(struct listener *l, int *client, int *peer)
     return 0;
 }
 
+/* The bytes the fills wrote since a case last set this to 0. */
+static size_t filled_bytes;
+
+/* The bytes the drains have taken. */
+static size_t drained_bytes;
+
 /*!
  * @brief Fill a connection until it takes no more
  *
@@ -3314,6 +3483,7 @@ static int fill_connection(int fd)
         sleep_ms(50);
     } while (full && sent != before);
 
+    filled_bytes += sent;
     fcntl(fd, F_SETFL, flags);
     return full ? 0 : -1;
 }
@@ -3332,6 +3502,7 @@ static void drain_peer(int fd)
 
     do {
         n = recv(fd, fill, sizeof(fill), 0);
+        drained_bytes += n > 0 ? (size_t) n : 0;
     } while (n > 0);
 
     fcntl(fd, F_SETFL, flags);
@@ -7181,71 +7352,1147 @@ static int utest_default_wait_is_the_servers(void)
 }
 
 /*!
- * @brief A frame the write cuts short ends its connection
+ * @brief Open a small TCP session whose sends wait 0.2 s for room
  *
- * A send timeout on the client's socket stops a write the peer does not
- * read, partway through its frame. The log tells of the end, and the
- * client's receiver sees it before the peer closes anything.
+ * Its default timeout is 1 s. The small buffers are asked for again once
+ * connected, as some systems size them then.
+ *
+ * @param[out] s  receives the session
+ * @returns 0, or -1 with no session open
+ */
+static int looking_session_open(struct session *s)
+{
+    struct timeval look = { 0, 200000 };
+    struct timeval read_limit = { 2, 0 };
+    int small = 4096;
+    int on = 1;
+
+    if (tcp_session_open(s) != 0) {
+        return -1;
+    }
+
+    s->server->dsi_default_timeout = 1;
+
+    if (setsockopt(s->server->fd, SOL_SOCKET, SO_SNDBUF, &small,
+                   sizeof(small)) != 0
+            || setsockopt(s->peer, SOL_SOCKET, SO_RCVBUF, &small,
+                          sizeof(small)) != 0
+            || setsockopt(s->server->fd, IPPROTO_TCP, TCP_NODELAY, &on,
+                          sizeof(on)) != 0
+            || setsockopt(s->peer, SOL_SOCKET, SO_OOBINLINE, &on,
+                          sizeof(on)) != 0
+            || setsockopt(s->server->fd, SOL_SOCKET, SO_SNDTIMEO, &look,
+                          sizeof(look)) != 0
+            || setsockopt(s->peer, SOL_SOCKET, SO_RCVTIMEO, &read_limit,
+                          sizeof(read_limit)) != 0) {
+        session_close(s);
+        return -1;
+    }
+
+    __atomic_store_n(&logged_send_end, 0, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/*!
+ * @brief Fill a connection until its peer gets no byte more
+ *
+ * @param[in] s  the session
+ * @returns 0, or -1
+ */
+static int fill_settled(const struct session *s)
+{
+    const size_t start = filled_bytes;
+    int fd = s->server->fd;
+    int had = -1;
+    int has = -1;
+    int urged = 0;
+    int tried = 0;
+    int settled = 0;
+    int round = 0;
+    int urgent = 0;
+
+    while (!settled && round < 40) {
+        size_t before = filled_bytes;
+        int quiet;
+        round++;
+
+        if (fill_connection(fd) != 0 || ioctl(s->peer, FIONREAD, &has) != 0) {
+            break;
+        }
+
+        /* The last round's urgent byte adds one at the peer and frees one in
+         * the socket: neither is a held piece on its way. */
+        quiet = filled_bytes - before <= (size_t) urged && has - had <= urged;
+        settled = quiet && tried;
+        tried = quiet && !settled;
+        /* The peer keeps the byte in its stream: the fill's count has it. */
+        urged = tried ? send_urgent_byte(fd) : 0;
+        had = has;
+        filled_bytes += (size_t) urged;
+        urgent += urged;
+
+        /* Longer than a sender takes for its next piece, and its peer for an
+         * acknowledgement; a fill that took bytes is tried again sooner. */
+        if (!settled) {
+            sleep_ms(quiet ? 500 : 100);
+        }
+    }
+
+    snprintf(test_tap_note, sizeof(test_tap_note),
+             "the fill: %d rounds, %d urgent bytes, %zu bytes, the peer has %d",
+             round, urgent, filled_bytes - start, has);
+    return settled ? 0 : -1;
+}
+
+/*!
+ * @brief Wait for a call on another thread to return, for a time
+ *
+ * @param[in] done  set to 1 once the call has returned
+ * @param[in] ms    the longest to wait, by the clock
+ * @returns 1 once the call has returned, 0 when it has not
+ */
+static int returns_within(const int *done, long ms)
+{
+    struct timespec from;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    now = from;
+
+    while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)
+            && elapsed_ms(&from, &now) < ms) {
+        sleep_ms(10);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    }
+
+    return __atomic_load_n(done, __ATOMIC_ACQUIRE);
+}
+
+/*! A frame with data and a wait of its own, sent on its own thread. */
+struct frame_send {
+    struct afp_server *server;
+    struct dsi_header head;
+    const char *data;
+    size_t len;
+    int wait;
+    int result;
+    int done;  /*!< 1 once the send has returned */
+};
+
+/*!
+ * @brief Send a frame with its data, and wait for its reply
+ *
+ * @param[in,out] arg  the frame, whose result receives the send's
+ * @returns NULL
+ */
+static void *send_frame_with_data(void *arg)
+{
+    struct frame_send *f = arg;
+    f->result = afpc_dsi_send_data(f->server, (char *) &f->head,
+                                   sizeof(f->head), f->data, f->len, f->wait,
+                                   afpWriteExt, NULL);
+    __atomic_store_n(&f->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/*!
+ * @brief A frame taken in part ends its connection after its request's wait
  *
  * @returns 0, or the number of the step that failed
  */
-static int utest_cut_frame_ends_the_connection(void)
+static int utest_frame_half_taken_ends_its_connection(void)
 {
     static char data[1U << 20];
     static char got[65536];
     struct session s;
-    struct volume_write w;
-    struct timeval send_limit = { 0, 200000 };
-    struct timeval read_limit = { 2, 0 };
-    int small = 4096;
-    ssize_t n;
+    struct frame_send f;
+    struct timespec from;
+    struct timespec to;
+    pthread_t thread;
+    size_t total = 0;
+    ssize_t n = 0;
     int ret = 0;
 
-    if (tcp_session_open(&s) != 0) {
+    if (looking_session_open(&s) != 0) {
         return 1;
     }
 
     __atomic_store_n(&logged_send_end, 0, __ATOMIC_RELAXED);
+    memset(&f, 0, sizeof(f));
+    f.server = s.server;
+    f.data = data;
+    f.len = sizeof(data);
+    f.wait = 2;
+    afpc_dsi_setup_header(s.server, &f.head, DSI_DSIWrite);
+    /* The frame counts its wait by the wall clock, and so does the bound. */
+    clock_gettime(CLOCK_REALTIME, &from);
 
-    if (setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &small,
-                   sizeof(small)) != 0
-            || setsockopt(s.peer, SOL_SOCKET, SO_RCVBUF, &small,
-                          sizeof(small)) != 0
-            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDTIMEO,
-                          &send_limit, sizeof(send_limit)) != 0
-            || setsockopt(s.peer, SOL_SOCKET, SO_RCVTIMEO, &read_limit,
-                          sizeof(read_limit)) != 0
+    if (pthread_create(&thread, NULL, send_frame_with_data, &f) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (!returns_within(&f.done, 5000)) {
+        ret = 3;
+    } else if (f.result != -EIO) {
+        ret = 4;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &to);
+
+    /* The socket's own 0.2 s is not the frame's time. */
+    if (ret == 0 && elapsed_ms(&from, &to) < 1700) {
+        ret = 5;
+    } else if (ret == 0
+               && !__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 6;
+    } else if (ret == 0 && afpc_dsi_recv(s.server) != -1) {
+        ret = 7;
+    }
+
+    while (ret == 0 && (n = recv(s.peer, got, sizeof(got), 0)) > 0) {
+        total += (size_t) n;
+    }
+
+    if (ret == 0 && (n != 0 || total == 0
+                     || total >= sizeof(f.head) + sizeof(data))) {
+        ret = 8;
+    }
+
+    /* A sender that still writes is freed by the disconnect. */
+    if (ret != 0) {
+        loop_disconnect(s.server);
+    }
+
+    pthread_join(thread, NULL);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief Give the milliseconds from a moment to a queued request's deadline
+ *
+ * @param[in,out] server  the server
+ * @param[in]     r       a request of its queue
+ * @param[in]     from    the moment, as gettimeofday() gave it
+ * @returns the milliseconds from the moment to the request's deadline
+ */
+static long ms_from(struct afp_server *server, const struct dsi_request *r,
+                    const struct timeval *from)
+{
+    struct timespec deadline;
+    struct timespec start;
+    pthread_mutex_lock(&server->request_queue_mutex);
+    deadline = r->deadline;
+    pthread_mutex_unlock(&server->request_queue_mutex);
+    start.tv_sec = from->tv_sec;
+    start.tv_nsec = from->tv_usec * 1000;
+    return elapsed_ms(&start, &deadline);
+}
+
+/*!
+ * @brief A frame not taken fails at its deadline, and its connection stays
+ *
+ * @param[in] ahead  the requests ahead: 0 for two whose time has passed, 1 for
+ *                   one such and one awaited, 2 for one answered, 3 for none
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_not_taken_fails_alone(int ahead)
+{
+    static const int counts[4] = { 2, 2, 1, 0 };
+    /* The awaited request's 60 s outlast any fill, then are set anew. */
+    const int waits[2] = { ahead == 2 ? 30 : 1, ahead == 1 ? 60 : 1 };
+    const int count = counts[ahead];
+    /* Whether the write waits longer than its own second. */
+    const int late = ahead == 1 || ahead == 3;
+    static char data[4096];
+    struct session s;
+    struct volume_write w;
+    struct dsi_header heads[2];
+    struct dsi_request requests[2];
+    struct timespec from;
+    struct timespec to;
+    struct timeval ended;
+    int replies = 0;
+    int ret = 0;
+    memset(requests, 0, sizeof(requests));
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    if (ahead == 3) {
+        s.server->reply_wait = 3;
+    }
+
+    for (int i = 0; i < count; i++) {
+        /* A request whose time has passed lends the next no deadline. */
+        if (ahead == 1 && i == 1) {
+            sleep_ms(1200);
+        }
+
+        afpc_dsi_setup_header(s.server, &heads[i], DSI_DSICommand);
+
+        if (afpc_dsi_send_async(s.server, &requests[i], (char *) &heads[i],
+                                sizeof(heads[i]), waits[i], afpGetVolParms,
+                                &replies, record_reply) != 0) {
+            session_close(&s);
+            return 2;
+        }
+    }
+
+    /* The answered request stays on the queue. */
+    if (ahead == 2 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                   requests[0].requestid, 0) != 0
+                       || receive_all(s.server) != 0 || replies != 1)) {
+        ret = 2;
+    }
+
+    /* Requests whose time has passed lend the frame no deadline. */
+    if (ahead == 0) {
+        sleep_ms(1200);
+    }
+
+    if (ret != 0 || fill_settled(&s) != 0) {
+        session_close(&s);
+        return ret != 0 ? 2 : 10;
+    }
+
+    if (ahead == 1) {
+        renew_deadline(s.server, &requests[1], 3000);
+    }
+
+    /* The frame counts its wait by the wall clock, and so does the bound. */
+    clock_gettime(CLOCK_REALTIME, &from);
+
+    if (start_write(&s, &w, data, sizeof(data)) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (!returns_within(&w.done, late ? 5000 : 3000)) {
+        ret = 3;
+    } else if (w.result != -EIO) {
+        ret = 4;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &to);
+    gettimeofday(&ended, NULL);
+
+    /* The socket's own 0.2 s is not the frame's time. */
+    if (ret == 0 && elapsed_ms(&from, &to) < (ahead == 3 ? 2700 : 700)) {
+        ret = 5;
+    } else if (ret == 0 && ahead == 1
+               && ms_from(s.server, &requests[1], &ended) > 0) {
+        /* The write's request joined the awaited one's deadline. */
+        ret = 6;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 7;
+    } else if (ret == 0 && afpc_dsi_recv(s.server) != 0) {
+        ret = 8;
+    } else if (ret == 0 && ahead < 2 && requests[1].done_waiting != 0) {
+        /* A written request does not end with the frame behind it. */
+        ret = 9;
+    }
+
+    end_write(&s, &w, ret != 0);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief Whether a frame is being written
+ *
+ * A sender holds the send lock from its frame's first byte to its last.
+ *
+ * @param[in,out] server  the server
+ * @returns 1 while a sender is in its frame's write, 0 otherwise
+ */
+static int frame_waits(struct afp_server *server)
+{
+    if (pthread_mutex_trylock(&server->send_mutex) != 0) {
+        return 1;
+    }
+
+    pthread_mutex_unlock(&server->send_mutex);
+    return 0;
+}
+
+/*!
+ * @brief A frame behind an awaited request waits for room, then goes out whole
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_waits_with_an_awaited_request(void)
+{
+    static char data[4096];
+    static char got[4096];
+    /* FPWriteExt of fork 9 at offset 0, its count 4096. */
+    static const unsigned char parameters[20] = {
+        afpWriteExt, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0x10, 0,
+    };
+    unsigned char got_parameters[sizeof(parameters)];
+    struct session s;
+    struct volume_write w;
+    struct dsi_header head;
+    struct dsi_header sent;
+    struct dsi_request request;
+    uint64_t written = hton64(sizeof(data));
+    size_t ahead;
+    int replies = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    /* Each word holds its index: no stretch of the data repeats another. */
+    for (size_t i = 0; i < sizeof(data); i += 4) {
+        uint32_t word = htonl((uint32_t)(i / 4));
+        memcpy(data + i, &word, sizeof(word));
+    }
+
+    afpc_dsi_setup_header(s.server, &head, DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s.server, &request, (char *) &head, sizeof(head),
+                            30, afpGetVolParms, &replies, record_reply) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* The peer reads the fill back by its count. */
+    filled_bytes = 0;
+
+    if (fill_settled(&s) != 0
+            || start_write(&s, &w, data, sizeof(data)) != 0) {
+        session_close(&s);
+        return 3;
+    }
+
+    /* A frame that got in would wait for its reply, and look the same. */
+    if (returns_within(&w.done, 1800) || !frame_waits(s.server)) {
+        ret = 4;
+    }
+
+    ahead = sizeof(head) + filled_bytes;
+
+    while (ret == 0 && ahead > 0) {
+        size_t len = min(ahead, sizeof(got));
+
+        if (recv_whole(s.peer, got, len) != 0) {
+            ret = 5;
+        }
+
+        ahead -= len;
+    }
+
+    if (ret == 0 && (recv_whole(s.peer, &sent, sizeof(sent)) != 0
+                     || recv_whole(s.peer, got_parameters,
+                                   sizeof(got_parameters)) != 0
+                     || recv_whole(s.peer, got, sizeof(got)) != 0)) {
+        ret = 5;
+    }
+
+    if (ret == 0 && (ntohl(sent.length) != sizeof(parameters) + sizeof(data)
+                     || memcmp(got_parameters, parameters,
+                               sizeof(parameters)) != 0
+                     || memcmp(got, data, sizeof(data)) != 0)) {
+        ret = 6;
+    } else if (ret == 0 && (send_frame(s.peer, DSI_REPLY, DSI_DSIWrite,
+                                       ntohs(sent.requestid), &written,
+                                       sizeof(written)) != 0
+                            || receive_until_done(&s, &w) != 0)) {
+        ret = 7;
+    }
+
+    if (ret == 0 && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 8;
+    }
+
+    if (!end_write(&s, &w, ret != 0) && ret == 0) {
+        ret = 9;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame written after a wait for room leaves its request a whole wait
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_written_late_leaves_its_request_a_whole_wait(void)
+{
+    static char data[4096];
+    struct session s;
+    struct volume_write w;
+    struct timeval then;
+    struct timespec start;
+    struct timespec deadline = { 0, 0 };
+    const struct dsi_request *request;
+    uint64_t written = hton64(sizeof(data));
+    unsigned short id = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    /* The frame is written seconds before this wait is over. */
+    s.server->dsi_default_timeout = 5;
+
+    if (fill_settled(&s) != 0
             || start_write(&s, &w, data, sizeof(data)) != 0) {
         session_close(&s);
         return 2;
     }
 
-    for (int i = 0; i < 500 && !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
-            i++) {
+    if (returns_within(&w.done, 1200) || !frame_waits(s.server)) {
+        ret = 3;
+    }
+
+    gettimeofday(&then, NULL);
+    start.tv_sec = then.tv_sec;
+    start.tv_nsec = then.tv_usec * 1000;
+
+    for (int i = 0; ret == 0 && i < 200 && frame_waits(s.server); i++) {
+        drain_peer(s.peer);
         sleep_ms(10);
     }
 
-    if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
-        ret = 3;
-    } else if (w.result != -EIO) {
+    pthread_mutex_lock(&s.server->request_queue_mutex);
+    request = s.server->command_requests;
+
+    if (request != NULL) {
+        id = request->requestid;
+        /* The request is in its sender's call, which may end once the lock
+         * is let go. */
+        deadline = request->deadline;
+    }
+
+    pthread_mutex_unlock(&s.server->request_queue_mutex);
+
+    if (ret == 0 && (request == NULL || frame_waits(s.server))) {
         ret = 4;
-    } else if (!__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+    } else if (ret == 0 && elapsed_ms(&start, &deadline) < 4900) {
         ret = 5;
-    } else if (afpc_dsi_recv(s.server) != -1) {
+    }
+
+    if (ret == 0 && send_frame(s.peer, DSI_REPLY, DSI_DSIWrite, id, &written,
+                               sizeof(written)) != 0) {
         ret = 6;
     }
 
-    /* The peer reads what the write sent, then the connection's end. */
-    do {
-        n = recv(s.peer, got, sizeof(got), 0);
-    } while (ret == 0 && n > 0);
+    for (int pass = 0; ret == 0 && pass < 100
+            && !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE); pass++) {
+        drain_peer(s.peer);
 
-    if (ret == 0 && n != 0) {
+        if (receive_all(s.server) != 0) {
+            ret = 7;
+        }
+    }
+
+    if (ret == 0 && (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)
+                     || __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE))) {
+        ret = 8;
+    }
+
+    if (!end_write(&s, &w, ret != 0) && ret == 0) {
+        ret = 9;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame not taken has its wait again from a reply
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_has_its_wait_again_from_a_reply(void)
+{
+    static char data[4096];
+    struct session s;
+    struct volume_write w;
+    struct dsi_header head;
+    struct dsi_request request;
+    struct timespec from;
+    struct timespec to;
+    int replies = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    afpc_dsi_setup_header(s.server, &head, DSI_DSICommand);
+
+    if (afpc_dsi_send_async(s.server, &request, (char *) &head, sizeof(head),
+                            30, afpGetVolParms, &replies, record_reply) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (fill_settled(&s) != 0
+            || start_write(&s, &w, data, sizeof(data)) != 0) {
+        session_close(&s);
+        return 3;
+    }
+
+    /* Past its own second, the first request's deadline keeps the frame. */
+    if (returns_within(&w.done, 1800) || !frame_waits(s.server)) {
+        ret = 4;
+    }
+
+    /* The frame counts its wait by the wall clock, and so does the bound. */
+    clock_gettime(CLOCK_REALTIME, &from);
+
+    if (ret == 0 && (send_header(s.peer, DSI_REPLY, DSI_DSICommand,
+                                 request.requestid, 0) != 0
+                     || receive_all(s.server) != 0 || replies != 1)) {
+        ret = 5;
+    }
+
+    if (ret == 0 && !returns_within(&w.done, 5000)) {
+        ret = 6;
+    } else if (ret == 0 && w.result != -EIO) {
         ret = 7;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &to);
+
+    /* The look that finds the answer in does not end the frame. */
+    if (ret == 0 && elapsed_ms(&from, &to) < 900) {
+        ret = 8;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 9;
+    } else if (ret == 0 && afpc_dsi_recv(s.server) != 0) {
+        ret = 10;
     }
 
     end_write(&s, &w, ret != 0);
     session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief Frames not taken fail after one wait, not one each
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frames_without_room_fail_after_one_wait(void)
+{
+    static char data[4096];
+    struct session s;
+    struct volume_write first;
+    struct volume_write second;
+    struct timespec from;
+    struct timespec to;
+    int queued = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    __atomic_store_n(&logged_frames_left, 0, __ATOMIC_RELAXED);
+    s.server->dsi_default_timeout = 3;
+
+    if (fill_settled(&s) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* Both requests are in line before either one's frame is written. */
+    pthread_mutex_lock(&s.server->send_mutex);
+
+    if (start_write(&s, &first, data, sizeof(data)) != 0) {
+        pthread_mutex_unlock(&s.server->send_mutex);
+        session_close(&s);
+        return 2;
+    }
+
+    if (start_write(&s, &second, data, sizeof(data)) != 0) {
+        pthread_mutex_unlock(&s.server->send_mutex);
+        end_write(&s, &first, 1);
+        session_close(&s);
+        return 2;
+    }
+
+    for (int i = 0; i < 200 && !queued; i++) {
+        pthread_mutex_lock(&s.server->request_queue_mutex);
+        queued = s.server->command_requests != NULL
+                 && s.server->command_requests->next != NULL;
+        pthread_mutex_unlock(&s.server->request_queue_mutex);
+
+        if (!queued) {
+            sleep_ms(10);
+        }
+    }
+
+    /* The frames count their wait by the wall clock, and so does the bound. */
+    clock_gettime(CLOCK_REALTIME, &from);
+    pthread_mutex_unlock(&s.server->send_mutex);
+
+    if (!queued) {
+        ret = 9;
+    } else if (!returns_within(&first.done, 7000)
+               || !returns_within(&second.done, 7000)) {
+        ret = 3;
+    } else if (first.result != -EIO || second.result != -EIO) {
+        ret = 4;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &to);
+
+    if (ret == 0 && elapsed_ms(&from, &to) < 2700) {
+        ret = 5;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_frames_left, __ATOMIC_ACQUIRE) != 1) {
+        ret = 6;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 7;
+    } else if (ret == 0 && afpc_dsi_recv(s.server) != 0) {
+        ret = 8;
+    }
+
+    /* The disconnect frees a writer that is still in its call. */
+    if (ret != 0) {
+        loop_disconnect(s.server);
+    }
+
+    end_write(&s, &first, 0);
+    end_write(&s, &second, 0);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame fails with a deadline that runs out in its first look
+ *
+ * @param[in] waited  1 where a waiter times the request on its way out and
+ *                    takes it off the queue, 0 where nobody waits for it
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_fails_with_a_deadline_its_look_outlasts(int waited)
+{
+    /* The deadline runs out 1 s into the frame's first look. */
+    const struct timeval look = { 2, 0 };
+    struct session s;
+    struct sender sender;
+    struct dsi_request timed;
+    struct timespec released;
+    pthread_t thread;
+    int queued = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    __atomic_store_n(&logged_frames_left, 0, __ATOMIC_RELAXED);
+    sender.server = s.server;
+    sender.wait = 10;
+    sender.result = 1;
+
+    if (fill_settled(&s) != 0
+            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDTIMEO, &look,
+                          sizeof(look)) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* Another sender's frame is being written. */
+    pthread_mutex_lock(&s.server->send_mutex);
+
+    if (pthread_create(&thread, NULL, send_marked, &sender) != 0) {
+        pthread_mutex_unlock(&s.server->send_mutex);
+        session_close(&s);
+        return 2;
+    }
+
+    for (int i = 0; i < 200 && !queued; i++) {
+        pthread_mutex_lock(&s.server->request_queue_mutex);
+        queued = s.server->command_requests != NULL;
+        pthread_mutex_unlock(&s.server->request_queue_mutex);
+
+        if (!queued) {
+            sleep_ms(10);
+        }
+    }
+
+    /* That frame's request is on its way. */
+    if (queued) {
+        queue_request(s.server, &timed, 99, afpGetVolParms, NULL, NULL);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &released);
+    pthread_mutex_unlock(&s.server->send_mutex);
+
+    /* Its deadline, 1 s off, starts once the marked frame waits for room:
+     * a sender that ran late would otherwise find it already past. */
+    for (int i = 0; queued && i < 300 && !frame_waits(s.server); i++) {
+        sleep_ms(10);
+    }
+
+    if (queued) {
+        renew_deadline(s.server, &timed, 1000);
+    }
+
+    if (!queued) {
+        ret = 3;
+    } else if (waited && afpc_dsi_wait(s.server, &timed) != ETIMEDOUT) {
+        ret = 4;
+    }
+
+    pthread_join(thread, NULL);
+
+    if (ret == 0 && sender.result != -EIO) {
+        ret = 5;
+    } else if (ret == 0 && elapsed_ms(&released, &sender.ended) > 7000) {
+        /* Well before its own wait of 10 s; macOS takes a full socket's
+         * bytes late, which can cost the frame another look. */
+        size_t at = strlen(test_tap_note);
+        snprintf(test_tap_note + at, sizeof(test_tap_note) - at,
+                 "; the sender ended after %lld ms",
+                 (long long) elapsed_ms(&released, &sender.ended));
+        ret = 6;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_frames_left, __ATOMIC_ACQUIRE) != 1) {
+        ret = 7;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 8;
+    } else if (ret == 0 && afpc_dsi_recv(s.server) != 0) {
+        ret = 9;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request without a limit stays in line behind a frame that fails
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_in_line_without_a_limit_stays(void)
+{
+    static char data[4096];
+    struct session s;
+    struct volume_write w;
+    struct frame_send f;
+    struct dsi_request *first = NULL;
+    pthread_t thread;
+    int in_line = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    /* The write's wait outlasts the other thread's start, then is cut. */
+    s.server->dsi_default_timeout = 30;
+    memset(&f, 0, sizeof(f));
+    f.server = s.server;
+    f.data = data;
+    f.len = sizeof(data);
+    f.wait = -1;
+    afpc_dsi_setup_header(s.server, &f.head, DSI_DSIWrite);
+
+    if (fill_settled(&s) != 0
+            || start_write(&s, &w, data, sizeof(data)) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* The write has the send lock before the other request queues. */
+    for (int i = 0; i < 100 && !frame_waits(s.server); i++) {
+        sleep_ms(10);
+    }
+
+    if (pthread_create(&thread, NULL, send_frame_with_data, &f) != 0) {
+        end_write(&s, &w, 1);
+        session_close(&s);
+        return 2;
+    }
+
+    /* The write's frame has found no room, and the other request queued. */
+    for (int i = 0; i < 300 && !in_line; i++) {
+        pthread_mutex_lock(&s.server->request_queue_mutex);
+        first = s.server->command_requests;
+        in_line = first != NULL && first->next != NULL
+                  && first->deadline.tv_sec != 0;
+        pthread_mutex_unlock(&s.server->request_queue_mutex);
+
+        if (!in_line) {
+            sleep_ms(10);
+        }
+    }
+
+    if (!in_line) {
+        ret = 5;
+    } else {
+        renew_deadline(s.server, first, 1000);
+    }
+
+    if (ret == 0 && (!returns_within(&w.done, 3000) || w.result != -EIO)) {
+        ret = 3;
+    } else if (ret == 0 && (returns_within(&f.done, 1500)
+                            || !frame_waits(s.server))) {
+        ret = 4;
+    }
+
+    /* The disconnect frees the sender, which is in its frame's write. */
+    loop_disconnect(s.server);
+    pthread_join(thread, NULL);
+    end_write(&s, &w, 0);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame goes on while the socket takes its bytes, however slowly
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_goes_on_while_its_bytes_are_taken(void)
+{
+    static char data[4U << 20];
+    struct session s;
+    struct frame_send f;
+    pthread_t thread;
+    size_t took[5];
+    int ended = 0;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    memset(&f, 0, sizeof(f));
+    f.server = s.server;
+    f.data = data;
+    f.len = sizeof(data);
+    f.wait = 2;
+    afpc_dsi_setup_header(s.server, &f.head, DSI_DSIWrite);
+
+    if (pthread_create(&thread, NULL, send_frame_with_data, &f) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    for (int cycle = 0; cycle < 5; cycle++) {
+        size_t before = drained_bytes;
+        /* No multiple of the 0.2 s look: no read falls in step with one. */
+        sleep_ms(700);
+        drain_peer(s.peer);
+        took[cycle] = drained_bytes - before;
+
+        if (!ended && __atomic_load_n(&f.done, __ATOMIC_ACQUIRE)) {
+            ended = cycle + 1;
+        }
+    }
+
+    snprintf(test_tap_note, sizeof(test_tap_note),
+             "the frame: ended at drain %d with %d, the drains took %zu, %zu, "
+             "%zu, %zu, %zu bytes", ended, ended ? f.result : 0, took[0],
+             took[1], took[2], took[3], took[4]);
+
+    if (ended) {
+        ret = 3;
+    } else if (__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 4;
+    }
+
+    /* The disconnect frees the sender, which is in its frame's write. */
+    loop_disconnect(s.server);
+    pthread_join(thread, NULL);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame without a request has the default timeout for room
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_without_a_request_has_the_default_timeout(void)
+{
+    static char data[4096];
+    struct session s;
+    struct frame_send f;
+    struct timespec from;
+    struct timespec to;
+    pthread_t thread;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    s.server->reply_wait = 5;
+    memset(&f, 0, sizeof(f));
+    f.server = s.server;
+    f.data = data;
+    f.len = sizeof(data);
+    f.wait = DSI_DONT_WAIT;
+    afpc_dsi_setup_header(s.server, &f.head, DSI_DSIWrite);
+
+    if (fill_settled(&s) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    /* The frame counts its wait by the wall clock, and so does the bound. */
+    clock_gettime(CLOCK_REALTIME, &from);
+
+    if (pthread_create(&thread, NULL, send_frame_with_data, &f) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (!returns_within(&f.done, 3500)) {
+        ret = 3;
+    } else if (f.result != -EIO) {
+        ret = 4;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &to);
+
+    /* The socket's own 0.2 s is not the frame's time. */
+    if (ret == 0 && elapsed_ms(&from, &to) < 700) {
+        ret = 5;
+    } else if (ret == 0
+               && __atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 6;
+    }
+
+    /* A sender that still writes is freed by the disconnect. */
+    if (ret != 0) {
+        loop_disconnect(s.server);
+    }
+
+    pthread_join(thread, NULL);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A request without a limit waits for room without one
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_of_a_request_without_a_limit_waits_on(void)
+{
+    static char data[4096];
+    struct session s;
+    struct frame_send f;
+    pthread_t thread;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    memset(&f, 0, sizeof(f));
+    f.server = s.server;
+    f.data = data;
+    f.len = sizeof(data);
+    f.wait = -1;
+    afpc_dsi_setup_header(s.server, &f.head, DSI_DSIWrite);
+
+    if (fill_settled(&s) != 0
+            || pthread_create(&thread, NULL, send_frame_with_data, &f) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (returns_within(&f.done, 1800) || !frame_waits(s.server)) {
+        ret = 3;
+    } else if (__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 4;
+    }
+
+    /* The disconnect frees the sender, which is in its frame's write. */
+    loop_disconnect(s.server);
+    pthread_join(thread, NULL);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame ends at once on a socket that does not wait for room
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_frame_ends_on_a_socket_that_does_not_wait(void)
+{
+    static char data[4096];
+    const struct timeval none = { 0, 0 };
+    struct session s;
+    struct volume_write w;
+    int flags;
+    int ret = 0;
+
+    if (looking_session_open(&s) != 0) {
+        return 1;
+    }
+
+    s.server->dsi_default_timeout = 30;
+    flags = fcntl(s.server->fd, F_GETFL);
+
+    if (flags < 0 || fill_settled(&s) != 0
+            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDTIMEO, &none,
+                          sizeof(none)) != 0
+            || fcntl(s.server->fd, F_SETFL, flags | O_NONBLOCK) != 0
+            || start_write(&s, &w, data, sizeof(data)) != 0) {
+        session_close(&s);
+        return 2;
+    }
+
+    if (!returns_within(&w.done, 3000)) {
+        ret = 3;
+    } else if (w.result != -EIO) {
+        ret = 4;
+    } else if (__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+        ret = 5;
+    }
+
+    end_write(&s, &w, ret != 0);
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A connection's sends wait for room for a limited time
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_connect_limits_a_sends_wait_for_room(void)
+{
+    struct session s;
+    struct listener l;
+    struct timeval look = { 0, 0 };
+    socklen_t len = sizeof(look);
+    int ret = 0;
+
+    if (listed_session_open(&s, &l) != 0) {
+        return 1;
+    }
+
+    if (getsockopt(s.server->fd, SOL_SOCKET, SO_SNDTIMEO, &look, &len) != 0) {
+        ret = 2;
+    } else if (look.tv_sec == 0 && look.tv_usec == 0) {
+        ret = 3;
+    }
+
+    listed_session_close(&s, &l);
     return ret;
 }
 
@@ -7397,6 +8644,9 @@ int main(int argc, char **argv)
              "the rest of an abandoned read reply is drained");
     TEST_int(utest_oversize_reply_fails_its_request(), 0,
              "a reply larger than the buffer fails its request with EIO");
+    TEST_int(utest_dropped_reply_warns_for_its_request_alone(), 0,
+             "a reply over the buffer is a warning only where it fails a "
+             "request");
     TEST_int(utest_frame_over_the_quantum_ends_session(), 0,
              "a frame over the buffer and the quantum ends the session");
     TEST_int(utest_receive_without_descriptor_reads_nothing(), 0,
@@ -7457,6 +8707,9 @@ int main(int argc, char **argv)
              "a request whose wait has no limit takes a late reply");
     TEST_int(utest_unsent_request_takes_no_answer(), 0,
              "a request answered before its frame goes out fails unsent");
+    TEST_int(utest_request_queued_before_a_wait_ran_out_fails_unsent(), 0,
+             "a request waiting for the send's lock fails unsent once a "
+             "deadline has run out since its call began");
     TEST_int(utest_tickle_waits_for_no_writer(), 0,
              "a tickle skips a frame on its way instead of waiting");
     TEST_int(utest_restart_keeps_its_reconnect(), 0,
@@ -7469,8 +8722,52 @@ int main(int argc, char **argv)
              "fails unsent");
     TEST_int(utest_interrupted_write_goes_on(), 0,
              "a write a signal cuts short goes on where it stopped");
-    TEST_int(utest_cut_frame_ends_the_connection(), 0,
-             "a frame the write cuts short ends its connection");
+    TEST_int(utest_frame_half_taken_ends_its_connection(), 0,
+             "a frame the server takes no more of ends its connection after "
+             "its request's wait");
+    TEST_int(utest_frame_not_taken_fails_alone(0), 0,
+             "a frame the server takes none of fails after its request's "
+             "wait, and its connection stays");
+    TEST_int(utest_frame_not_taken_fails_alone(1), 0,
+             "a frame the server takes none of fails with an awaited request, "
+             "at its deadline");
+    TEST_int(utest_frame_not_taken_fails_alone(2), 0,
+             "a frame the server takes none of fails beside a request "
+             "answered and not collected");
+    TEST_int(utest_frame_not_taken_fails_alone(3), 0,
+             "a frame the server takes none of has the server's reply wait "
+             "where that is longer than its request's");
+    TEST_int(utest_frame_waits_with_an_awaited_request(), 0,
+             "a frame that waited for room behind an awaited request goes out "
+             "whole once the peer reads");
+    TEST_int(utest_frame_written_late_leaves_its_request_a_whole_wait(), 0,
+             "a frame written after a wait for room leaves its request a "
+             "whole wait");
+    TEST_int(utest_frame_has_its_wait_again_from_a_reply(), 0,
+             "a frame the server takes none of has its wait again from a "
+             "reply");
+    TEST_int(utest_frames_without_room_fail_after_one_wait(), 0,
+             "frames the server takes none of fail after one wait, not one "
+             "each");
+    TEST_int(utest_frame_fails_with_a_deadline_its_look_outlasts(0), 0,
+             "a frame fails with a deadline its first look outlasts, the "
+             "request still queued");
+    TEST_int(utest_frame_fails_with_a_deadline_its_look_outlasts(1), 0,
+             "a frame fails with a deadline its first look outlasts, the "
+             "request timed out");
+    TEST_int(utest_frame_in_line_without_a_limit_stays(), 0,
+             "a request without a limit stays in line behind a frame that "
+             "fails");
+    TEST_int(utest_frame_goes_on_while_its_bytes_are_taken(), 0,
+             "a frame goes on while the socket takes its bytes");
+    TEST_int(utest_frame_without_a_request_has_the_default_timeout(), 0,
+             "a frame without a request has the default timeout for room");
+    TEST_int(utest_frame_of_a_request_without_a_limit_waits_on(), 0,
+             "a request without a limit waits for room without one");
+    TEST_int(utest_frame_ends_on_a_socket_that_does_not_wait(), 0,
+             "a frame ends at once on a socket that does not wait for room");
+    TEST_int(utest_connect_limits_a_sends_wait_for_room(), 0,
+             "a connection's sends wait for room for a limited time");
     TEST_int(utest_failed_send_ends_where_part_may_be_queued(), 0,
              "a failed send ends its connection wherever part of the frame "
              "may be queued");

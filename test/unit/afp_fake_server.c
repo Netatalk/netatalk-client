@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,8 +32,9 @@
 #include "lib/dsi_protocol.h"
 #include "lib/forklist.h"
 #include "lib/utils.h"
+#include "urgent_byte.h"
 
-/* The largest request read; a larger one ends the server. */
+/* The largest request read by default; a larger one ends the server. */
 #define AFP_FAKE_SERVER_MAX_REQUEST 65536U
 /* A reply goes out in pieces no socket's buffer is smaller than. */
 #define AFP_FAKE_SERVER_PIECE 4096U
@@ -111,23 +113,45 @@ static int write_full(int fd, const void *buf, size_t len)
 }
 
 /*!
- * @brief Run the receiver on the client's end until it has read len more bytes
+ * @brief Whether the client's end holds back the bytes it has yet to give
  *
- * It runs as the loop thread would.
+ * Below its mark a socket polls empty; FreeBSD 15's gives a read none either.
  *
  * @param[in] fake  the fake server
- * @param[in] len   bytes the receiver is to read
- * @returns 0, or -1 when the receiver fails or the client's descriptor is
- *          gone
+ * @param[in] fd    the client's descriptor
+ * @param[in] left  the bytes written that the receiver has not read
+ * @returns 1 when it holds them back, 0 otherwise
  */
-static int deliver(const struct afp_fake_server *fake, size_t len)
+static int held_back(const struct afp_fake_server *fake, int fd,
+                     uint64_t left)
 {
-    uint64_t end = fake->server->stats.rx_bytes + len;
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    int mark = fake->server->rx_lowat;
+    return mark > 1 && left < (uint64_t) mark && poll(&pfd, 1, 0) == 0;
+}
 
+/*!
+ * @brief Run the receiver to end, as the loop thread would, unless held back
+ *
+ * A frame's last piece reaches the receiver's mark, so it is always read.
+ *
+ * @param[in] fake  the fake server
+ * @param[in] end   the client's stats.rx_bytes to reach
+ * @returns 0, or -1 when the receiver fails or the client's descriptor is gone
+ */
+static int deliver(const struct afp_fake_server *fake, uint64_t end)
+{
     while (fake->server->stats.rx_bytes < end) {
-        if (__atomic_load_n(&fake->server->fd, __ATOMIC_ACQUIRE) < 0
-                || afpc_dsi_recv(fake->server) < 0) {
+        uint64_t before = fake->server->stats.rx_bytes;
+        int fd = __atomic_load_n(&fake->server->fd, __ATOMIC_ACQUIRE);
+
+        if (fd < 0 || afpc_dsi_recv(fake->server) < 0) {
             return -1;
+        }
+
+        if (fake->server->stats.rx_bytes == before
+                && held_back(fake, fd, end - before)) {
+            return 0;
         }
     }
 
@@ -137,8 +161,8 @@ static int deliver(const struct afp_fake_server *fake, size_t len)
 /*!
  * @brief Write a reply's bytes to the connection it answers
  *
- * The server's thread is the one reader of a socketpair's client end, so a
- * piece must fit the socket's buffer; a listener's client has its own loop.
+ * The server's thread alone reads a socketpair's client end: a piece must fit
+ * its buffer beside the bytes held back; a call ends a header or a frame.
  *
  * @param[in] fake  the fake server
  * @param[in] fd    the connection
@@ -149,9 +173,13 @@ static int deliver(const struct afp_fake_server *fake, size_t len)
 static int send_reply(const struct afp_fake_server *fake, int fd,
                       const void *buf, size_t len)
 {
+    uint64_t end;
+
     if (fake->listener >= 0) {
         return write_full(fd, buf, len);
     }
+
+    end = fake->server->stats.rx_bytes;
 
     for (size_t done = 0; done < len;) {
         size_t piece = len - done;
@@ -160,8 +188,10 @@ static int send_reply(const struct afp_fake_server *fake, int fd,
             piece = AFP_FAKE_SERVER_PIECE;
         }
 
+        end += piece;
+
         if (write_full(fd, (const char *) buf + done, piece) < 0
-                || deliver(fake, piece) < 0) {
+                || deliver(fake, end) < 0) {
             return -1;
         }
 
@@ -196,6 +226,20 @@ static int names_a_fork(uint8_t command)
     default:
         return 0;
     }
+}
+
+/*!
+ * @brief Whether a fork number is that of a numbered fork the client closed
+ *
+ * @param[in] fake    the fake server
+ * @param[in] forkid  a fork number the server granted
+ * @returns 1 for a number noted closed, 0 for another
+ */
+static int fork_closed(const struct afp_fake_server *fake, uint16_t forkid)
+{
+    const unsigned int place = (unsigned int) forkid - AFP_FAKE_SERVER_FORK;
+    return fake->number_forks && place < sizeof(fake->forks_closed)
+           && fake->forks_closed[place];
 }
 
 /*!
@@ -270,6 +314,36 @@ void afp_fake_server_listed_name(char name[101], uint32_t file, uint16_t len)
     memset(name, 'x', len);
     memcpy(name, number, 6);
     name[len] = '\0';
+}
+
+/*!
+ * @brief Cache the directory FPEnumerateExt2 lists as the volume's /dir
+ *
+ * With a path, params_cnid becomes the listing's node ID for its first file.
+ *
+ * @param[in,out] fake  the fake server, started
+ * @param[out]    path  receives the path of its first file, or NULL where
+ *                      none is opened
+ * @param[in]     size  the size of path
+ */
+void afp_fake_server_list_dir(struct afp_fake_server *fake, char *path,
+                              size_t size)
+{
+    struct afp_dirent dir;
+    char name[101];
+    memset(&dir, 0, sizeof(dir));
+    dir.isdir = 1;
+    dir.cnid = AFP_FAKE_SERVER_LISTED_DID;
+    dir.parent_did = AFP_ROOT_DID;
+    dir.valid = kFPNodeIDBit | kFPParentDirIDBit;
+    dir_cache_upsert(&fake->volume, AFP_ROOT_DID, "dir", &dir,
+                     dir_cache_changes(&fake->volume));
+
+    if (path) {
+        afp_fake_server_listed_name(name, 1, 6);
+        snprintf(path, size, "/dir/%s", name);
+        fake->params_cnid = 1001;
+    }
 }
 
 /*!
@@ -384,6 +458,43 @@ static void record(struct afp_fake_server *fake, const unsigned char *payload,
     }
 
     pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
+ * @brief Read data_length, which a test may read or set as the server answers
+ *
+ * @param[in] fake  the fake server
+ * @returns the length
+ */
+static uint32_t file_length(const struct afp_fake_server *fake)
+{
+    return __atomic_load_n(&fake->data_length, __ATOMIC_RELAXED);
+}
+
+/*!
+ * @brief Give the node ID of the file a request names
+ *
+ * @param[in] fake     the fake server
+ * @param[in] payload  the request's AFP bytes, its path's type at byte 12
+ * @param[in] length   the length of payload
+ * @returns params_cnid, plus a number from the name with cnid_by_name
+ */
+static uint32_t named_cnid(const struct afp_fake_server *fake,
+                           const unsigned char *payload, uint32_t length)
+{
+    /* The name follows a hint and a length of two bytes, or a length of one. */
+    const uint32_t at = length > 12 && payload[12] == kFPUTF8Name ? 19U : 14U;
+    uint32_t named = 0;
+
+    if (!fake->cnid_by_name || fake->params_cnid == 0 || length <= at) {
+        return fake->params_cnid;
+    }
+
+    for (uint32_t i = at; i < length; i++) {
+        named = named * 31U + (payload[i] | 0x20U);
+    }
+
+    return fake->params_cnid + 1U + named % 999983U;
 }
 
 /*!
@@ -523,7 +634,10 @@ static int answer(struct afp_fake_server *fake, int fd,
     }
 
     if (names_a_fork(payload[0])
-            && (fake->forks_open == 0 || ntohs(value) != AFP_FAKE_SERVER_FORK)) {
+            && (fake->forks_open == 0 || ntohs(value) < AFP_FAKE_SERVER_FORK
+                || (unsigned int) ntohs(value) - AFP_FAKE_SERVER_FORK
+                >= (fake->number_forks ? fake->forks_granted : 1U)
+                || fork_closed(fake, ntohs(value)))) {
         /* afpd refuses a fork it never opened, or has closed. */
         result = kFPParamErr;
     } else if (refused
@@ -565,10 +679,10 @@ static int answer(struct afp_fake_server *fake, int fd,
                              & 1U;
         uint32_t mode = is_dir ? 040755 : 0100644;
         uint32_t privs[4];
-        uint32_t cnid = fake->params_cnid;
+        uint32_t cnid = named_cnid(fake, payload, length);
         const uint16_t cnid_bit = fake->params_cnid ? kFPNodeIDBit : 0;
         uint32_t directory;
-        const uint32_t data_length = is_empty ? 0 : fake->data_length;
+        const uint32_t data_length = is_empty ? 0 : file_length(fake);
         const uint32_t resource_length = is_empty ? 0 : fake->resource_length;
         const uint32_t data_length32 = htonl(data_length);
         const uint32_t resource_length32 = htonl(resource_length);
@@ -692,6 +806,13 @@ static int answer(struct afp_fake_server *fake, int fd,
         const uint32_t listed = length >= path + 7U && payload[path + 5U] == 0
                                 && payload[path + 6U] == 0
                                 ? AFP_ROOT_DID : AFP_FAKE_SERVER_LISTED_DID;
+        /* A file's parameters, and the bytes of its entry ahead of the name */
+        const uint16_t file_bitmap = kFPParentDirIDBit | kFPNodeIDBit
+                                     | kFPUTF8NameBit
+                                     | (fake->listing_lengths
+                                        ? kFPModDateBit | kFPExtDataForkLenBit
+                                        : 0);
+        const uint32_t fixed = fake->listing_lengths ? 36U : 24U;
         uint16_t reqcount;
         uint32_t start;
         uint64_t at;
@@ -730,9 +851,8 @@ static int answer(struct afp_fake_server *fake, int fd,
                 return -1;
             }
 
-            p = put16(listing, kFPParentDirIDBit | kFPNodeIDBit
-                      | kFPUTF8NameBit);
-            p = put16(p, kFPParentDirIDBit | kFPNodeIDBit | kFPUTF8NameBit);
+            p = put16(listing, file_bitmap);
+            p = put16(p, file_bitmap);
             p = put16(p, 0);
 
             for (; n < reqcount + fake->listing_over && at <= names; at++) {
@@ -743,7 +863,7 @@ static int answer(struct afp_fake_server *fake, int fd,
                 const uint16_t len = fake->listing_long
                                      && named >= fake->listing_long ? 100 : 6;
                 const uint16_t size = file == fake->listing_fat
-                                      ? 1200 : 24U + len;
+                                      ? 1200 : (uint16_t)(fixed + len);
                 char name[101];
 
                 if (at == fake->listing_unlisted) {
@@ -759,14 +879,26 @@ static int answer(struct afp_fake_server *fake, int fd,
                 *p++ = 0;
                 *p++ = 0;
                 p = put32(p, listed);
+
+                if (fake->listing_lengths) {
+                    memcpy(p, &fake->params_date, 4);
+                    p += 4;
+                }
+
                 p = put32(p, 1000U + (file == fake->listing_twin ? 1U : file));
-                p = put16(p, 14);
+
+                if (fake->listing_lengths) {
+                    p = put32(p, 0);
+                    p = put32(p, file_length(fake));
+                }
+
+                p = put16(p, (uint16_t)(fixed - 10U));
                 p = put32(p, 0);
                 p = put32(p, 0x08000103);
                 p = put16(p, len);
                 memcpy(p, name, len);
-                memset(p + len, 0, size - 24U - len);
-                p += size - 24U;
+                memset(p + len, 0, size - fixed - len);
+                p += size - fixed;
                 used += size;
                 n++;
             }
@@ -839,25 +971,35 @@ static int answer(struct afp_fake_server *fake, int fd,
 
         value = htons(asked);
         memcpy(data, &value, sizeof(value));
-        value = htons(AFP_FAKE_SERVER_FORK);
+        value = htons((uint16_t)(AFP_FAKE_SERVER_FORK
+                                 + (fake->number_forks
+                                    ? fake->forks_granted : 0U)));
+        fake->forks_granted++;
         memcpy(data + 2, &value, sizeof(value));
         body_len = 4;
 
         if (asked & kFPNodeIDBit) {
-            const uint32_t cnid = htonl(fake->params_cnid);
+            const uint32_t cnid = htonl(named_cnid(fake, payload, length));
             memcpy(data + body_len, &cnid, sizeof(cnid));
             body_len += sizeof(cnid);
         }
 
         if (asked & kFPExtDataForkLenBit) {
-            const uint64_t fork_len = hton64((uint64_t) fake->data_length);
+            const uint64_t fork_len = hton64((uint64_t) file_length(fake));
             memcpy(data + body_len, &fork_len, sizeof(fork_len));
             body_len += sizeof(fork_len);
         }
 
         fake->forks_open++;
     } else if (payload[0] == afpCloseFork) {
+        const unsigned int place = (unsigned int) ntohs(value)
+                                   - AFP_FAKE_SERVER_FORK;
         fake->forks_open--;
+
+        /* A numbered fork's number is granted once: closed, it stays so. */
+        if (fake->number_forks && place < sizeof(fake->forks_closed)) {
+            fake->forks_closed[place] = 1;
+        }
     } else if ((payload[0] == afpReadExt || payload[0] == afpWriteExt)
                && length >= 20) {
         memcpy(&offset, payload + 4, sizeof(offset));
@@ -869,31 +1011,54 @@ static int answer(struct afp_fake_server *fake, int fd,
             /* The end of the write; an append's counts from the fork's end,
              * which a write past it moves. */
             if (payload[1] & AFP_WRITE_FROM_END) {
-                offset += fake->data_length;
+                offset += file_length(fake);
             }
 
-            if (offset + count > fake->data_length) {
-                fake->data_length = (uint32_t)(offset + count);
+            /* A volume that fills inside a write: afpd up to 4.6.1 answers
+             * the bytes it wrote and no error. */
+            count = count > fake->write_short ? count - fake->write_short : 0;
+
+            if (offset + count > file_length(fake)) {
+                __atomic_store_n(&fake->data_length,
+                                 (uint32_t)(offset + count), __ATOMIC_RELAXED);
+            }
+
+            if (fake->written && offset + count <= fake->written_room
+                    && count <= length - 20) {
+                memcpy(fake->written + offset, payload + 20, (size_t) count);
             }
 
             offset = hton64(offset + count);
             memcpy(data, &offset, sizeof(offset));
             body_len = 8;
+        } else if (fake->file_data) {
+            if (offset > fake->file_data_len) {
+                offset = fake->file_data_len;
+            }
+
+            if (count > fake->file_data_len - offset) {
+                count = fake->file_data_len - offset;
+                result = kFPEOFErr;
+            }
+
+            body = fake->file_data + offset;
+            body_len = (uint32_t) count;
         } else if (fake->read_file) {
             /* A file of data_length zeros, which a read gets in any count,
              * short with kFPEOFErr at its end. */
             static const char zeros[65536];
+            const uint32_t file_len = file_length(fake);
 
-            if (offset > fake->data_length) {
-                offset = fake->data_length;
+            if (offset > file_len) {
+                offset = file_len;
             }
 
             if (count > sizeof(zeros)) {
                 count = sizeof(zeros);
             }
 
-            if (count > fake->data_length - offset) {
-                count = fake->data_length - offset;
+            if (count > file_len - offset) {
+                count = file_len - offset;
                 result = kFPEOFErr;
             }
 
@@ -1068,6 +1233,26 @@ static void send_busy(const struct afp_fake_server *fake, int fd,
 }
 
 /*!
+ * @brief Send the notice afpd sends ahead of its shutdown
+ *
+ * @param[in] fake  the fake server
+ * @param[in] fd    the connection
+ */
+static void send_shutdown_notice(const struct afp_fake_server *fake, int fd)
+{
+    struct dsi_header header;
+    uint16_t flags = htons(AFPATTN_SHUTDOWN);
+    memset(&header, 0, sizeof(header));
+    header.flags = DSI_REQUEST;
+    header.command = DSI_DSIAttention;
+    header.length = htonl(sizeof(flags));
+
+    if (send_reply(fake, fd, &header, sizeof(header)) == 0) {
+        (void) send_reply(fake, fd, &flags, sizeof(flags));
+    }
+}
+
+/*!
  * @brief Answer DSIGetStatus and DSIOpenSession; a tickle gets no answer
  *
  * @param[in,out] fake     the fake server
@@ -1085,7 +1270,8 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
 
     /* afpd over its cap answers busy a connection's first request, a
      * status's too, when it arrives before the refusal. */
-    if (fake->busy == AFP_FAKE_SERVER_BUSY_ALWAYS) {
+    if (__atomic_load_n(&fake->busy, __ATOMIC_RELAXED)
+            == AFP_FAKE_SERVER_BUSY_ALWAYS) {
         pthread_mutex_lock(&fake->lock);
         fake->refused++;
         pthread_mutex_unlock(&fake->lock);
@@ -1177,6 +1363,108 @@ static void hold_until_released(struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Read and drop the bytes a stall filled the connection with
+ *
+ * @param[in,out] fake  the fake server, its held request released
+ * @param[in]     fd    the connection
+ * @returns 0, or -1 when the connection ends first
+ */
+static int drop_stall(struct afp_fake_server *fake, int fd)
+{
+    unsigned char dropped[4096];
+    size_t left;
+    pthread_mutex_lock(&fake->hold_mutex);
+    left = fake->stall_sent;
+    fake->stall_sent = 0;
+    pthread_mutex_unlock(&fake->hold_mutex);
+
+    while (left > 0) {
+        size_t len = left < sizeof(dropped) ? left : sizeof(dropped);
+
+        if (read_full(fd, dropped, len) < 0) {
+            return -1;
+        }
+
+        left -= len;
+    }
+
+    return 0;
+}
+
+/* A request set aside, whose answer waits for the test's release */
+struct aside {
+    struct dsi_header header;
+    unsigned char *payload; /*!< its AFP bytes, or NULL while none is aside */
+    uint32_t length;
+};
+
+/*!
+ * @brief Set the held request aside, unless released or another is aside
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in,out] aside    receives the request
+ * @param[in]     header   its DSI header
+ * @param[in]     payload  its AFP bytes, which aside keeps
+ * @param[in]     length   their length
+ * @returns 1 when the request is aside, 0 when it is to be answered now
+ */
+static int set_aside(struct afp_fake_server *fake, struct aside *aside,
+                     const struct dsi_header *header, unsigned char *payload,
+                     uint32_t length)
+{
+    int kept;
+    pthread_mutex_lock(&fake->hold_mutex);
+    fake->held = 1;
+    pthread_cond_broadcast(&fake->hold_cond);
+    kept = !fake->released && !aside->payload;
+    pthread_mutex_unlock(&fake->hold_mutex);
+
+    if (kept) {
+        aside->header = *header;
+        aside->payload = payload;
+        aside->length = length;
+    }
+
+    return kept;
+}
+
+/*!
+ * @brief Answer the request aside once released, or return at the next request
+ *
+ * @param[in,out] fake   the fake server
+ * @param[in]     fd     the connection
+ * @param[in,out] aside  the request aside, if any
+ * @returns 0, or -1 when its reply cannot be sent
+ */
+static int answer_aside(struct afp_fake_server *fake, int fd,
+                        struct aside *aside)
+{
+    while (aside->payload) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int released;
+        int rc;
+        pthread_mutex_lock(&fake->hold_mutex);
+        released = fake->released;
+        pthread_mutex_unlock(&fake->hold_mutex);
+
+        if (!released) {
+            if (poll(&pfd, 1, 1) > 0) {
+                break;
+            }
+
+            continue;
+        }
+
+        rc = answer(fake, fd, &aside->header, aside->payload, aside->length);
+        free(aside->payload);
+        aside->payload = NULL;
+        return rc;
+    }
+
+    return 0;
+}
+
+/*!
  * @brief Hold an answer until the replay cache was found full hold_full times
  *
  * @param[in] fake  the fake server
@@ -1198,10 +1486,11 @@ static void hold_until_full(const struct afp_fake_server *fake)
 }
 
 /*!
- * @brief Wait until the held request has arrived, for five seconds at most
+ * @brief Wait until the held request has arrived
  *
  * @param[in,out] fake  the fake server
- * @returns 0 once it has, -1 when it did not arrive
+ * @returns 0 once it has, -1 when it did not arrive within
+ *          AFP_FAKE_SERVER_DEAD_WAIT seconds
  */
 int afp_fake_server_wait_held(struct afp_fake_server *fake)
 {
@@ -1209,7 +1498,7 @@ int afp_fake_server_wait_held(struct afp_fake_server *fake)
     int waited = 0;
     int held;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 5;
+    deadline.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
     pthread_mutex_lock(&fake->hold_mutex);
 
     while (!fake->held && waited == 0) {
@@ -1225,14 +1514,152 @@ int afp_fake_server_wait_held(struct afp_fake_server *fake)
 /*!
  * @brief Let the held request's answer go
  *
+ * A stalled session has its own default wait again.
+ *
  * @param[in,out] fake  the fake server
  */
 void afp_fake_server_release(struct afp_fake_server *fake)
 {
+    if (fake->stalled) {
+        fake->stalled->dsi_default_timeout = fake->stalled_wait;
+        fake->stalled = NULL;
+    }
+
     pthread_mutex_lock(&fake->hold_mutex);
     fake->released = 1;
     pthread_cond_broadcast(&fake->hold_cond);
     pthread_mutex_unlock(&fake->hold_mutex);
+}
+
+/*!
+ * @brief Hold the next request of a command, after a release
+ *
+ * The request released before must be answered first, or it stays held.
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     command  the AFP command to hold
+ */
+void afp_fake_server_hold_again(struct afp_fake_server *fake,
+                                uint8_t command)
+{
+    pthread_mutex_lock(&fake->hold_mutex);
+    fake->hold = command;
+    fake->held = 0;
+    fake->released = 0;
+    pthread_mutex_unlock(&fake->hold_mutex);
+}
+
+/* The most a stall writes before it says that the socket does not fill */
+#define STALL_MOST (64U << 20)
+
+/*!
+ * @brief Fill a session's socket at a server that owes it no answer
+ *
+ * Until the release, the server reads nothing and the default wait is 1 s.
+ *
+ * @param[in,out] fake    the fake server, which listens, with hold set to
+ *                        afpGetSrvrParms
+ * @param[in,out] server  the session's server
+ * @returns 0, or -1 where the request is not held or the socket does not fill
+ */
+int afp_fake_server_stall(struct afp_fake_server *fake,
+                          struct afp_server *server)
+{
+    /* Small pieces would leave the peer's buffer room to gain for seconds. */
+    static const char fill[65536];
+    const struct timeval look = { 0, 200000 };
+    struct timespec began;
+    struct timespec ended;
+    long took;
+    struct {
+        struct dsi_header header;
+        uint8_t command;
+    } __attribute__((__packed__)) ask;
+    struct dsi_header header;
+    struct dsi_request request;
+    int fd = server->fd;
+    int flags = fcntl(fd, F_GETFL);
+    int small = 4096;
+    size_t sent = 0;
+    size_t before;
+    ssize_t n = 0;
+    int quiet = 0;
+    int full = 0;
+    int pushed = 0;
+    int held;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    fake->stalled = server;
+    fake->stall_urged = 0;
+    fake->stalled_wait = server->dsi_default_timeout;
+    server->dsi_default_timeout = 1;
+    afpc_dsi_setup_header(server, &header, DSI_DSICommand);
+    memcpy(&ask.header, &header, sizeof(header));
+    ask.command = afpGetSrvrParms;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &look, sizeof(look)) != 0
+            || setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small,
+                          sizeof(small)) != 0
+            || afpc_dsi_send_async(server, &request, (char *) &ask,
+                                   sizeof(ask), 1, afpGetSrvrParms, NULL,
+                                   NULL) != 0) {
+        return -1;
+    }
+
+    held = afp_fake_server_wait_held(fake);
+    (void) afpc_dsi_abandon(server, &request);
+
+    if (held != 0) {
+        return -1;
+    }
+
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    /* The peer's acknowledgements make room again, so full is 0.5 s of quiet.
+     * The peer's buffer stays: a smaller one drops what is on its way. */
+    while (quiet < 500 || !pushed) {
+        size_t len = sizeof(fill);
+        before = sent;
+
+        while (len > 0 && sent < STALL_MOST) {
+            n = send(fd, fill, len, 0);
+
+            if (n > 0) {
+                sent += (size_t) n;
+                len = sizeof(fill);
+            } else {
+                len /= 2;
+            }
+        }
+
+        full = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+
+        if (!full) {
+            break;
+        }
+
+        quiet = sent == before ? quiet + 10 : 0;
+
+        /* A sender keeps its last piece back from a window smaller than it,
+         * for seconds on some systems: urgent data has it sent at once. */
+        if (quiet >= 500 && !pushed) {
+            fake->stall_urged = send_urgent_byte(fd);
+            sent += (size_t) fake->stall_urged;
+            pushed = 1;
+            quiet = 0;
+        }
+
+        poll(NULL, 0, 10);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    took = (long)(ended.tv_sec - began.tv_sec) * 1000
+           + (ended.tv_nsec - began.tv_nsec) / 1000000;
+    fake->stall_ms = (unsigned int) took;
+    fcntl(fd, F_SETFL, flags);
+    pthread_mutex_lock(&fake->hold_mutex);
+    fake->stall_sent = sent;
+    pthread_mutex_unlock(&fake->hold_mutex);
+    return full ? 0 : -1;
 }
 
 /*!
@@ -1258,6 +1685,26 @@ unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Note whether an accepted connection is a status's, with no session
+ *
+ * @param[in,out] fake    the fake server
+ * @param[in]     fd      the connection
+ * @param[in]     status  1 for a status's connection, 0 for a session's
+ */
+static void note_status(struct afp_fake_server *fake, int fd, int status)
+{
+    pthread_mutex_lock(&fake->lock);
+
+    for (unsigned int i = 0; i < fake->accepted; i++) {
+        if (fake->connections[i] == fd) {
+            fake->status_only[i] = (uint8_t) status;
+        }
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
  * @brief Answer the requests of one connection until it ends
  *
  * Each AFP request gets the answer fake's fields ask for, or kFPNoErr alone;
@@ -1275,8 +1722,10 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
      * cache spans the session's connections, and holds AFP requests alone. */
     unsigned char *own = fake->replay_cache ? NULL : calloc(65536 / 8, 1);
     unsigned char *seen = fake->replay_cache ? fake->session_ids : own;
+    struct aside aside = { .payload = NULL };
 
-    while (read_full(fd, &header, sizeof(header)) == 0) {
+    while (answer_aside(fake, fd, &aside) == 0
+            && read_full(fd, &header, sizeof(header)) == 0) {
         uint32_t length = ntohl(header.length);
         uint16_t id = ntohs(header.requestid);
         unsigned char *payload;
@@ -1295,7 +1744,8 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
             pthread_mutex_unlock(&fake->lock);
         }
 
-        if (length > AFP_FAKE_SERVER_MAX_REQUEST) {
+        if (length > (fake->max_request ? fake->max_request
+                      : AFP_FAKE_SERVER_MAX_REQUEST)) {
             break;
         }
 
@@ -1310,6 +1760,11 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
                 && header.command != DSI_DSIWrite) {
             free(payload);
             opened |= header.command == DSI_DSIOpenSession;
+
+            if (header.command == DSI_DSIGetStatus
+                    || header.command == DSI_DSIOpenSession) {
+                note_status(fake, fd, header.command == DSI_DSIGetStatus);
+            }
 
             if (header.flags == DSI_REQUEST
                     && answer_dsi(fake, fd, &header) < 0) {
@@ -1339,13 +1794,31 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
         }
 
         if (fake->hold && payload[0] == fake->hold) {
+            const int paced = fake->hold_pace_ms && !fake->hold_skip;
+
             if (fake->hold_skip) {
                 fake->hold_skip--;
             } else if (fake->hold_full) {
                 hold_until_full(fake);
-            } else {
+            } else if (!fake->hold_aside) {
                 hold_until_released(fake);
+
+                if (drop_stall(fake, fd) < 0) {
+                    free(payload);
+                    break;
+                }
+            } else if (set_aside(fake, &aside, &header, payload, length)) {
+                continue;
             }
+
+            if (paced) {
+                poll(NULL, 0, (int) fake->hold_pace_ms);
+            }
+        }
+
+        if (fake->notice_on && payload[0] == fake->notice_on) {
+            fake->notice_on = 0;
+            send_shutdown_notice(fake, fd);
         }
 
         rc = answer(fake, fd, &header, payload, length);
@@ -1356,6 +1829,7 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
         }
     }
 
+    free(aside.payload);
     free(own);
 }
 
@@ -1417,6 +1891,7 @@ static void *accept_connections(void *arg)
     for (;;) {
         struct accepted_connection *connection;
         struct pollfd pfd = { fake->listener, POLLIN, 0 };
+        int in_line = 1;
         int stopping;
         int fd;
         pthread_mutex_lock(&fake->lock);
@@ -1445,6 +1920,8 @@ static void *accept_connections(void *arg)
 
         /* The BSDs give the connection the listener's O_NONBLOCK. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+        /* A stall's byte of urgent data stays in the stream it counts. */
+        setsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &in_line, sizeof(in_line));
         pthread_mutex_lock(&fake->lock);
 
         /* The refusal counts once it is sent, so a status that waits for a
@@ -1631,16 +2108,24 @@ int afp_fake_server_listen(struct afp_fake_server *fake)
 }
 
 /*!
- * @brief End the last accepted connection, a session's, from the server's side
+ * @brief End the session's connection from the server's side
+ *
+ * OpenBSD 8.0 may accept a connect's status connection after its session's.
  *
  * @param[in,out] fake  the fake server
  */
 void afp_fake_server_drop(struct afp_fake_server *fake)
 {
+    unsigned int i;
     pthread_mutex_lock(&fake->lock);
+    i = fake->accepted;
 
-    if (fake->accepted > 0) {
-        shutdown(fake->connections[fake->accepted - 1], SHUT_RDWR);
+    while (i > 0 && fake->status_only[i - 1]) {
+        i--;
+    }
+
+    if (i > 0) {
+        shutdown(fake->connections[i - 1], SHUT_RDWR);
     }
 
     pthread_mutex_unlock(&fake->lock);
@@ -1687,6 +2172,144 @@ unsigned int afp_fake_server_count(struct afp_fake_server *fake,
     count = afp_fake_server_received(fake, command);
     pthread_mutex_unlock(&fake->lock);
     return count;
+}
+
+/*!
+ * @brief Wait until the server has received a count of a command
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     command  the AFP command
+ * @param[in]     want     the count
+ * @returns 1 once the count is want, 0 when it is not after three seconds
+ */
+int afp_fake_server_count_becomes(struct afp_fake_server *fake,
+                                  uint8_t command, unsigned int want)
+{
+    const struct timespec step = { 0, 5 * 1000 * 1000 };
+
+    for (int waited = 0; waited <= 3000; waited += 5) {
+        if (afp_fake_server_count(fake, command) == want) {
+            return 1;
+        }
+
+        nanosleep(&step, NULL);
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Find a request the server received by its command
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     command  the AFP command
+ * @param[in]     nth      which of the command's requests, from 0
+ * @returns its place among the requests received, or -1 without one
+ */
+int afp_fake_server_request_of(struct afp_fake_server *fake, uint8_t command,
+                               unsigned int nth)
+{
+    int found = -1;
+    pthread_mutex_lock(&fake->lock);
+
+    for (unsigned int i = 0; i < fake->ncommands && found < 0; i++) {
+        if (fake->commands[i] == command && nth-- == 0) {
+            found = (int) i;
+        }
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+    return found;
+}
+
+/*!
+ * @brief Read a big-endian value of 8 bytes from a request the server kept
+ *
+ * @param[in] fake  the fake server
+ * @param[in] i     the request's place among those received, or -1
+ * @param[in] at    the value's offset in the request
+ * @returns the value, or UINT64_MAX, which no request carries, without one
+ */
+uint64_t afp_fake_server_value_of(const struct afp_fake_server *fake, int i,
+                                  int at)
+{
+    uint64_t value = 0;
+
+    if (i < 0) {
+        return UINT64_MAX;
+    }
+
+    for (int b = 0; b < 8; b++) {
+        value = value << 8 | fake->requests[i][at + b];
+    }
+
+    return value;
+}
+
+/*!
+ * @brief Count the requests on the queue of the fake server's session
+ *
+ * An answered request stays on the queue until its sender takes it off.
+ *
+ * @param[in] fake  the fake server, started: one that listens has no session
+ * @returns the count
+ */
+uint64_t afp_fake_server_queued(const struct afp_fake_server *fake)
+{
+    uint64_t queued;
+    pthread_mutex_lock(&fake->server->request_queue_mutex);
+    queued = fake->server->stats.requests_pending;
+    pthread_mutex_unlock(&fake->server->request_queue_mutex);
+    return queued;
+}
+
+/*!
+ * @brief Wait until the session's queue holds a count of requests
+ *
+ * @param[in] fake  the fake server, started
+ * @param[in] want  the count
+ * @returns 1 once it holds want, 0 when it does not after five seconds
+ */
+int afp_fake_server_queued_becomes(const struct afp_fake_server *fake,
+                                   uint64_t want)
+{
+    const struct timespec step = { 0, 5 * 1000 * 1000 };
+
+    for (int waited = 0; waited <= 5000; waited += 5) {
+        if (afp_fake_server_queued(fake) == want) {
+            return 1;
+        }
+
+        nanosleep(&step, NULL);
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Wait until the session has found its server's replay cache full
+ *
+ * @param[in] fake  the fake server, started
+ * @returns 1 once it has, 0 when it has not after two seconds
+ */
+int afp_fake_server_refused_for_room(const struct afp_fake_server *fake)
+{
+    const struct timespec step = { 0, 5 * 1000 * 1000 };
+
+    for (int waited = 0; waited <= 2000; waited += 5) {
+        uint64_t refused;
+        pthread_mutex_lock(&fake->server->request_queue_mutex);
+        refused = fake->server->stats.replay_cache_full;
+        pthread_mutex_unlock(&fake->server->request_queue_mutex);
+
+        if (refused) {
+            return 1;
+        }
+
+        nanosleep(&step, NULL);
+    }
+
+    return 0;
 }
 
 /*!
