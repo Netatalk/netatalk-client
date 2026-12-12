@@ -280,6 +280,7 @@ int main(int argc, char **argv)
     unsigned int did;
     uint64_t sent;
     uint64_t before;
+    uint64_t dropped;
     uint64_t serial;
     uint64_t later;
     char name[AFPC_MAX_NAME_BYTES];
@@ -1098,7 +1099,7 @@ int main(int argc, char **argv)
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
     /* An empty listing forgets the root's objects, and the objects of a
-     * folder whose identity the cache does not hold, read for its ID. */
+     * folder read for its ID, whose listing asks for its count too. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
     fake.refusal = kFPObjectNotFound;
@@ -1120,9 +1121,10 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 77, "z", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 3 && fake.commands[0] == afpEnumerateExt2
+    CHECK(fake.ncommands == 4 && fake.commands[0] == afpEnumerateExt2
           && fake.commands[1] == afpEnumerateExt2
-          && fake.commands[2] == afpGetFileDirParms);
+          && fake.commands[2] == afpGetFileDirParms
+          && fake.commands[3] == afpGetFileDirParms);
     /* A file on a path's way is no folder. */
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
@@ -1143,7 +1145,8 @@ int main(int argc, char **argv)
           && did == 79);
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
-    /* A listing that finds a file at the folder's name forgets the name. */
+    /* A listing that finds a file at the folder's name forgets the name;
+     * the count it asked for beside its page went out with it. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
     fake.refusal = kFPObjectTypeErr;
@@ -1157,7 +1160,8 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 60, "f", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 1 && fake.commands[0] == afpEnumerateExt2);
+    CHECK(fake.ncommands == 2 && fake.commands[0] == afpEnumerateExt2
+          && fake.commands[1] == afpGetFileDirParms);
     /* A listing the same parent refuses again forgets the folder's name. */
     memset(&fake, 0, sizeof(fake));
     fake.refuse = afpEnumerateExt2;
@@ -1175,8 +1179,9 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&fake.volume, 60, "b", &e) == 0);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 2 && fake.commands[0] == afpEnumerateExt2
-          && fake.commands[1] == afpGetFileDirParms);
+    CHECK(fake.ncommands == 3 && fake.commands[0] == afpEnumerateExt2
+          && fake.commands[1] == afpGetFileDirParms
+          && fake.commands[2] == afpGetFileDirParms);
     /* An open the server refuses for want of a file forgets the record
      * that sent the kernel there. */
     memset(&fake, 0, sizeof(fake));
@@ -1448,6 +1453,40 @@ int main(int argc, char **argv)
     CHECK(dir_cache_lookup(&volume, 120, "file", &e) & DIR_CACHE_DID);
     dir_cache_insert_dir(&volume, 120, "sub", 121, before);
     CHECK(dir_cache_lookup(&volume, 120, "sub", &e) == 0);
+    /* A walk's answer and its absence are stored behind the drop their
+     * folder's own answer counted, and not behind a removal after it. */
+    e = record(150, 1, fake_now - 1000);
+    dir_cache_upsert(&volume, AFP_ROOT_DID, "walked", &e,
+                     dir_cache_changes(&volume));
+    dir_cache_insert_dir(&volume, 150, "sub", 151, dir_cache_changes(&volume));
+    before = dir_cache_changes(&volume);
+    e = record(150, 1, fake_now - 999);
+    dropped = dir_cache_upsert_walked(&volume, AFP_ROOT_DID, "walked", &e,
+                                      before, 0);
+    CHECK(dropped > before && dir_cache_lookup(&volume, 150, "sub", &e) == 0);
+    e = record(151, 1, fake_now - 1000);
+    (void) dir_cache_upsert_walked(&volume, 150, "sub", &e, before, dropped);
+    CHECK(dir_cache_lookup(&volume, 150, "sub", &e) & DIR_CACHE_DID);
+    dir_cache_insert_negative_walked(&volume, 150, "none", before, dropped);
+    CHECK(dir_cache_lookup(&volume, 150, "none", &e) == DIR_CACHE_NEGATIVE);
+    dir_cache_remove(&volume, 150, "other");
+    e = record(152, 1, fake_now - 1000);
+    (void) dir_cache_upsert_walked(&volume, 150, "late", &e, before, dropped);
+    CHECK(dir_cache_lookup(&volume, 150, "late", &e) == 0);
+    dir_cache_insert_negative_walked(&volume, 150, "late", before, dropped);
+    CHECK(dir_cache_lookup(&volume, 150, "late", &e) == 0);
+    /* A removal between the walk's requests and its folder's drop leaves
+     * the drop none of the walk's own. */
+    e = record(160, 1, fake_now - 1000);
+    dir_cache_upsert(&volume, AFP_ROOT_DID, "overtaken", &e,
+                     dir_cache_changes(&volume));
+    dir_cache_insert_dir(&volume, 160, "sub", 161, dir_cache_changes(&volume));
+    before = dir_cache_changes(&volume);
+    dir_cache_remove(&volume, 160, "other");
+    e = record(160, 1, fake_now - 999);
+    CHECK(dir_cache_upsert_walked(&volume, AFP_ROOT_DID, "overtaken", &e,
+                                  before, 0) == 0);
+    CHECK(dir_cache_lookup(&volume, 160, "sub", &e) == 0);
     /* A removal keeps out the replies sent before it about its folder or
      * its object under another name, and no other folder's. */
     e = record(131, 0, fake_now - 1000);

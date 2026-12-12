@@ -662,6 +662,49 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_pages_ahead: 3,000 entries list once each in seven FPEnumerateExt2
+# requests, four asked for ahead by the count a chmod has the mount read again.
+# -----------------------------------------------------------------------
+{
+    my $dir   = "$mnt_dir/ahead";
+    my @files = map { sprintf('f%04d', $_) } 0 .. 2999;
+    mkdir $dir or BAIL_OUT("Cannot create $dir: $!");
+
+    # The clean-up removes the names made, not those listed, also after a
+    # bail-out; this END runs before the one that ends afpfsd.
+    my $clean = sub {
+        unlink map {"$dir/$_"} @files;
+        return rmdir $dir;
+    };
+    my $made = 1;
+    END { $clean->() if $made }
+
+    write_bytes("$dir/$_", 0) for @files;
+    chmod 0755, $dir or BAIL_OUT("Cannot chmod $dir: $!");
+    stat $dir;
+    my $before = request_counts();
+    my @names  = sort @{listing_of($dir) // BAIL_OUT("Cannot open $dir: $!")};
+    my $after  = request_counts();
+    is_deeply(\@names, \@files, 'fuse_pages_ahead: 3,000 entries listed, each once');
+    is(request_delta($before, $after, 'afpEnumerateExt2'), 7,
+       'fuse_pages_ahead: 3,000 entries are two pages, four asked for ahead and the end page');
+
+    # A name the mount removes ends the count the cache held for the
+    # directory: the next listing has the server's, and asks ahead again.
+    unlink "$dir/f2999" or BAIL_OUT("Cannot remove $dir/f2999: $!");
+    $before = request_counts();
+    @names  = sort @{listing_of($dir) // BAIL_OUT("Cannot open $dir: $!")};
+    $after  = request_counts();
+    is_deeply(\@names, [@files[0 .. 2998]],
+              'fuse_pages_ahead: 2,999 entries listed after a removal, each once');
+    is(request_delta($before, $after, 'afpEnumerateExt2'), 7,
+       'fuse_pages_ahead: the listing after a removal asks its pages ahead by a count read again');
+    ok($clean->(), 'fuse_pages_ahead: listing directory removed')
+      or BAIL_OUT("Cannot remove $dir: $!");
+    $made = 0;
+}
+
+# -----------------------------------------------------------------------
 # fuse_names: a name of forty U+0390, which decomposes from two bytes each to
 # six, reaches the server.
 # -----------------------------------------------------------------------

@@ -102,6 +102,8 @@ struct afp_listing {
     char *pool;
     uint32_t pool_used;
     uint32_t pool_cap;
+    /*! The bytes of the reply its last page came in */
+    uint32_t reply_size;
 };
 
 /*! @brief An open fork: the file it names and the open's client state */
@@ -283,6 +285,8 @@ struct afp_server {
 
     unsigned int tx_delay;
     int dsi_default_timeout;
+    /*! The seconds its awaited requests wait for any reply, at least */
+    int reply_wait;
 
     /* Connection information */
     //the linked list returned by getaddrinfo
@@ -298,6 +302,8 @@ struct afp_server {
         uint64_t rx_bytes;
         uint64_t tx_bytes;
         uint64_t requests_pending;
+        /* Requests sent apart that found the replay cache full */
+        uint64_t replay_cache_full;
         /* It counts AFP requests sent, by command code. */
         uint64_t commands[UINT8_MAX + 1];
     } stats;
@@ -762,6 +768,19 @@ int afp_zzzzz(struct afp_server *server);
 int afp_volopen(struct afp_volume * volume,
                 unsigned short bitmap, char *password);
 
+/* The most lookups afp_getfiledirparms_all() sends together. */
+#define AFP_LOOKUPS_TOGETHER 8
+unsigned int afp_getfiledirparms_all(struct afp_volume *volume,
+                                     const unsigned int *dids,
+                                     unsigned int filebitmap,
+                                     unsigned int dirbitmap,
+                                     const char *const *pathnames,
+                                     unsigned int count,
+                                     struct afp_dirent *entries, int *results);
+int afp_getfiledirparms_ask(struct afp_volume *volume, unsigned int did,
+                            unsigned int filebitmap, unsigned int dirbitmap,
+                            const char *pathname, struct dsi_request *request,
+                            struct afp_dirent *e);
 int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
                         unsigned int filebitmap, unsigned int dirbitmap, const char *pathname,
                         struct afp_dirent *e);
@@ -789,6 +808,25 @@ int afp_enumerateext2(struct afp_volume * volume,
                       unsigned long startindex,
                       const char *path,
                       struct afp_listing *l);
+
+/* The most pages a listing's queue has asked for and not taken. */
+#define AFP_LISTING_PAGES 16
+struct afp_listing_queue;
+int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_listing *l,
+                              unsigned int *entries);
+struct afp_listing_queue *afp_enumerateext2_queue(struct afp_volume *volume,
+                                                  unsigned int dirid,
+                                                  unsigned int filebitmap,
+                                                  unsigned int dirbitmap,
+                                                  unsigned short reqcount,
+                                                  unsigned long startindex,
+                                                  const char *pathname);
+int afp_enumerateext2_ask(struct afp_listing_queue *q);
+int afp_enumerateext2_take(struct afp_listing_queue *q,
+                           struct afp_listing *page);
+void afp_enumerateext2_end(struct afp_listing_queue *q);
 
 int afp_openfork(struct afp_volume * volume,
                  unsigned char forktype,
@@ -911,6 +949,10 @@ int afp_listing_reserve(struct afp_listing *l, uint32_t entries,
                         size_t bytes);
 int afp_listing_append(struct afp_listing *l, const struct afp_dirent *e,
                        const char *suffix, unsigned int kind, uint64_t size);
+int afp_listing_take(struct afp_listing *l, struct afp_listing *page);
+uint32_t *afp_listing_by_name(const struct afp_listing *l, uint32_t count);
+void afp_listing_drop_repeats(struct afp_listing *l, uint32_t from,
+                              const uint32_t *named, uint32_t count);
 void afp_listing_commit(struct afp_listing *l);
 void afp_listing_drop_unnamed(struct afp_listing *l);
 void afp_listing_free(struct afp_listing *l);

@@ -307,7 +307,7 @@ static int utest_failed_listing_leaves_an_empty_list(void)
     memset(&files, 0, sizeof(files));
     files.count = 1;
 
-    if (ll_readdir(&volume, AFP_ROOT_DID, "", &files) != -EIO) {
+    if (ll_readdir(&volume, AFP_ROOT_DID, "", -1, &files) != -EIO) {
         ret = 2;
     } else if (files.count != 0 || files.entries != NULL) {
         ret = 3;

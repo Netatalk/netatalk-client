@@ -14,7 +14,7 @@
  * @brief AFP requests that create a directory, move, rename, exchange or
  *        enumerate, and the parsers of the replies that carry data
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): calls that send AFP requests.
  * Lanes: metadata, directory.
  * Northbound: the low and mid levels.
  * Southbound: the DSI layer.
@@ -53,9 +53,6 @@ typedef struct ext2_reply_entry {
  * reply. The offered MaxReplySize excludes them, so a server's reply that
  * counts them outside MaxReplySize still fits the receive buffer. */
 #define AFP_ENUMERATE_REPLY_HEADER_BYTES 6
-
-/* A listing's wait allows for a link as slow as a 32 KiB page per 5 s. */
-#define AFP_ENUMERATE_BYTES_PER_SECOND (AFP_ENUMERATE_MAX_REPLY_SIZE / 5U)
 
 /*!
  * @brief Compute how many bytes of entries an enumerate reply may carry
@@ -446,6 +443,7 @@ static int enumerate_reply(struct afp_server *server, char *buf,
         p += entry_size;
     }
 
+    l->reply_size = size;
     return 0;
 malformed:
     l->count = count;
@@ -630,10 +628,9 @@ int afp_enumerateext(
 }
 
 /*!
- * @brief List a page of a directory with FPEnumerateExt2
+ * @brief Build an FPEnumerateExt2 request
  *
  * Offers the receive buffer less the headers as the reply's 32-bit budget.
- * The reply's wait grows with that budget.
  *
  * @param[in]     volume      volume of the directory
  * @param[in]     dirid       parent of the directory
@@ -642,19 +639,17 @@ int afp_enumerateext(
  * @param[in]     reqcount    the cap on entries to return
  * @param[in]     startindex  index of the first entry, from 1
  * @param[in]     pathname    AFP name of the directory in dirid
- * @param[in,out] l           the listing the page's entries join
- * @returns the server's AFP result, kFPObjectNotFound past the last entry,
- *          afpc_dsi_send()'s error when the request fails, or -1 without
- *          memory for the request or the listing, or for a malformed reply
+ * @param[out]    len         receives the request's length
+ * @returns the request, which the caller frees, or NULL when it cannot be
+ *          allocated
  */
-int afp_enumerateext2(
-    struct afp_volume * volume,
-    unsigned int dirid,
-    unsigned int filebitmap, unsigned int dirbitmap,
-    unsigned short reqcount,
-    unsigned long startindex,
-    const char *pathname,
-    struct afp_listing *l)
+static char *enumerateext2_request(struct afp_volume *volume,
+                                   unsigned int dirid,
+                                   unsigned int filebitmap,
+                                   unsigned int dirbitmap,
+                                   unsigned short reqcount,
+                                   unsigned long startindex,
+                                   const char *pathname, unsigned short *len)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -668,23 +663,19 @@ int afp_enumerateext2(
         uint32_t startindex;
         uint32_t maxreplysize;
     } __attribute__((__packed__)) * afp_enumerateext2_request_packet;
-    unsigned short len;
+    struct dsi_header hdr;
     char *data;
-    int rc;
-    struct afp_server * server = volume->server;
-    unsigned int payload = enumerate_max_payload(server);
     char *path;
-    len = sizeof_path_header(volume) + strlen(pathname) +
-          sizeof(*afp_enumerateext2_request_packet);
+    *len = (unsigned short)(sizeof_path_header(volume) + strlen(pathname)
+                            + sizeof(*afp_enumerateext2_request_packet));
 
-    if ((data = malloc(len)) == NULL) {
-        return -1;
+    if ((data = malloc(*len)) == NULL) {
+        return NULL;
     }
 
     path = data + sizeof(*afp_enumerateext2_request_packet);
     afp_enumerateext2_request_packet = (void *) data;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&afp_enumerateext2_request_packet->dsi_header, &hdr,
            sizeof(struct dsi_header));
     afp_enumerateext2_request_packet->command = afpEnumerateExt2;
@@ -695,13 +686,255 @@ int afp_enumerateext2(
     afp_enumerateext2_request_packet->dirbitmap = htons(dirbitmap);
     afp_enumerateext2_request_packet->reqcount = htons(reqcount);
     afp_enumerateext2_request_packet->startindex = htonl(startindex);
-    afp_enumerateext2_request_packet->maxreplysize = htonl(payload);
+    afp_enumerateext2_request_packet->maxreplysize =
+        htonl(enumerate_max_payload(volume->server));
     copy_path(volume, path, pathname, strlen(pathname));
     unixpath_to_afppath(volume, path);
-    rc = afpc_dsi_send(server, data, len,
-                       afpc_dsi_transfer_wait(server, payload,
-                                              AFP_ENUMERATE_BYTES_PER_SECOND),
+    return data;
+}
+
+/*!
+ * @brief List a page of a directory with FPEnumerateExt2
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     dirid       parent of the directory
+ * @param[in]     filebitmap  parameters to read for each file
+ * @param[in]     dirbitmap   parameters to read for each directory
+ * @param[in]     reqcount    the cap on entries to return
+ * @param[in]     startindex  index of the first entry, from 1
+ * @param[in]     pathname    AFP name of the directory in dirid
+ * @param[in,out] l           the listing the page's entries join
+ * @returns the server's AFP result, kFPObjectNotFound past the last entry,
+ *          -ENOMEM, afpc_dsi_send()'s error, or -1 for a reply not kept
+ */
+int afp_enumerateext2(
+    struct afp_volume * volume,
+    unsigned int dirid,
+    unsigned int filebitmap, unsigned int dirbitmap,
+    unsigned short reqcount,
+    unsigned long startindex,
+    const char *pathname,
+    struct afp_listing *l)
+{
+    struct afp_server * server = volume->server;
+    unsigned short len;
+    char *data = enumerateext2_request(volume, dirid, filebitmap, dirbitmap,
+                                       reqcount, startindex, pathname, &len);
+    int rc;
+
+    if (data == NULL) {
+        return -ENOMEM;
+    }
+
+    rc = afpc_dsi_send(server, data, len, DSI_DEFAULT_TIMEOUT,
                        afpEnumerateExt2, l);
     free(data);
     return rc;
+}
+
+/*!
+ * @brief List a directory's first page and ask for its count beside it
+ *
+ * The page's request goes first: afpd counts a directory's entries as it
+ * lists them.
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     dirid       parent of the directory
+ * @param[in]     filebitmap  parameters to read for each file
+ * @param[in]     dirbitmap   parameters to read for each directory
+ * @param[in]     pathname    AFP name of the directory in dirid
+ * @param[in,out] l           the listing the page's entries join
+ * @param[out]    entries     receives the entries the directory counts,
+ *                            AFP's 65 535 at most, or 0 without an answer
+ * @returns the page's result, as afp_enumerateext2() gives it
+ */
+int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_listing *l,
+                              unsigned int *entries)
+{
+    struct afp_server *server = volume->server;
+    struct dsi_request requests[2];
+    struct afp_dirent counted;
+    int results[2] = { 0, 0 };
+    unsigned int sent;
+    unsigned short len;
+    char *data = enumerateext2_request(volume, dirid, filebitmap, dirbitmap,
+                                       INT16_MAX, 1, pathname, &len);
+    *entries = 0;
+
+    if (data == NULL) {
+        return -ENOMEM;
+    }
+
+    memset(&counted, 0, sizeof(counted));
+    results[0] = afpc_dsi_send_async(server, &requests[0], data, len,
+                                     DSI_DEFAULT_TIMEOUT, afpEnumerateExt2, l,
+                                     NULL);
+
+    /* Beside its thread's other requests the page may find no place: it
+     * goes waited for, which takes none, without the count. */
+    if (results[0] == -EAGAIN) {
+        results[0] = afpc_dsi_send(server, data, len, DSI_DEFAULT_TIMEOUT,
+                                   afpEnumerateExt2, l);
+        free(data);
+        return results[0];
+    }
+
+    free(data);
+
+    if (results[0] != 0) {
+        return results[0];
+    }
+
+    results[1] = afp_getfiledirparms_ask(volume, dirid, 0,
+                                         kFPOffspringCountBit, pathname,
+                                         &requests[1], &counted);
+    sent = results[1] == 0 ? 2 : 1;
+    afpc_dsi_wait_all(server, requests, sent, results);
+
+    if (results[1] == 0 && (counted.valid & kFPOffspringCountBit)) {
+        *entries = counted.offspring;
+    }
+
+    return results[0];
+}
+
+/*! Pages of a directory asked for ahead of their replies, at a stride */
+struct afp_listing_queue {
+    struct afp_volume *volume;  /*!< volume of the directory */
+    unsigned int dirid;         /*!< parent of the directory */
+    unsigned int filebitmap;    /*!< parameters to read for each file */
+    unsigned int dirbitmap;     /*!< parameters to read for each directory */
+    unsigned short reqcount;    /*!< the entries each page asks for */
+    unsigned long startindex;   /*!< index of the first page's first entry */
+    const char *pathname;       /*!< AFP name of the directory in dirid */
+    unsigned long asked;        /*!< pages asked for */
+    unsigned long taken;        /*!< pages the caller took */
+    int unanswered;             /*!< whether a page went unanswered */
+    /*! The requests of the pages asked for and not taken */
+    struct dsi_request requests[AFP_LISTING_PAGES];
+    /*! The entries of those pages */
+    struct afp_listing pages[AFP_LISTING_PAGES];
+};
+
+/*!
+ * @brief Start a queue of a directory's pages, asked with FPEnumerateExt2
+ *
+ * Page k asks for reqcount entries from startindex + k * reqcount.
+ *
+ * @param[in] volume      volume of the directory
+ * @param[in] dirid       parent of the directory
+ * @param[in] filebitmap  parameters to read for each file
+ * @param[in] dirbitmap   parameters to read for each directory
+ * @param[in] reqcount    the entries each page asks for
+ * @param[in] startindex  index of the first page's first entry, from 1
+ * @param[in] pathname    AFP name of the directory in dirid, which outlives
+ *                        the queue
+ * @returns the queue, which afp_enumerateext2_end() frees, or NULL without
+ *          memory
+ */
+struct afp_listing_queue *afp_enumerateext2_queue(struct afp_volume *volume,
+                                                  unsigned int dirid,
+                                                  unsigned int filebitmap,
+                                                  unsigned int dirbitmap,
+                                                  unsigned short reqcount,
+                                                  unsigned long startindex,
+                                                  const char *pathname)
+{
+    struct afp_listing_queue *q = calloc(1, sizeof(*q));
+
+    if (q != NULL) {
+        q->volume = volume;
+        q->dirid = dirid;
+        q->filebitmap = filebitmap;
+        q->dirbitmap = dirbitmap;
+        q->reqcount = reqcount;
+        q->startindex = startindex;
+        q->pathname = pathname;
+    }
+
+    return q;
+}
+
+/*!
+ * @brief Ask for a queue's next page
+ *
+ * @param[in,out] q  the queue
+ * @returns 0, -EAGAIN while the page has no place in the queue or the replay
+ *          cache, -ENOMEM, or afpc_dsi_send_async()'s error
+ */
+int afp_enumerateext2_ask(struct afp_listing_queue *q)
+{
+    unsigned int slot = (unsigned int)(q->asked % AFP_LISTING_PAGES);
+    unsigned short len;
+    char *data;
+    int rc;
+
+    if (q->asked - q->taken == AFP_LISTING_PAGES) {
+        return -EAGAIN;
+    }
+
+    data = enumerateext2_request(q->volume, q->dirid, q->filebitmap,
+                                 q->dirbitmap, q->reqcount,
+                                 q->startindex + q->asked * q->reqcount,
+                                 q->pathname, &len);
+
+    if (data == NULL) {
+        return -ENOMEM;
+    }
+
+    memset(&q->pages[slot], 0, sizeof(q->pages[slot]));
+    rc = afpc_dsi_send_async(q->volume->server, &q->requests[slot], data,
+                             len, DSI_DEFAULT_TIMEOUT, afpEnumerateExt2,
+                             &q->pages[slot], NULL);
+    free(data);
+    q->asked += rc == 0;
+    return rc;
+}
+
+/*!
+ * @brief Take the page a queue asked for first
+ *
+ * Once a page goes unanswered, those asked for after it are given up.
+ *
+ * @param[in,out] q     the queue, with a page asked for and not taken
+ * @param[out]    page  receives the page's entries, which the caller frees
+ * @returns the server's AFP result, kFPObjectNotFound past the last entry,
+ *          or what afpc_dsi_wait() and afpc_dsi_abandon() give
+ */
+int afp_enumerateext2_take(struct afp_listing_queue *q,
+                           struct afp_listing *page)
+{
+    struct afp_server *server = q->volume->server;
+    unsigned int slot = (unsigned int)(q->taken % AFP_LISTING_PAGES);
+    int rc = q->unanswered ? afpc_dsi_abandon(server, &q->requests[slot])
+             : afpc_dsi_wait(server, &q->requests[slot]);
+    q->taken++;
+
+    if (!q->unanswered && afpc_dsi_unanswered(rc) && q->taken < q->asked) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "Giving up the %lu page(s) asked for after request %d",
+                       q->asked - q->taken, q->requests[slot].requestid);
+    }
+
+    q->unanswered = q->unanswered || afpc_dsi_unanswered(rc);
+    *page = q->pages[slot];
+    return rc;
+}
+
+/*!
+ * @brief End a queue, the pages not taken with it
+ *
+ * @param[in,out] q  the queue, which the call frees
+ */
+void afp_enumerateext2_end(struct afp_listing_queue *q)
+{
+    while (q->taken < q->asked) {
+        struct afp_listing page;
+        afp_enumerateext2_take(q, &page);
+        afp_listing_free(&page);
+    }
+
+    free(q);
 }

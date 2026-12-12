@@ -797,7 +797,7 @@ void afp_free_volumes(struct afp_volume *volumes, unsigned int count)
 /*!
  * @brief Free a server and its buffers
  *
- * A request lives on its sender's stack, and every sender is done before
+ * A request lives in its sender's storage, and every sender is done before
  * the last hold goes, so none is queued. The saved password is cleared
  * before its memory is freed.
  *
@@ -919,6 +919,7 @@ struct afp_server *afp_server_init(struct addrinfo * address)
     memset((void *) s, 0, sizeof(*s));
     s->exit_flag = 0;
     s->dsi_default_timeout = DSI_SERVER_DEFAULT_TIMEOUT;
+    s->reply_wait = DSI_REPLY_WAIT;
     s->next = NULL;
     s->bufsize = 128 * 1024;
     s->incoming_buffer = malloc(s->bufsize);

@@ -246,7 +246,7 @@ int afp_delete(struct afp_volume * volume,
  * @param[in] srcname  AFP name of the source in srcdid
  * @param[in] dstdid   directory of the copy
  * @param[in] dstname  AFP name of the copy in dstdid, which must not exist
- * @param[in] wait     seconds to wait for the reply
+ * @param[in] wait     the request's own wait in seconds
  * @returns the server's AFP result, afpc_dsi_send()'s error when the request
  *          fails, or -1 when it cannot be built
  */
@@ -306,7 +306,7 @@ int afp_copyfile(struct afp_volume * volume,
 /*!
  * @brief Read from an open fork with FPRead, the AFP 2 read
  *
- * The reply's wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
+ * The request's own wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in]     volume  volume of the fork
  * @param[in]     forkid  the open fork
@@ -393,7 +393,7 @@ int afp_read_reply(struct afp_server *server _U_,
 /*!
  * @brief Read from an open fork with FPReadExt, the AFP 3 read
  *
- * The reply's wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
+ * The request's own wait grows with count, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in]     volume  volume of the fork
  * @param[in]     forkid  the open fork
@@ -518,21 +518,22 @@ int afp_getfiledirparms_reply(struct afp_server *server, char *buf,
 
 
 /*!
- * @brief Read one file's or directory's parameters with FPGetFileDirParms
+ * @brief Build an FPGetFileDirParms request
  *
  * @param[in]  volume      volume of the object
- * @param[in]  did         its directory
+ * @param[in]  did         the directory pathname starts in
  * @param[in]  filebitmap  parameters to read for a file
  * @param[in]  dirbitmap   parameters to read for a directory
- * @param[in]  pathname    AFP name of the object in did
- * @param[out] e           receives them
- * @returns the server's AFP result, afpc_dsi_send()'s error when the
- *          request fails, or -1 without a pathname or memory for the
- *          request
+ * @param[in]  pathname    its AFP path from did
+ * @param[out] len         receives the request's length
+ * @returns the request, which the caller frees, or NULL when it cannot be
+ *          allocated
  */
-int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
-                        unsigned int filebitmap, unsigned int dirbitmap, const char *pathname,
-                        struct afp_dirent *e)
+static char *getfiledirparms_request(struct afp_volume *volume,
+                                     unsigned int did,
+                                     unsigned int filebitmap,
+                                     unsigned int dirbitmap,
+                                     const char *pathname, unsigned int *len)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -543,25 +544,19 @@ int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
         uint16_t file_bitmap;
         uint16_t directory_bitmap;
     }  __attribute__((__packed__)) * getfiledirparms;
-    struct afp_server * server = volume->server;
-    int ret = 0;
+    struct dsi_header hdr;
+    size_t pathlen = strlen(pathname);
     char *path, *msg;
-    unsigned int len;
+    *len = (unsigned int)(sizeof(*getfiledirparms) + sizeof_path_header(volume)
+                          + pathlen);
 
-    if (!pathname) {
-        return -1;
-    }
-
-    len = sizeof(*getfiledirparms) + sizeof_path_header(volume) + strlen(pathname);
-
-    if ((msg = malloc(len)) == NULL) {
-        return -1;
+    if ((msg = malloc(*len)) == NULL) {
+        return NULL;
     }
 
     path = msg + (sizeof(*getfiledirparms));
     getfiledirparms = (void *) msg;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
     memcpy(&getfiledirparms->dsi_header, &hdr, sizeof(struct dsi_header));
     getfiledirparms->command = afpGetFileDirParms;
     getfiledirparms->pad = 0;
@@ -569,12 +564,139 @@ int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
     getfiledirparms->did = htonl(did);
     getfiledirparms->file_bitmap = htons(filebitmap);
     getfiledirparms->directory_bitmap = htons(dirbitmap);
-    copy_path(volume, path, pathname, strlen(pathname));
+    copy_path(volume, path, pathname, pathlen);
     unixpath_to_afppath(volume, path);
-    ret = afpc_dsi_send(server, (char *) getfiledirparms, len, DSI_DEFAULT_TIMEOUT,
+    return msg;
+}
+
+/*!
+ * @brief Read an object's parameters with FPGetFileDirParms
+ *
+ * @param[in]  volume      volume of the object
+ * @param[in]  did         the directory pathname starts in
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[in]  pathname    its AFP path from did
+ * @param[out] e           receives them
+ * @returns the server's AFP result, -EINVAL without a pathname, -ENOMEM, or
+ *          afpc_dsi_send()'s error
+ */
+int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
+                        unsigned int filebitmap, unsigned int dirbitmap,
+                        const char *pathname, struct afp_dirent *e)
+{
+    unsigned int len;
+    char *msg;
+    int ret;
+
+    if (!pathname) {
+        return -EINVAL;
+    }
+
+    if ((msg = getfiledirparms_request(volume, did, filebitmap, dirbitmap,
+                                       pathname, &len)) == NULL) {
+        return -ENOMEM;
+    }
+
+    ret = afpc_dsi_send(volume->server, msg, (int) len, DSI_DEFAULT_TIMEOUT,
                         afpGetFileDirParms, e);
     free(msg);
     return ret;
+}
+
+/*!
+ * @brief Ask for an object's parameters with FPGetFileDirParms
+ *
+ * @param[in]     volume      volume of the object
+ * @param[in]     did         the directory pathname starts in
+ * @param[in]     filebitmap  parameters to read for a file
+ * @param[in]     dirbitmap   parameters to read for a directory
+ * @param[in]     pathname    its AFP path from did
+ * @param[in,out] request     the request, which afpc_dsi_wait() takes off
+ *                            the queue
+ * @param[out]    e           receives the parameters with the reply
+ * @returns 0, -ENOMEM, or afpc_dsi_send_async()'s error: -EAGAIN while the
+ *          replay cache has no place for it
+ */
+int afp_getfiledirparms_ask(struct afp_volume *volume, unsigned int did,
+                            unsigned int filebitmap, unsigned int dirbitmap,
+                            const char *pathname, struct dsi_request *request,
+                            struct afp_dirent *e)
+{
+    unsigned int len;
+    char *msg = getfiledirparms_request(volume, did, filebitmap, dirbitmap,
+                                        pathname, &len);
+    int rc;
+
+    if (msg == NULL) {
+        return -ENOMEM;
+    }
+
+    rc = afpc_dsi_send_async(volume->server, request, msg, (int) len,
+                             DSI_DEFAULT_TIMEOUT, afpGetFileDirParms, e,
+                             NULL);
+    free(msg);
+    return rc;
+}
+
+/*!
+ * @brief Read several objects' parameters with FPGetFileDirParms together
+ *
+ * @param[in]  volume      volume of the objects
+ * @param[in]  dids        the directory each pathname starts in
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[in]  pathnames   each object's AFP path from its directory
+ * @param[in]  count       how many objects, AFP_LOOKUPS_TOGETHER at most
+ * @param[out] entries     receives the parameters of each object whose
+ *                         result is 0
+ * @param[out] results     receives each asked request's result; one not
+ *                         built or written fails those after it too
+ * @returns how many requests were asked: count, or those sent before one the
+ *          replay cache had no place for; the first is always asked
+ */
+unsigned int afp_getfiledirparms_all(struct afp_volume *volume,
+                                     const unsigned int *dids,
+                                     unsigned int filebitmap,
+                                     unsigned int dirbitmap,
+                                     const char *const *pathnames,
+                                     unsigned int count,
+                                     struct afp_dirent *entries, int *results)
+{
+    struct dsi_request requests[AFP_LOOKUPS_TOGETHER];
+    unsigned int sent;
+
+    for (sent = 0; sent < count; sent++) {
+        results[sent] = afp_getfiledirparms_ask(volume, dids[sent],
+                                                filebitmap, dirbitmap,
+                                                pathnames[sent],
+                                                &requests[sent],
+                                                &entries[sent]);
+
+        /* Beside its thread's other requests the first may find no place:
+         * it goes waited for, which takes none. */
+        if (sent == 0 && results[0] == -EAGAIN) {
+            results[0] = afp_getfiledirparms(volume, dids[0], filebitmap,
+                                             dirbitmap, pathnames[0],
+                                             &entries[0]);
+            return 1;
+        }
+
+        if (results[sent] != 0) {
+            break;
+        }
+    }
+
+    if (sent < count && results[sent] == -EAGAIN) {
+        count = sent;
+    }
+
+    for (unsigned int i = sent + 1; i < count; i++) {
+        results[i] = results[sent];
+    }
+
+    afpc_dsi_wait_all(volume->server, requests, sent, results);
+    return count;
 }
 
 /*!
@@ -658,7 +780,7 @@ static int send_write(struct afp_server *server, char *packet, int size,
 /*!
  * @brief Write to an open fork with FPWrite, the AFP 2 write
  *
- * The reply's wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
+ * The request's own wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in]  volume    the fork's volume
  * @param[in]  forkid    the open fork
@@ -733,7 +855,7 @@ int afp_write_reply(struct afp_server *server _U_,
 /*!
  * @brief Write to an open fork with FPWriteExt, the AFP 3 write
  *
- * The reply's wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
+ * The request's own wait grows with reqcount, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in]  volume    the fork's volume
  * @param[in]  forkid    the open fork

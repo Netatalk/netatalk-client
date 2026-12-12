@@ -146,6 +146,7 @@ int main(int argc, char **argv)
     memset(&volume, 0, sizeof(volume));
     volume.server = afp_server_init(NULL);
     CHECK(volume.server != NULL && volume.server->dsi_default_timeout == 5);
+    CHECK(volume.server->reply_wait == DSI_REPLY_WAIT);
     CHECK(afp_writeext(&volume, 7, AFP_WRITE_FROM_END,
                        UINT64_C(0x0102030405060708), sizeof(data), data,
                        NULL) == 0);
