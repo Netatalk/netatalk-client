@@ -345,11 +345,13 @@ write_frames_test = executable(
         '../../lib/proto_files.c',
         '../../lib/proto_login.c',
         '../../lib/proto_server.c',
+        '../../lib/uams.c',
+        '../../lib/uams_clrtxt.c',
         'test_write_frames.c',
     ),
     include_directories: incdir,
     link_with: libafpclient,
-    dependencies: [root_dependencies, pthread_dep],
+    dependencies: [root_dependencies, pthread_dep, gcrypt_dep],
     c_args: traps ? cflags + trap_args : cflags,
 )
 
@@ -360,6 +362,25 @@ test(
     protocol: 'tap',
     verbose: true,
 )
+
+if gcrypt_dep.found()
+    srp_login_version_test = executable(
+        'test_srp_login_version',
+        sources: ['test_srp_login_version.c'],
+        include_directories: incdir,
+        link_with: libafpclient,
+        dependencies: root_dependencies,
+        c_args: cflags,
+    )
+
+    test(
+        'SRP rejects AFP 2.x login',
+        srp_login_version_test,
+        args: ['--tap'],
+        protocol: 'tap',
+        verbose: true,
+    )
+endif
 
 unaligned_lengths_test = executable(
     'test_unaligned_lengths',
@@ -699,6 +720,23 @@ metadata_requests_test = executable(
 test(
     'create, truncate and metadata requests',
     metadata_requests_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+login_packets_test = executable(
+    'test_login_packets',
+    sources: ['test_login_packets.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: root_dependencies,
+    c_args: cflags,
+)
+
+test(
+    'AFP login packet construction',
+    login_packets_test,
     args: ['--tap'],
     protocol: 'tap',
     verbose: true,

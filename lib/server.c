@@ -3,6 +3,7 @@
  *
  *  Copyright (C) 2007 Alex deVries <alexthepuffin@gmail.com>
  *  Copyright (C) 2026 Andy Lemin (andylemin)
+ *  Copyright (C) 2026 Daniel Markstedt <daniel@mindani.net>
  *
  *  This program can be distributed under the terms of the GNU GPL.
  *  See the file COPYING.
@@ -59,8 +60,20 @@ struct afp_server *afp_server_complete_connection(
     char mesg[MAX_ERROR_LEN];
     unsigned int len = 0;
     memset(loginmsg, 0, AFP_LOGINMESG_LEN);
+
+    if (afp_validate_username(username, NULL) != 0) {
+        errno = EINVAL;
+        goto error;
+    }
+
     server->requested_version = requested_version;
-    strlcpy(server->username, username, sizeof(server->username));
+
+    if (strlcpy(server->username, username, sizeof(server->username))
+            >= sizeof(server->username)) {
+        errno = ENAMETOOLONG;
+        goto error;
+    }
+
     strlcpy(server->password, password, sizeof(server->password));
 
     if (afp_server_open_session(server) != 0) {

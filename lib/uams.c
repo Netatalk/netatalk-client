@@ -38,6 +38,7 @@
 #endif
 
 #include "afp_internal.h"
+#include "codepage.h"
 #include "compat.h"
 #include "dsi.h"
 #include "uam_registry.h"
@@ -196,7 +197,8 @@ static int noauth_login(
     char *passwd _U_
 )
 {
-    return afp_login(server, "No User Authent", NULL, 0, NULL);
+    return afp_login_initial(server, "No User Authent", NULL, 0,
+                             NULL, 0, NULL);
 }
 
 int afp_dologin(struct afp_server *server,
@@ -210,6 +212,12 @@ int afp_dologin(struct afp_server *server,
         return -1;
     }
 
+    if (uam == UAM_SRP && server->using_version->av_number < 30) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "SRP requires AFP 3.x FPLoginExt");
+        return kFPBadVersNum;
+    }
+
     return u->do_server_login(server, username, passwd);
 }
 
@@ -218,6 +226,7 @@ int afp_dopasswd(struct afp_server *server,
                  char *oldpasswd, char *newpasswd)
 {
     struct afp_uam * u;
+    char legacy_username[AFPC_MAX_USERNAME_LEN] = { 0 };
 
     if ((u = find_uam_by_bitmap(uam)) == NULL) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
@@ -230,6 +239,27 @@ int afp_dopasswd(struct afp_server *server,
                        "afp_dopasswd -- UAM %s does not support password change",
                        u->name);
         return kFPCallNotSupported;
+    }
+
+    if (server->using_version->av_number < 30) {
+        /* Validate the source, then apply the Pascal limit to wire bytes. */
+        if (afp_validate_utf8_name(username, SIZE_MAX, NULL) != 0
+                || (*username != '\0'
+                    && convert_utf8_to_mac_roman(username, strlen(username),
+                                                 legacy_username,
+                                                 sizeof(legacy_username)) != 0)) {
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "Username cannot be encoded for legacy AFP 2.x");
+            return -1;
+        }
+
+        if (afp_validate_legacy_username(legacy_username, NULL) != 0) {
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "Username exceeds the legacy AFP 2.x limit");
+            return -1;
+        }
+
+        username = legacy_username;
     }
 
     return u->do_server_passwd(server, username, oldpasswd, newpasswd);
