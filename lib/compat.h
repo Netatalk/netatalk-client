@@ -10,6 +10,7 @@
 #ifndef _COMPAT_H_
 #define _COMPAT_H_
 
+#include <fcntl.h>
 #include <stddef.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -44,6 +45,11 @@ extern void explicit_bzero(void *s, size_t n);
 /* POSIX.1-2008 has it; a system without it keeps SIGPIPE's default. */
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
+#endif
+
+/* macOS has no O_DIRECT; F_NOCACHE, an fcntl(2), never reaches the daemon. */
+#ifndef O_DIRECT
+#define O_DIRECT 0
 #endif
 
 #endif

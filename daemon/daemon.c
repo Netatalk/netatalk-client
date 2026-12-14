@@ -167,7 +167,7 @@ void daemon_forced_ending_hook(void)
 
         if (__atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
                 == SERVER_STATE_CONNECTED) {
-            afp_server_prepare_end(s);
+            afp_server_prepare_end(s, 0);
             pthread_mutex_lock(&s->op_mutex);
 
             for (int i = 0; i < s->num_volumes; i++) {
@@ -178,7 +178,7 @@ void daemon_forced_ending_hook(void)
                         != AFP_VOLUME_DETACHED) {
                     log_for_client(NULL, AFPFSD, LOG_NOTICE,
                                    "Disconnecting from volume %s", volume->volume_name);
-                    afp_unmount_volume(volume);
+                    afp_unmount_volume(volume, 0);
                 }
             }
 

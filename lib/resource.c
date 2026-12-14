@@ -16,7 +16,7 @@
  * Part of the mid level: a volume's .AppleDouble view.
  * Lanes: data, metadata, directory.
  * Northbound: midlevel.c.
- * Southbound: the low level and the protocol layer.
+ * Southbound: the low level, the protocol layer and the rings.
  */
 
 #include <limits.h>
@@ -27,6 +27,7 @@
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "behind.h"
 #include "codepage.h"
 #include "compat.h"
 #include "did.h"
@@ -34,6 +35,7 @@
 #include "lowlevel.h"
 #include "midlevel.h"
 #include "resource.h"
+#include "rings.h"
 
 #define appledouble ".AppleDouble"
 #define finderinfo_string ".finderinfo"
@@ -427,19 +429,21 @@ int appledouble_close(struct afp_volume * volume, struct afp_file_info * fp)
             return 0;
         }
 
-        ret = ml_close_flush(volume, fp);
+        ret = ml_close_flush(volume, fp, 0);
 
-        if (ret == 0 && fp->dirty && afp_server_is_apple(volume->server)
-                && afp_flushfork(volume, fork_number(volume, fp)) != kFPNoErr) {
+        if (ret == 0 && __atomic_load_n(&fp->dirty, __ATOMIC_RELAXED)
+                && afp_server_is_apple(volume->server)
+                && afp_flushfork(volume, fork_number(volume, fp), 0)
+                != kFPNoErr) {
             ret = -EIO;
         }
 
-        rc = close_fork(volume, fp);
+        rc = close_fork(volume, fp, 0);
         remove_opened_fork(volume, fp);
 
         /* Netatalk dates a written resource fork at its close. */
-        if (fp->dirty) {
-            ll_fork_changed(volume, fp);
+        if (__atomic_load_n(&fp->dirty, __ATOMIC_RELAXED)) {
+            ll_fork_changed(volume, fp, 0, 0);
         }
 
         return rc == kFPNoErr ? ret : -EIO;
@@ -503,6 +507,17 @@ int appledouble_write(struct afp_volume * volume, struct afp_file_info *fp,
             towrite = 32 - offset;
         }
 
+        /* No write behind may land between the read of the time and its set:
+         * the file's node ID finds its forks under any spelling. */
+        if (rings_behind_taken(volume->server) > 0) {
+            struct ml_target t;
+            fork_names(volume, fp, &t);
+
+            if (behind_drain_path(volume, &t, ml_node_id(volume, &t, 1)) != 0) {
+                return -EIO;
+            }
+        }
+
         /* The Finder info so far, and the time, which afpd stamps its clock
          * over in a set without one. */
         bitmap = kFPFinderInfoBit | kFPModDateBit
@@ -525,7 +540,7 @@ int appledouble_write(struct afp_volume * volume, struct afp_file_info *fp,
         ret = afp_setfiledirparms(volume, fp->did, fp->basename,
                                   kFPFinderInfoBit
                                   | (keeps_time ? kFPModDateBit : 0), &fp2);
-        ll_fork_changed(volume, fp);
+        ll_fork_changed(volume, fp, 0, 0);
 
         /* The link afpd puts in the file's place dates the folder. */
         if (memcmp(fp2.finderinfo, ML_SYMLINK_FINDERINFO, 8) == 0) {
@@ -921,6 +936,7 @@ int appledouble_getattr(struct afp_volume * volume,
     char *newpath;
     struct ml_target t;
     struct afp_dirent e;
+    int how;
     int ret;
     resource = extra_translate(volume, path, &newpath);
 
@@ -941,8 +957,11 @@ int appledouble_getattr(struct afp_volume * volume,
     case AFP_META_RESOURCE:
     case AFP_META_FINDERINFO:
     case AFP_META_COMMENT:
-        ret = ml_entry(volume, newpath, resource == AFP_META_RESOURCE
-                       ? ML_ENTRY_FORK : ML_ENTRY_CACHED, &t, &e);
+        how = resource == AFP_META_RESOURCE ? ML_ENTRY_FORK : ML_ENTRY_CACHED;
+        /* A comment's FPGetComment waits out a reconnect in ml_entry(). */
+        ret = resource == AFP_META_COMMENT
+              ? ml_entry(volume, newpath, how, &t, &e)
+              : ml_entry_from_cache(volume, newpath, how, &t, &e);
 
         if (ret < 0) {
             goto error;

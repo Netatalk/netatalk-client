@@ -24,6 +24,7 @@
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
 #include "lib/did.h"
+#include "lib/dsi.h"
 #include "lib/lowlevel.h"
 #include "lib/midlevel.h"
 #include "tap.h"
@@ -151,7 +152,7 @@ static int suspended_volume_open(struct afp_volume *volume,
     }
 
     (*server)->using_version = &afp34;
-    afp_server_set_suspended(*server, 1);
+    afpc_dsi_store_suspended(*server);
     memset(volume, 0, sizeof(*volume));
     dir_cache_init(volume);
     volume->server = *server;

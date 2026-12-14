@@ -23,6 +23,7 @@
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
+#include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/midlevel.h"
 #include "tap.h"
@@ -74,11 +75,11 @@ static unsigned int count_commands(const struct afp_fake_server *fake,
  * @param[in]     fake  the fake server, running
  * @param[in,out] fp    the record, or NULL
  */
-static void close_fork(struct afp_fake_server *fake, struct afp_file_info *fp)
+static void release_fork(struct afp_fake_server *fake, struct afp_file_info *fp)
 {
     if (fp) {
         ml_close(&fake->volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 }
 
@@ -116,8 +117,8 @@ int main(int argc, char **argv)
                                    SIZE_MAX) == 16 * 1024);
     }
 
-    close_fork(&fake, in);
-    close_fork(&fake, out);
+    release_fork(&fake, in);
+    release_fork(&fake, out);
     afp_fake_server_stop(&fake);
     /* A copy on the server reopens its new target with the deny mode the
      * target opened with, whatever the thread's mode at the copy. */
@@ -145,8 +146,8 @@ int main(int argc, char **argv)
                                     SIZE_MAX);
     }
 
-    close_fork(&fake, in);
-    close_fork(&fake, out);
+    release_fork(&fake, in);
+    release_fork(&fake, out);
     afp_fake_server_stop(&fake);
     CHECK(count_commands(&fake, afpCopyFile) == 1);
     CHECK(count_commands(&fake, afpOpenFork) == 3);
@@ -185,8 +186,8 @@ int main(int argc, char **argv)
                                         SOURCE_DATA, SIZE_MAX);
         }
 
-        close_fork(&fake, in);
-        close_fork(&fake, out);
+        release_fork(&fake, in);
+        release_fork(&fake, out);
         afp_fake_server_stop(&fake);
         CHECK(count_commands(&fake, afpCopyFile) == modes[i].copies);
     }
@@ -219,8 +220,8 @@ int main(int argc, char **argv)
         CHECK(out->forkid != 0);
     }
 
-    close_fork(&fake, in);
-    close_fork(&fake, out);
+    release_fork(&fake, in);
+    release_fork(&fake, out);
     afp_fake_server_stop(&fake);
     CHECK(count_commands(&fake, afpCopyFile) == 1);
     CHECK(count_commands(&fake, afpDelete) == 2);
@@ -248,8 +249,8 @@ int main(int argc, char **argv)
                                    SOURCE_DATA - 1, SIZE_MAX) > 0);
     }
 
-    close_fork(&fake, in);
-    close_fork(&fake, out);
+    release_fork(&fake, in);
+    release_fork(&fake, out);
     afp_fake_server_stop(&fake);
     CHECK(count_commands(&fake, afpCopyFile) == 0);
     return test_tap_finish();
