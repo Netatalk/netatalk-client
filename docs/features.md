@@ -23,14 +23,42 @@ SRP is supported by Time Capsule, also known as "account based authentication".
 ## B. Connect, disconnect
 
 After a dropped connection, a FUSE mount continues its session through a
-session token, and open files stay open. The server must announce reconnects
-or be Netatalk on AFP 3 or later. Any other server gives a new session, as
-does one that dropped the session or does not hand it over within two minutes.
-In a new session, a file kept open fails its reads and writes with an I/O
-error until the application opens it again.
+session token, and open files stay open. A file whose write was on its way
+when the connection dropped fails its later writes, fsync(2) and close(2)
+with an I/O error. The server must announce reconnects or be Netatalk on AFP
+3 or later. Any other server gives a new session, as does one that dropped
+the session or does not hand it over within two minutes. In a new session, a
+file kept open fails its reads and writes with an I/O error until the
+application opens it again, and the bytes written to it that the server had
+not acknowledged are lost.
+
+A call made while a mount reconnects waits for the reconnect and goes on
+where it reconnected. Where it did not, a write that fits among the bytes the
+mount holds returns, and reports at a later write, fsync(2) or close(2) of
+the file; any other call fails with an I/O error. A call the mount can answer
+from its cache answers at once. None of these waits has a time limit of its
+own; a request still fails after two minutes without a reply, as below,
+except while the server syncs, renames or copies a file, which takes as long
+as its disks take.
 
 Server disconnect and reconnect can be done with the FUSE client,
-with the afpc fs suspend and resume commands.
+with the afpc fs suspend and resume commands. A suspend, an unmount and an
+exit first send the bytes written to open files that the server does not
+have yet. A suspend fails at once beside another suspend, or beside the
+unmount of the last volume of its server, and that unmount fails at once
+beside a suspend; an unmount by umount(8), or an eject, waits for the
+suspend to end, then unmounts. afpc fs unmount exits with status 1 where it
+unmounted with written bytes lost, and a mount's daemon exits 1 where its
+unmount or the exit found written bytes lost, or a signal ended it. afpc fs
+exit answers once the daemons the manager started have ended, and names
+each one that did not end cleanly.
+
+A FUSE mount that speaks AFP 3 reads ahead of a program that reads a file in
+order, and writes behind one that writes: the readahead, writebehind and
+prefetch mount options, which afpc(1) and mount_afpfs(1) describe, set how
+far, and a readahead or writebehind of 0 turns that one off. A SIGTERM or
+SIGINT, as a shutdown sends, ends a mount's daemon without sending what its
+open files hold: unmount first.
 
 ## C. UID and GID mapping
 

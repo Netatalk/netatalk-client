@@ -10,8 +10,8 @@
 
 /*!
  * @file
- * @brief afpfsd's IPC messages: whole reads and writes, a command's check, and
- *        the user a socket's listener runs as
+ * @brief afpfsd's IPC messages: whole reads and writes, a command's check, a
+ *        mount's counts, and the user a socket's listener runs as
  *
  * Common to the FUSE front end, and outside AFP: IPC messages and their check.
  * Lane: control.
@@ -29,9 +29,33 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "lib/afp_internal.h"
 #include "lib/mapping.h"
 
 #include "fuse_ipc.h"
+
+/* Each count's place in the volume options, the prefetch's the lowest */
+#define AFPFSD_IPC_READAHEAD_SHIFT 25
+#define AFPFSD_IPC_WRITEBEHIND_SHIFT 18
+#define AFPFSD_IPC_PREFETCH_SHIFT AFPFSD_IPC_COUNTS_SHIFT
+#define AFPFSD_IPC_REQUESTS_MASK 0x7FU
+#define AFPFSD_IPC_PREFETCH_MASK 0xFFU
+
+const struct afpfsd_ipc_count afpfsd_ipc_counts[AFPFSD_IPC_COUNTS] = {
+    [AFPFSD_IPC_READAHEAD] = {
+        "readahead", "requests", AFPFSD_IPC_READAHEAD_SHIFT,
+        AFPFSD_IPC_REQUESTS_MASK, 0, AFP_READAHEAD_MAX, AFP_READAHEAD_DEFAULT
+    },
+    [AFPFSD_IPC_WRITEBEHIND] = {
+        "writebehind", "requests", AFPFSD_IPC_WRITEBEHIND_SHIFT,
+        AFPFSD_IPC_REQUESTS_MASK, 0, AFP_WRITEBEHIND_MAX,
+        AFP_WRITEBEHIND_DEFAULT
+    },
+    [AFPFSD_IPC_PREFETCH] = {
+        "prefetch", "quanta", AFPFSD_IPC_PREFETCH_SHIFT,
+        AFPFSD_IPC_PREFETCH_MASK, 1, AFP_PREFETCH_MAX, AFP_PREFETCH_DEFAULT
+    },
+};
 
 /*!
  * @brief Write a whole IPC message, retrying interrupted writes
@@ -187,4 +211,36 @@ int afpfsd_ipc_command_valid(const char *command)
     default:
         return 1;
     }
+}
+
+/*!
+ * @brief Put a mount option's count into a request's volume options, over
+ *        any count of it given before
+ *
+ * @param[in,out] options  the volume options
+ * @param[in]     option   the option, below AFPFSD_IPC_COUNTS
+ * @param[in]     count    the count, within the option's bounds
+ */
+void afpfsd_ipc_set_count(unsigned int *options, unsigned int option,
+                          unsigned int count)
+{
+    const struct afpfsd_ipc_count *c = &afpfsd_ipc_counts[option];
+    *options = (*options & ~(c->mask << c->shift))
+               | ((count + 1) << c->shift);
+}
+
+/*!
+ * @brief Take a mount option's count from a request's volume options
+ *
+ * @param[in] options  the volume options
+ * @param[in] option   the option, below AFPFSD_IPC_COUNTS
+ * @returns the count given, or the option's default for none and for one out
+ *          of its bounds
+ */
+unsigned int afpfsd_ipc_count(unsigned int options, unsigned int option)
+{
+    const struct afpfsd_ipc_count *c = &afpfsd_ipc_counts[option];
+    unsigned int field = options >> c->shift & c->mask;
+    return field != 0 && field - 1 >= c->least && field - 1 <= c->most
+           ? field - 1 : c->by_default;
 }

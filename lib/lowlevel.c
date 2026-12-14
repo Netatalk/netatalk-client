@@ -16,8 +16,8 @@
  *
  * The low level of libafpclient (ll_*).
  * Lanes: data, metadata, directory.
- * Northbound: the mid level and the directory cache.
- * Southbound: the protocol layer.
+ * Northbound: the mid level, the directory cache and the writes behind.
+ * Southbound: the protocol layer, the rings, the reads ahead and writes behind.
  */
 
 #include <stdlib.h>
@@ -30,12 +30,15 @@
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "ahead.h"
+#include "behind.h"
 #include "codepage.h"
 #include "compat.h"
 #include "did.h"
 #include "forklist.h"
 #include "lowlevel.h"
 #include "resource.h"
+#include "rings.h"
 #include "utils.h"
 
 /*!
@@ -169,32 +172,41 @@ int ll_handle_locking(struct afp_volume * volume,
 
 
 /*!
- * @brief Forget the cached attributes of an open fork's file
+ * @brief Forget the cached attributes of an open fork's file, and close the
+ *        file's windows a data fork's change reaches
  *
- * The file's node ID finds it under names another session's rename gave it;
- * without one, only the name its record holds is forgotten.
+ * The node ID finds the file under another session's names; without one, only
+ * its record's name is forgotten and every window closes.
  *
  * @param[in,out] volume  volume of the fork
  * @param[in]     fp      the open fork
+ * @param[in]     at      the change's first byte
+ * @param[in]     len     its bytes, or 0 for bytes not known, which close
+ *                        every window of the file
  */
 void ll_fork_changed(struct afp_volume *volume,
-                     const struct afp_file_info *fp)
+                     const struct afp_file_info *fp, uint64_t at, uint64_t len)
 {
     struct ml_target t;
     unsigned int cnid = fork_names(volume, fp, &t);
     dir_cache_invalidate(volume, t.did, t.name, cnid);
+
+    if (fp->resource == AFP_META_NONE) {
+        ahead_changed(volume->server, cnid, at, len,
+                      __atomic_load_n(&fp->size, __ATOMIC_RELAXED));
+    }
 }
 
 /*!
  * @brief Set an open fork's length with FPSetForkParms
  *
+ * The file's held bytes land first, as the new length cuts them.
+ *
  * @param[in] volume  volume of the fork
  * @param[in] fp      the open fork
  * @param[in] size    the new length
- * @returns 0, or a positive errno: EFBIG for an AFP 2 length past
- *          AFP_MAX_AFP2_FILESIZE, EROFS for a read-only filesystem, EIO for
- *          an unexpected answer or a request without one, or the server's
- *          EACCES, EBUSY or ENOSPC
+ * @returns 0, or a positive errno: EFBIG past AFP_MAX_AFP2_FILESIZE on AFP 2,
+ *          EROFS, EIO, or the server's EACCES, EBUSY or ENOSPC
  */
 int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
                     uint64_t size)
@@ -208,11 +220,15 @@ int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
         return EFBIG;
     }
 
+    if (!resource && behind_drain_file(volume, fp) != 0) {
+        return EIO;
+    }
+
     bitmap = fork_length_bit(volume, resource);
     ret = afp_setforkparms(volume, fork_number(volume, fp),
                            (unsigned short) bitmap, size);
     /* Forget whatever the answer, as afpd may refuse after cutting the fork. */
-    ll_fork_changed(volume, fp);
+    ll_fork_changed(volume, fp, 0, 0);
 
     switch (ret) {
     case kFPNoErr:
@@ -351,6 +367,33 @@ int ll_answer_errno(int rc)
 }
 
 /*!
+ * @brief Map the answer of an FPWrite or FPWriteExt to an errno
+ *
+ * @param[in] rc  the answer, or the request's failure
+ * @returns 0 for kFPNoErr, or a positive errno: EACCES, ENOSPC, EBUSY, or EIO
+ *          for another answer or a request without one
+ */
+int ll_write_errno(int rc)
+{
+    switch (rc) {
+    case kFPNoErr:
+        return 0;
+
+    case kFPAccessDenied:
+        return EACCES;
+
+    case kFPDiskFull:
+        return ENOSPC;
+
+    case kFPLockErr:
+        return EBUSY;
+
+    default:
+        return EIO;
+    }
+}
+
+/*!
  * @brief Make the calling thread's opens for writing deny other writers
  *
  * afpsld's command threads take their client's mode, as the volumes of a
@@ -480,15 +523,17 @@ int ll_open(struct afp_volume * volume,
     fp->sync = (flags & O_SYNC) != 0;
     fp->writable = (aflags & AFP_OPENFORK_ALLOWWRITE) ? 1 : 0;
     fp->fork_access = aflags;
-    fp->dirty = 0;
+    __atomic_store_n(&fp->dirty, 0, __ATOMIC_RELAXED);
 
-    /* The open reports the node ID a server copy checks the name against,
-     * and the data fork's length, which the stale check below compares. */
+    /* The open reports the node ID a server copy checks and the rings key by,
+     * and the length the stale check compares, with its date for a stamp. */
     if (!resource && afp_server_reports_fork_length(volume->server)) {
-        bitmap = kFPExtDataForkLenBit;
+        bitmap = kFPExtDataForkLenBit
+                 | (volume->readahead > 0 ? kFPModDateBit : 0);
     }
 
-    if (!resource && afp_server_copies_files(volume->server)) {
+    if (!resource && (afp_server_copies_files(volume->server)
+                      || volume->readahead > 0 || volume->writebehind > 0)) {
         bitmap |= kFPNodeIDBit;
     }
 
@@ -507,6 +552,7 @@ int ll_open(struct afp_volume * volume,
             nanosleep(&retry, NULL);
         }
 
+        afpc_point(AFPC_POINT_OPEN_LOCK, volume);
         pthread_rwlock_rdlock(&volume->open_lock);
         dsi_ret = afp_openfork(volume, resource ? 1 : 0, fp->did, aflags,
                                bitmap, fp->basename, fp);
@@ -542,6 +588,14 @@ int ll_open(struct afp_volume * volume,
         goto error;
     }
 
+    if (fp->stamped) {
+        uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
+        rings_close_file(volume->server,
+                         __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED),
+                         &fp->stamp, 0, closed);
+        rings_queue_closed(volume->server, closed);
+    }
+
     /* A file this open created is empty already. */
     if ((flags & O_TRUNC) && !created) {
         ret = ll_setfork_size(volume, fp, 0);
@@ -549,14 +603,14 @@ int ll_open(struct afp_volume * volume,
         if (ret != 0) {
             /* The caller frees the record: the fork closes and the record
              * leaves the list first. */
-            close_fork(volume, fp);
+            close_fork(volume, fp, 0);
             remove_opened_fork(volume, fp);
             goto error;
         }
 
         /* A truncation changes the fork as a write does. */
-        fp->size = 0;
-        fp->dirty = 1;
+        __atomic_store_n(&fp->size, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&fp->dirty, 1, __ATOMIC_RELAXED);
     }
 
     fp->created = created != 0;
@@ -591,7 +645,7 @@ static int afp2_fork_reaches(struct afp_volume * volume,
                              struct afp_file_info * fp, uint64_t offset)
 {
     struct afp_dirent now;
-    uint64_t length = fp->size;
+    uint64_t length = __atomic_load_n(&fp->size, __ATOMIC_RELAXED);
     int ret;
 
     if (length <= offset && length < UINT32_MAX) {
@@ -636,7 +690,8 @@ int ll_read(struct afp_volume * volume,
     size_t totalsize = 0;
     int ret = 0;
     int rc;
-    unsigned int quantum = volume->server->quantum;
+    unsigned int quantum = __atomic_load_n(&volume->server->quantum,
+                                           __ATOMIC_RELAXED);
     struct afp_rx_buffer buffer;
     *eof = 0;
 
@@ -1210,7 +1265,8 @@ int ll_write(struct afp_volume * volume,
     int ret, err = 0;
     uint64_t sizetowrite;
     uint64_t last_end = 0;
-    unsigned int max_packet_size = volume->server->quantum;
+    unsigned int max_packet_size = __atomic_load_n(&volume->server->quantum,
+                                                   __ATOMIC_RELAXED);
     off_t o = 0;
     int locked = 0;
     *totalwritten = 0;
@@ -1285,24 +1341,9 @@ int ll_write(struct afp_volume * volume,
                                (char *) data + o, &reply_offset);
         }
 
-        switch (ret) {
-        case kFPNoErr:
-            break;
+        err = ll_write_errno(ret);
 
-        case kFPAccessDenied:
-            err = EACCES;
-            goto error;
-
-        case kFPDiskFull:
-            err = ENOSPC;
-            goto error;
-
-        case kFPLockErr:
-            err = EBUSY;
-            goto error;
-
-        default:
-            err = EIO;
+        if (err) {
             goto error;
         }
 
@@ -1332,7 +1373,7 @@ int ll_write(struct afp_volume * volume,
 
         *totalwritten += written;
         o += written;
-        fp->dirty = 1;
+        __atomic_store_n(&fp->dirty, 1, __ATOMIC_RELAXED);
     }
 
     if (ll_handle_unlocking(volume, fp, offset, size)) {
@@ -1342,12 +1383,13 @@ int ll_write(struct afp_volume * volume,
 
     /* An append ends where the server's last reply says. */
     if (append && *totalwritten > 0) {
-        fp->size = last_end;
-    } else if ((uint64_t) offset + *totalwritten > fp->size) {
-        fp->size = (uint64_t) offset + *totalwritten;
+        __atomic_store_n(&fp->size, last_end, __ATOMIC_RELAXED);
+    } else {
+        afp_raise(&fp->size, (uint64_t) offset + *totalwritten);
     }
 
-    ll_fork_changed(volume, fp);
+    ll_fork_changed(volume, fp, append ? last_end - *totalwritten
+                    : (uint64_t) offset, *totalwritten);
     return 0;
 error:
 
@@ -1355,8 +1397,8 @@ error:
      * none. */
     if (locked) {
         ll_handle_unlocking(volume, fp, offset, size);
-        fp->dirty = 1;
-        ll_fork_changed(volume, fp);
+        __atomic_store_n(&fp->dirty, 1, __ATOMIC_RELAXED);
+        ll_fork_changed(volume, fp, 0, 0);
     }
 
     return -err;

@@ -114,7 +114,7 @@ static int utest_open_that_finds_the_file_empties_it(void)
 
     if (rc == 0) {
         rc = ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -147,7 +147,7 @@ static int utest_open_without_write_access_creates(void)
 
     if (rc == 0) {
         rc = ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -2225,7 +2225,7 @@ static int utest_read_only_refusals_give_erofs(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -2302,7 +2302,7 @@ static int utest_length_change_on_a_suspended_session_fails(void)
     }
 
     fake.server->connect_state = SERVER_STATE_DISCONNECTED;
-    afp_server_set_suspended(fake.server, 1);
+    afpc_dsi_store_suspended(fake.server);
     memset(&fork, 0, sizeof(fork));
     fork.forkid = 1;
     rc = ll_setfork_size(&fake.volume, &fork, 100);
@@ -2340,7 +2340,7 @@ static int utest_time_set_sends_one_request(void)
         ret = 3;
     } else {
         fake.server->connect_state = SERVER_STATE_DISCONNECTED;
-        afp_server_set_suspended(fake.server, 1);
+        afpc_dsi_store_suspended(fake.server);
 
         if (ml_utime(&fake.volume, "/file", &times) != -EIO) {
             ret = 4;
@@ -2778,7 +2778,7 @@ static int utest_afp2_open_of_a_directory_fails_with_eisdir(void)
 
     if (rc == 0) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3018,7 +3018,7 @@ static int utest_comment_of_a_file_without_one_is_empty(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3270,7 +3270,7 @@ static int utest_server_icon_opens_read_only(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3312,7 +3312,7 @@ static int utest_comment_reads_at_an_offset(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3351,7 +3351,7 @@ static int utest_comment_read_of_a_gone_file_fails(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3454,7 +3454,7 @@ static int utest_comment_path_changes_reach_the_server(int trunc_open)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3525,7 +3525,7 @@ static int utest_pseudo_file_name_takes_the_volume_encoding(void)
 
     if (fp) {
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);
@@ -3640,7 +3640,7 @@ static int utest_open_answered_param_error_fails_with_eio(void)
 static int utest_forkless_close_unlists_it(int resource)
 {
     struct afp_fake_server fake;
-    struct afp_file_info fork;
+    struct afp_file_info *fork;
     int listed;
     memset(&fake, 0, sizeof(fake));
 
@@ -3648,11 +3648,16 @@ static int utest_forkless_close_unlists_it(int resource)
         return 1;
     }
 
-    memset(&fork, 0, sizeof(fork));
-    fork.resource = resource ? AFP_META_RESOURCE : 0;
-    add_opened_fork(&fake.volume, &fork);
-    ml_close(&fake.volume, &fork);
+    if ((fork = fork_record_new()) == NULL) {
+        afp_fake_server_stop(&fake);
+        return 3;
+    }
+
+    fork->resource = resource ? AFP_META_RESOURCE : 0;
+    add_opened_fork(&fake.volume, fork);
+    ml_close(&fake.volume, fork);
     listed = fake.volume.open_forks != NULL;
+    fork_record_put(fork);
     afp_fake_server_stop(&fake);
     return listed ? 2 : 0;
 }

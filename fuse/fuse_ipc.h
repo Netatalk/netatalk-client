@@ -38,6 +38,8 @@
 /* FUSE manager daemon result codes. */
 #define AFPFSD_IPC_RESULT_OK 0
 #define AFPFSD_IPC_RESULT_ERROR 1
+/* Unmounted, with written bytes the server did not acknowledge */
+#define AFPFSD_IPC_RESULT_UNMOUNTED_LOST 2
 
 struct afpfsd_ipc_resume_request {
     char mountpoint[AFPFSD_IPC_MOUNTPOINT_LEN];
@@ -49,7 +51,36 @@ struct afpfsd_ipc_suspend_request {
 
 struct afpfsd_ipc_unmount_request {
     char mountpoint[AFPFSD_IPC_MOUNTPOINT_LEN];
+    /* 1 for a foreground stop's, which waits out a start or a suspend */
+    unsigned char unrefusable;
 };
+
+/* The volume options' bits below the counts carry VOLUME_EXTRA_FLAGS_*, the
+ * top bits the counts, each as its count plus one, 0 for one not given */
+#define AFPFSD_IPC_COUNTS_SHIFT 10
+#define AFPFSD_IPC_FLAGS_MASK ((1U << AFPFSD_IPC_COUNTS_SHIFT) - 1)
+
+/* The mount options that take a count, in afpfsd_ipc_counts[]' order */
+enum {
+    AFPFSD_IPC_READAHEAD,
+    AFPFSD_IPC_WRITEBEHIND,
+    AFPFSD_IPC_PREFETCH,
+    AFPFSD_IPC_COUNTS
+};
+
+/* A count's option: its name and unit, its bits, its bounds, and the count
+ * of a mount without it */
+struct afpfsd_ipc_count {
+    const char *name;
+    const char *unit;
+    unsigned int shift;
+    unsigned int mask;
+    unsigned int least;
+    unsigned int most;
+    unsigned int by_default;
+};
+
+extern const struct afpfsd_ipc_count afpfsd_ipc_counts[AFPFSD_IPC_COUNTS];
 
 struct afpfsd_ipc_mount_request {
     /* This is a raw process-to-process message.  url.path is always NULL on
@@ -92,5 +123,9 @@ int afpfsd_ipc_peer_uid(int fd, uid_t *uid);
     (memchr((field), '\0', sizeof(field)) != NULL)
 
 int afpfsd_ipc_command_valid(const char *command);
+
+void afpfsd_ipc_set_count(unsigned int *options, unsigned int option,
+                          unsigned int count);
+unsigned int afpfsd_ipc_count(unsigned int options, unsigned int option);
 
 #endif

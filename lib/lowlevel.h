@@ -4,7 +4,7 @@
  *
  * The low level's interface (ll_*).
  * Lanes: data, metadata, directory.
- * Northbound: the mid level and the directory cache.
+ * Northbound: the mid level, the directory cache and the writes behind.
  */
 
 #ifndef __LOWLEVEL_H_
@@ -24,7 +24,8 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
 int ll_setfork_size(struct afp_volume * volume, struct afp_file_info *fp,
                     uint64_t size);
 void ll_fork_changed(struct afp_volume *volume,
-                     const struct afp_file_info *fp);
+                     const struct afp_file_info *fp, uint64_t at,
+                     uint64_t len);
 
 int ll_read(struct afp_volume * volume,
             char *buf, size_t size, off_t offset,
@@ -48,6 +49,8 @@ int ll_createfile(struct afp_volume * volume, unsigned int did,
 int ll_openfork_errno(int rc);
 
 int ll_answer_errno(int rc);
+
+int ll_write_errno(int rc);
 
 void ll_set_thread_deny_write(int deny);
 unsigned char ll_write_access(const struct afp_volume * volume);

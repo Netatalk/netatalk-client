@@ -11,9 +11,9 @@
 
 /*!
  * @file
- * @brief String, path and log level helpers
+ * @brief String, path and log level helpers, and the test points' pointer
  *
- * String, path and log level helpers, outside libafpclient's layers.
+ * Helpers outside the library's layers; the test points' pointer and setter.
  * Lane: shared.
  * Northbound: every layer and the front ends.
  * Southbound: none.
@@ -459,4 +459,18 @@ int loglevel_to_rank(int loglevel)
     default:
         return 4; /* Treat unknown as error-level to avoid dropping */
     }
+}
+
+afpc_point_fn afpc_test_point;
+
+/*!
+ * @brief Set the unit tests' point function
+ *
+ * A unit program sets it once, before its first thread.
+ *
+ * @param[in] fn  the function, or NULL
+ */
+void afpc_set_test_point(afpc_point_fn fn)
+{
+    afpc_test_point = fn;
 }

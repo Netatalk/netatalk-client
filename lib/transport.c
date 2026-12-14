@@ -293,7 +293,9 @@ int afpc_transport_socket(const struct afpc_transport *transport)
 unsigned int afpc_transport_tx_quantum(
     const struct afpc_transport *transport)
 {
-    return transport && transport->server ? transport->server->quantum : 0;
+    return transport && transport->server
+           ? __atomic_load_n(&transport->server->quantum, __ATOMIC_RELAXED)
+           : 0;
 }
 
 /*!
@@ -305,7 +307,9 @@ unsigned int afpc_transport_tx_quantum(
 unsigned int afpc_transport_rx_quantum(
     const struct afpc_transport *transport)
 {
-    return transport && transport->server ? transport->server->quantum : 0;
+    return transport && transport->server
+           ? __atomic_load_n(&transport->server->quantum, __ATOMIC_RELAXED)
+           : 0;
 }
 
 unsigned int afpc_transport_attention_quantum(
@@ -488,12 +492,13 @@ int afpc_transport_raw_command(struct afpc_transport *transport,
     out.wait = raw_slot_wait(timeout);
 
     if (subcommand == afpRead || subcommand == afpReadExt) {
+        unsigned int quantum = __atomic_load_n(&transport->server->quantum,
+                                               __ATOMIC_RELAXED);
         requested = raw_read_size(payload, payload_len, subcommand);
         read_capacity = requested;
 
-        if (transport->server->quantum
-                && read_capacity > transport->server->quantum) {
-            read_capacity = transport->server->quantum;
+        if (quantum && read_capacity > quantum) {
+            read_capacity = quantum;
         }
 
         if (read_capacity < reply_capacity) {

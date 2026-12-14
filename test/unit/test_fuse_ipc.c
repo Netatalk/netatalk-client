@@ -9,8 +9,8 @@
 
 /*!
  * @file
- * @brief Unit tests of the check of a mount daemon's whole commands, and of
- *        the user a daemon socket's listener runs as
+ * @brief Unit tests of the check of a mount daemon's whole commands, of a
+ *        mount's counts, and of the user a daemon socket's listener runs as
  */
 
 #include <sys/socket.h>
@@ -223,6 +223,50 @@ static int utest_mount_point_commands_must_end(void)
 }
 
 /*!
+ * @brief A mount's count given as 0 is 0, and one not given or out of its
+ *        bounds is its default
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_count_of_0_turns_it_off(void)
+{
+    unsigned int options = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+    int ret = 0;
+
+    if (afpfsd_ipc_count(options, AFPFSD_IPC_READAHEAD) != AFP_READAHEAD_DEFAULT
+            || afpfsd_ipc_count(options, AFPFSD_IPC_WRITEBEHIND)
+            != AFP_WRITEBEHIND_DEFAULT
+            || afpfsd_ipc_count(options, AFPFSD_IPC_PREFETCH)
+            != AFP_PREFETCH_DEFAULT) {
+        ret = 1;
+    } else {
+        afpfsd_ipc_set_count(&options, AFPFSD_IPC_READAHEAD, 9);
+        afpfsd_ipc_set_count(&options, AFPFSD_IPC_READAHEAD, 0);
+        afpfsd_ipc_set_count(&options, AFPFSD_IPC_WRITEBEHIND, 0);
+        afpfsd_ipc_set_count(&options, AFPFSD_IPC_PREFETCH, AFP_PREFETCH_MAX);
+
+        if (afpfsd_ipc_count(options, AFPFSD_IPC_READAHEAD) != 0
+                || afpfsd_ipc_count(options, AFPFSD_IPC_WRITEBEHIND) != 0) {
+            ret = 2;
+        } else if (afpfsd_ipc_count(options, AFPFSD_IPC_PREFETCH)
+                   != AFP_PREFETCH_MAX
+                   || !(options & VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE)) {
+            ret = 3;
+        } else {
+            afpfsd_ipc_set_count(&options, AFPFSD_IPC_PREFETCH, 0);
+            afpfsd_ipc_set_count(&options, AFPFSD_IPC_WRITEBEHIND,
+                                 AFP_WRITEBEHIND_MAX + 1);
+            ret = afpfsd_ipc_count(options, AFPFSD_IPC_PREFETCH)
+                  != AFP_PREFETCH_DEFAULT
+                  || afpfsd_ipc_count(options, AFPFSD_IPC_WRITEBEHIND)
+                  != AFP_WRITEBEHIND_DEFAULT ? 4 : 0;
+        }
+    }
+
+    return ret;
+}
+
+/*!
  * @brief A connection tells the user its socket's listener runs as
  *
  * @returns 0, or the number of the step that failed
@@ -381,6 +425,9 @@ int main(int argc, char **argv)
     TEST_int(utest_mount_point_commands_must_end(), 0,
              "an unmount, suspend or resume whose mount point fills its "
              "field is refused");
+    TEST_int(utest_a_count_of_0_turns_it_off(), 0,
+             "a mount count given as 0 is 0, and one not given or out of "
+             "bounds its default");
     TEST_int(utest_peer_is_the_listeners_user(), 0,
              "a connection tells the user its socket's listener runs as");
     nobody = getpwnam("nobody");

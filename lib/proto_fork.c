@@ -98,11 +98,12 @@ int afp_setforkparms(struct afp_volume * volume,
  * @param[in] server   server of the fork's session
  * @param[in] command  FPCloseFork, FPFlushFork, or FPSyncFork
  * @param[in] forkid   the open fork
- * @returns the server's AFP result, or afpc_dsi_send()'s error when the
- *          request fails
+ * @param[in] flags    the send's DSI_SEND_* flags
+ * @returns the server's AFP result, or the send's failure: AFP_NEVER_LEFT or
+ *          -EINVAL, or -EIO or ETIMEDOUT once sent
  */
 static int afp_fork_command(struct afp_server *server, unsigned char command,
-                            unsigned short forkid)
+                            unsigned short forkid, unsigned char flags)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -111,13 +112,22 @@ static int afp_fork_command(struct afp_server *server, unsigned char command,
         uint16_t forkid;
     }  __attribute__((__packed__)) request_packet;
     struct dsi_header hdr;
+    struct dsi_call call;
+    const struct dsi_outgoing out = {
+        .head = (char *) &request_packet,
+        .head_len = sizeof(request_packet),
+        .command = command,
+        .wait = afpc_dsi_command_wait(command),
+        .flags = flags,
+    };
+    int rc;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request_packet.dsi_header, &hdr, sizeof(struct dsi_header));
     request_packet.command = command;
     request_packet.pad = 0;
     request_packet.forkid = htons(forkid);
-    return afpc_dsi_send(server, (char *) &request_packet,
-                         sizeof(request_packet), command, NULL);
+    rc = afpc_dsi_call_send(server, &call, &out);
+    return rc != 0 ? rc : afpc_dsi_call_wait(server, &call);
 }
 
 /*!
@@ -125,12 +135,14 @@ static int afp_fork_command(struct afp_server *server, unsigned char command,
  *
  * @param[in] server  server of the fork's session
  * @param[in] forkid  the open fork
- * @returns the server's AFP result, or afpc_dsi_send()'s error when the
- *          request fails
+ * @param[in] flags   the send's DSI_SEND_* flags
+ * @returns the server's AFP result, or the send's error when the request
+ *          fails
  */
-int afp_closefork(struct afp_server *server, unsigned short forkid)
+int afp_closefork(struct afp_server *server, unsigned short forkid,
+                  unsigned char flags)
 {
-    return afp_fork_command(server, afpCloseFork, forkid);
+    return afp_fork_command(server, afpCloseFork, forkid, flags);
 }
 
 
@@ -142,12 +154,14 @@ int afp_closefork(struct afp_server *server, unsigned short forkid)
  *
  * @param[in] volume  volume of the fork
  * @param[in] forkid  the open fork
- * @returns the server's AFP result, or afpc_dsi_send()'s error when the
- *          request fails
+ * @param[in] flags   the send's DSI_SEND_* flags
+ * @returns the server's AFP result, or the send's error when the request
+ *          fails
  */
-int afp_flushfork(struct afp_volume * volume, unsigned short forkid)
+int afp_flushfork(struct afp_volume *volume, unsigned short forkid,
+                  unsigned char flags)
 {
-    return afp_fork_command(volume->server, afpFlushFork, forkid);
+    return afp_fork_command(volume->server, afpFlushFork, forkid, flags);
 }
 
 /*!
@@ -158,12 +172,14 @@ int afp_flushfork(struct afp_volume * volume, unsigned short forkid)
  *
  * @param[in] volume  volume of the fork
  * @param[in] forkid  the open fork
- * @returns the server's AFP result, or afpc_dsi_send()'s error when the
- *          request fails
+ * @param[in] flags   the send's DSI_SEND_* flags
+ * @returns the server's AFP result, or the send's error when the request
+ *          fails
  */
-int afp_syncfork(struct afp_volume * volume, unsigned short forkid)
+int afp_syncfork(struct afp_volume *volume, unsigned short forkid,
+                 unsigned char flags)
 {
-    return afp_fork_command(volume->server, afpSyncFork, forkid);
+    return afp_fork_command(volume->server, afpSyncFork, forkid, flags);
 }
 
 /*!
@@ -202,19 +218,29 @@ int afp_openfork_reply(struct afp_server *server,
             return -1;
         }
 
-        fp->forkid = ntohs(reply.forkid);
-        fp->session = afp_server_session_generation(server);
+        /* A server copy reopens a listed record, which other threads read. */
+        __atomic_store_n(&fp->forkid, ntohs(reply.forkid), __ATOMIC_RELAXED);
+        __atomic_store_n(&fp->session, afp_server_session_generation(server),
+                         __ATOMIC_RELAXED);
         bitmap = ntohs(reply.bitmap);
 
         if (bitmap && parse_reply_block(server, buf + sizeof(reply),
                                         size - sizeof(reply), 0, bitmap, 0,
                                         &params, NULL, 0) == 0) {
             if (bitmap & kFPNodeIDBit) {
-                fp->cnid = params.cnid;
+                __atomic_store_n(&fp->cnid, params.cnid, __ATOMIC_RELAXED);
             }
 
             if (bitmap & kFPExtDataForkLenBit) {
-                fp->size = params.size;
+                __atomic_store_n(&fp->size, params.size, __ATOMIC_RELAXED);
+            }
+
+            /* Only an open before its record is listed asks the date. */
+            if ((params.valid & (kFPModDateBit | kFPExtDataForkLenBit))
+                    == (kFPModDateBit | kFPExtDataForkLenBit)) {
+                fp->stamp.mod_ns = params.mod_ns;
+                fp->stamp.size = params.size;
+                fp->stamped = 1;
             }
         }
     }

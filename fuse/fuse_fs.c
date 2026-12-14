@@ -18,7 +18,7 @@
  * Part of afpfsd, the FUSE front end: the file operations.
  * Lanes: data, metadata, directory.
  * Northbound: the kernel's FUSE requests, through libfuse.
- * Southbound: libafpclient's mid level.
+ * Southbound: libafpclient's mid level, session layer and fork list.
  */
 
 #define HAVE_ARCH_STRUCT_FLOCK
@@ -54,6 +54,7 @@
 #include "lib/afp_protocol.h"
 #include "lib/codepage.h"
 #include "lib/compat.h"
+#include "lib/forklist.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "lib/xattr.h"
@@ -715,6 +716,22 @@ static int fuse_mknod(const char *path, mode_t mode _U_, dev_t dev _U_)
 }
 
 /*!
+ * @brief Tell the kernel whether close(2) of a handle sends FLUSH
+ *
+ * Only a handle that may write behind has a failure for close(2) to return.
+ *
+ * @param[in,out] fi  the kernel's file info of the open
+ * @param[in]     fp  the handle
+ */
+static void flush_at_close(struct fuse_file_info *fi _U_,
+                           const struct afp_file_info *fp _U_)
+{
+#ifdef HAVE_FUSE_NOFLUSH
+    fi->noflush = !fp->writes_behind;
+#endif
+}
+
+/*!
  * @brief Create and open a file for open(2) with O_CREAT
  *
  * A refused open removes the file this create made, but for an unanswered
@@ -775,9 +792,11 @@ static int fuse_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 
     fi->fh = (unsigned long) fp;
     fp->created = created;
+    flush_at_close(fi, fp);
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache create \"%s\" flags=0x%x fh=%" PRIu64
-                   " forkid=%d", path, fi->flags, fi->fh, fp->forkid);
+                   " forkid=%d", path, fi->flags, fi->fh,
+                   __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED));
     return 0;
 }
 
@@ -787,8 +806,7 @@ static int fuse_create(const char *path, mode_t mode, struct fuse_file_info *fi)
  * @param[in] path      UTF-8 path of the file, for the log
  * @param[in] datasync  unused: fdatasync(2) flushes the same way
  * @param[in] fi        the kernel's file info with the handle
- * @returns 0, -EACCES when the server denies access, -EIO for any other
- *          failure, or -EBADF without a handle
+ * @returns ml_fsync()'s answer, or -EBADF without a handle
  */
 static int fuse_fsync(const char *path, int datasync _U_,
                       struct fuse_file_info *fi)
@@ -797,14 +815,29 @@ static int fuse_fsync(const char *path, int datasync _U_,
     struct afp_volume * volume = fuse_get_context()->private_data;
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache fsync \"%s\" forkid=%d writable=%u resource=%u",
-                   path, fp ? fp->forkid : -1, fp ? fp->writable : 0,
-                   fp ? fp->resource : 0);
+                   path, fp ? __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED)
+                   : -1, fp ? fp->writable : 0, fp ? fp->resource : 0);
 
     if (!fp) {
         return -EBADF;
     }
 
     return ml_fsync(volume, fp);
+}
+
+/*!
+ * @brief Send what a handle holds and wait for its writes, for close(2)
+ *
+ * @param[in] path  UTF-8 path of the file, for the log
+ * @param[in] fi    the kernel's file info with the handle
+ * @returns 0, the fork's failure as a negative errno, or -EIO where bytes stay
+ *          held
+ */
+static int fuse_flush(const char *path, struct fuse_file_info *fi)
+{
+    struct afp_file_info *fp = (struct afp_file_info *) fi->fh;
+    log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** flush \"%s\"", path);
+    return fp ? ml_flush(fp) : 0;
 }
 
 /*!
@@ -821,10 +854,10 @@ static int fuse_release(const char *path, struct fuse_file_info * fi)
     struct afp_volume * volume = fuse_get_context()->private_data;
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache release \"%s\" forkid=%d writable=%u resource=%u",
-                   path, fp ? fp->forkid : -1, fp ? fp->writable : 0,
-                   fp ? fp->resource : 0);
+                   path, fp ? __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED)
+                   : -1, fp ? fp->writable : 0, fp ? fp->resource : 0);
     ret = ml_close(volume, fp);
-    free((void *) fi->fh);
+    fork_record_put(fp);
     fi->fh = 0;
     return ret;
 }
@@ -847,6 +880,7 @@ static int fuse_open(const char *path, struct fuse_file_info *fi)
 
     if (ret == 0) {
         fi->fh = (unsigned long) fp;
+        flush_at_close(fi, fp);
 #ifdef HAVE_FUSE_INVALIDATE_PATH
 
         /* The kernel keeps the attributes the lookup before the open read
@@ -859,8 +893,9 @@ static int fuse_open(const char *path, struct fuse_file_info *fi)
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
                        "*** cache open \"%s\" flags=0x%x fh=%" PRIu64
                        " forkid=%d writable=%u resource=%u",
-                       path, flags, fi->fh, fp->forkid, fp->writable,
-                       fp->resource);
+                       path, flags, fi->fh,
+                       __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED),
+                       fp->writable, fp->resource);
     }
 
     return ret;
@@ -1228,7 +1263,7 @@ static int fuse_truncate(const char *path, off_t offset,
     if (fi && fi->fh) {
         struct afp_file_info *fp = (struct afp_file_info *) fi->fh;
         log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** truncate using open forkid %d",
-                       fp->forkid);
+                       __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED));
         ret = ml_ftruncate(volume, fp, offset);
     } else if (fi) {
         /* fi is provided but fh is not set yet (create in progress).
@@ -1425,48 +1460,35 @@ static int fuse_utime(const char *path, struct utimbuf *timebuf)
  * It never joins the FUSE thread: on Linux it runs on that thread, and on
  * FreeBSD and macFUSE on a worker that the FUSE thread joins.
  *
- * @param[in] ignore  unused
+ * @param[in] private_data  the volume, which afp_init() gave FUSE
  */
-static void afp_destroy(void *ignore _U_)
+void afp_destroy(void *private_data)
 {
-    struct afp_volume *volume = fuse_get_context()->private_data;
+    struct afp_volume *volume = private_data;
     unsigned char mounted;
 
     if (!volume || !volume->server) {
         return;
     }
 
-    pthread_mutex_lock(&volume->startup_mutex);
-    mounted = __atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE);
-
-    if (mounted == AFP_VOLUME_UNMOUNTED) {
-        pthread_mutex_unlock(&volume->startup_mutex);
-        log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "Volume %s already unmounted", volume->volume_name_printable);
-        return;
-    }
-
-    volume->priv = NULL;
-
-    /* The unmount under way stops FUSE itself, and a second unmount from
-     * here would nest in it. */
-    if (mounted == AFP_VOLUME_UNMOUNTING) {
-        volume->destroyed_while_unmounting = 1;
-        pthread_mutex_unlock(&volume->startup_mutex);
-        log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                       "Volume %s is already unmounting - skipping destroy callback",
-                       volume->volume_name_printable);
-        return;
-    }
-
-    pthread_mutex_unlock(&volume->startup_mutex);
-    /* afp_destroy() is being called for an externally-initiated unmount
-     * (e.g., via umount command). The kernel has unmounted the filesystem,
-     * so we need to do AFP-side cleanup only. */
-    log_for_client(NULL, AFPFSD, LOG_DEBUG,
-                   "FUSE destroy callback - external unmount of %s",
+    log_for_client(NULL, AFPFSD, LOG_DEBUG, "FUSE destroy callback for %s",
                    volume->volume_name_printable);
-    afp_unmount_volume(volume);
+
+    /* The unmount under way reads the handle and the gate in one hold, or the
+     * gate after a refusal's restore; one restored already is swapped again. */
+    do {
+        pthread_mutex_lock(&volume->startup_mutex);
+        volume->priv = NULL;
+        afpc_point(AFPC_POINT_DESTROY_CLEARED, volume);
+        mounted = __atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE);
+
+        if (mounted == AFP_VOLUME_UNMOUNTING) {
+            volume->destroyed_while_unmounting = 1;
+        }
+
+        pthread_mutex_unlock(&volume->startup_mutex);
+    } while (mounted == AFP_VOLUME_MOUNTED
+             && afp_unmount_volume(volume, 0) == AFP_UNMOUNT_UNDER_WAY);
 }
 
 /*!
@@ -1890,8 +1912,8 @@ static void mount_started(struct afp_volume *vol, void *handle)
     pthread_mutex_lock(&vol->startup_mutex);
     vol->priv = handle;
     vol->destroyed_while_unmounting = 0;
-    vol->starting = 0;
-    pthread_cond_signal(&vol->startup_condition_cond);
+    vol->unmount_owed = 0;
+    afp_volume_start_ended(vol);
     pthread_mutex_unlock(&vol->startup_mutex);
 }
 
@@ -1910,13 +1932,14 @@ static void *afp_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     struct afp_volume * vol = fuse_get_context()->private_data;
     struct fuse_context *ctx = fuse_get_context();
+    unsigned int quantum = __atomic_load_n(&vol->server->quantum,
+                                           __ATOMIC_RELAXED);
 
     /* Keep each FUSE write within the server's negotiated DSI request
      * quantum.  This gives FUSE 3 a useful large-write size while avoiding
      * an avoidable split and extra AFP write round trip in ll_write(). */
-    if (conn && vol->server->quantum
-            && conn->max_write > vol->server->quantum) {
-        conn->max_write = vol->server->quantum;
+    if (conn && quantum && conn->max_write > quantum) {
+        conn->max_write = quantum;
     }
 
 #ifdef __APPLE__
@@ -2044,6 +2067,7 @@ static struct fuse_operations afp_oper = {
     .copy_file_range = fuse_copy_file_range,
 #endif
     .fsync      = fuse_fsync,
+    .flush      = fuse_flush,
     .release    = fuse_release,
     .getxattr   = fuse_getxattr,
     .setxattr   = fuse_setxattr,
@@ -2095,6 +2119,14 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
     }
 
 #endif
+
+    /* libfuse answers a FLUSH with no callback ENOSYS, and the kernel sends
+     * none after it; a reconnect can clear the server's read-only bit. */
+    if (volume->writebehind == 0
+            || (volume->extra_flags & VOLUME_EXTRA_FLAGS_READONLY)) {
+        oper.flush = NULL;
+    }
+
     fuse_capture_stderr_start();
     ret = fuse_main(argc, argv, &oper, (void *) volume);
     return ret;

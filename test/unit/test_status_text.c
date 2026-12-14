@@ -27,10 +27,28 @@
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
 #include "lib/dsi.h"
+#include "lib/midlevel.h"
 #include "ring_helpers.h"
 #include "tap.h"
 
 static struct afp_versions afp34 = { "AFP3.4", 34 };
+
+/* The deferred sender's makes' answer, set on the making thread */
+static int sender_failure;
+
+/*!
+ * @brief The program's test points: a deferred sender's make answers the
+ *        case's failure
+ *
+ * @param[in] point   the point reached
+ * @param[in] object  unused
+ * @returns the failure at the make, else 0
+ */
+static int test_points(enum afpc_point point, void *object)
+{
+    (void) object;
+    return point == AFPC_POINT_SENDER_MAKE ? sender_failure : 0;
+}
 
 /*!
  * @brief Swallow a log line of the library
@@ -505,15 +523,18 @@ static int utest_request_lines_skip_the_freed_requests(void)
     if (sent < 3) {
         ret = 2;
     } else {
-        await_held_loop(&held);
+        if (await_held_loop(&held) != 0) {
+            ret = 3;
+        }
+
         loop_disconnect(fake.server);
         snprintf(lines, sizeof(lines),
                  "in queue: 3\n         request %u, %s\n"
                  "    waited for a place: 0\n",
                  id, afp_get_command_name(afpGetVolParms));
 
-        if (!status_holds(fake.server, lines)) {
-            ret = 3;
+        if (ret == 0 && !status_holds(fake.server, lines)) {
+            ret = 4;
         }
     }
 
@@ -523,7 +544,7 @@ static int utest_request_lines_skip_the_freed_requests(void)
         const int result = afpc_dsi_call_wait(fake.server, &calls[i]);
 
         if (ret == 0 && result != (i == 0 ? 0 : -EIO)) {
-            ret = 4;
+            ret = 5;
         }
     }
 
@@ -531,6 +552,192 @@ static int utest_request_lines_skip_the_freed_requests(void)
     afp_fake_server_stop(&fake);
     pthread_cond_destroy(&held.cond);
     pthread_mutex_destroy(&held.lock);
+    return ret;
+}
+
+/* The requests a case puts out, more than the status names */
+#define REQUESTS_OUT 20U
+
+/*!
+ * @brief With 20 requests out the request lines name the first 16 and count
+ *        the other 4
+ *
+ * The loop holds in the first reply's handler, so none is done.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_request_lines_name_16_and_count_the_rest(void)
+{
+    static char text[8192];
+    struct afp_fake_server fake;
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    struct loop_hold held;
+    struct dsi_call calls[REQUESTS_OUT];
+    int len = sizeof(text);
+    unsigned int named = 0;
+    unsigned int sent = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    memset(&held, 0, sizeof(held));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    pthread_mutex_init(&held.lock, NULL);
+    pthread_cond_init(&held.cond, NULL);
+    loopback_548(&ai, &sin);
+    fake.server->used_address = &ai;
+
+    if (ring_ask(fake.server, &calls[0], afpGetVolParms, DSI_REPLY_WAIT,
+                 hold_the_loop, &held) == 0) {
+        sent = 1;
+    }
+
+    while (sent > 0 && sent < REQUESTS_OUT
+            && ring_ask(fake.server, &calls[sent], afpGetVolParms,
+                        DSI_REPLY_WAIT, NULL, NULL) == 0) {
+        sent++;
+    }
+
+    if (sent < REQUESTS_OUT) {
+        ret = 2;
+    } else {
+        if (await_held_loop(&held) != 0
+                || afp_status_server(fake.server, text, &len) <= 0) {
+            ret = 3;
+        }
+
+        for (const char *p = text; (p = strstr(p, "         request "));
+                p++) {
+            named++;
+        }
+
+        if (ret == 0 && (named != 16
+                         || !strstr(text, "in queue: 20\n")
+                         || !strstr(text, "         and 4 more\n"
+                                    "    waited for a place: 0\n"))) {
+            ret = 4;
+        }
+    }
+
+    release_loop(&held);
+
+    for (unsigned int i = 0; i < sent; i++) {
+        if (afpc_dsi_call_wait(fake.server, &calls[i]) != 0 && ret == 0) {
+            ret = 5;
+        }
+    }
+
+    fake.server->used_address = NULL;
+    afp_fake_server_stop(&fake);
+    pthread_cond_destroy(&held.cond);
+    pthread_mutex_destroy(&held.lock);
+    return ret;
+}
+
+/*!
+ * @brief The waiters' wakes and the port's posts follow the place waits,
+ *        then each ring's entries taken and made
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_counter_lines_follow_the_place_waits(void)
+{
+    struct afp_server server;
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    server_connected(&server, &ai, &sin);
+    server.ring.place_waits = 1;
+    server.ring.place_wakes = 2;
+    server.ring.call_wakes = 3;
+    server.port.posts = 5;
+    server.port.pops = 4;
+    server.ahead_ring.taken = 6;
+    server.ahead_ring.made = 7;
+    server.behind_ring.taken = 8;
+    server.behind_ring.made = 9;
+    return status_holds(&server, "    waited for a place: 1\n"
+                                 "    woken for a place: 2\n"
+                                 "    woken for a reply: 3\n"
+                                 "    posts to the deferred sender: 5\n"
+                                 "    posts off the list: 4\n"
+                                 "    read-ahead windows: 6 taken, 7 made\n"
+                                 "    write-behind entries: 8 taken, 9 made\n"
+                                 "    transfer: ") ? 0 : 1;
+}
+
+/*!
+ * @brief Whether a session's status text holds a line of its volume
+ *
+ * @param[in,out] fake  the fake server, whose volume is listed for the text
+ * @param[in]     line  the line, its newline included
+ * @returns 1 when it does, 0 otherwise
+ */
+static int volume_status_holds(struct afp_fake_server *fake, const char *line)
+{
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    int holds;
+    loopback_548(&ai, &sin);
+    fake->server->used_address = &ai;
+    fake->server->volumes = &fake->volume;
+    fake->server->num_volumes = 1;
+    fake->volume.attached = AFP_VOLUME_ATTACHED;
+    holds = status_holds(fake->server, line);
+    fake->server->used_address = NULL;
+    fake->server->volumes = NULL;
+    fake->server->num_volumes = 0;
+    return holds;
+}
+
+/*!
+ * @brief A mount's counts show in its volume's lines, none where it has none,
+ *        and a sender that could not start says so
+ *
+ * @param[in] leg  0 for the sender made, 1 for an AFP 2 server, 2 for the
+ *                 sender's make failing
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_volume_lines_show_the_counts(int leg)
+{
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
+    struct afp_fake_server fake;
+    int counted;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->quantum = 64 * 1024;
+
+    if (leg == 1) {
+        fake.server->using_version = &afp22;
+    }
+
+    sender_failure = leg == 2 ? EAGAIN : 0;
+    ml_start_deferred_sender(&fake.volume, 16, 4, 2);
+    sender_failure = 0;
+    counted = volume_status_holds(&fake, "    readahead: 16 requests\n"
+                                         "    prefetch: files to 128 KiB\n"
+                                         "    writebehind: 4 requests\n");
+
+    if (counted != (leg == 0)) {
+        ret = 2;
+    } else if (leg > 0 && (volume_status_holds(&fake, "    readahead: ")
+                           || volume_status_holds(&fake, "    prefetch: ")
+                           || volume_status_holds(&fake, "    writebehind: "))) {
+        ret = 3;
+    } else if (volume_status_holds(&fake, "    readahead and writebehind: "
+                                   "off, the sender thread could not start\n")
+               != (leg == 2)) {
+        ret = 4;
+    }
+
+    afp_fake_server_stop(&fake);
     return ret;
 }
 
@@ -544,6 +751,7 @@ static int utest_request_lines_skip_the_freed_requests(void)
 int main(int argc, char **argv)
 {
     test_tap_init(argc, argv);
+    afpc_set_test_point(test_points);
     TEST_int(utest_text_ends_within_its_buffer(), 0,
              "the status text ends within a 96-byte buffer");
     TEST_int(utest_text_names_the_port(), 0,
@@ -567,5 +775,18 @@ int main(int argc, char **argv)
     TEST_int(utest_request_lines_skip_the_freed_requests(), 0,
              "the request lines list a reply in its pass, not the requests "
              "the end freed behind it");
+    TEST_int(utest_request_lines_name_16_and_count_the_rest(), 0,
+             "with 20 requests out the request lines name the first 16 and "
+             "count the other 4");
+    TEST_int(utest_counter_lines_follow_the_place_waits(), 0,
+             "the waiters' wakes and the port's posts follow the place "
+             "waits, then each ring's entries");
+    TEST_int(utest_volume_lines_show_the_counts(0), 0,
+             "a mount's counts show in its volume's lines");
+    TEST_int(utest_volume_lines_show_the_counts(1), 0,
+             "an AFP 2 mount, which neither reads ahead nor writes behind, "
+             "shows no count");
+    TEST_int(utest_volume_lines_show_the_counts(2), 0,
+             "a mount whose deferred sender could not start says so");
     return test_tap_finish();
 }

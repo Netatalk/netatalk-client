@@ -24,6 +24,11 @@ int afp_enumerateext2_request(struct afp_volume *volume, unsigned int dirid,
                               unsigned short reqcount,
                               unsigned long startindex, const char *pathname,
                               char *frame, size_t size);
+int afp_readext_request(struct afp_server *server, unsigned short forkid,
+                        uint64_t offset, uint64_t count, char *frame);
+int afp_writeext_request(struct afp_server *server, unsigned short forkid,
+                         unsigned char flag, uint64_t offset,
+                         uint64_t reqcount, char *frame);
 
 int parse_reply_block(struct afp_server *server, const char *buf,
                       size_t size, unsigned char isdir,
