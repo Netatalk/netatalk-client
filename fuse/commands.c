@@ -18,7 +18,7 @@
  * Part of afpfsd, the FUSE front end: a mount daemon's commands.
  * Lane: control.
  * Northbound: the command line of client.c, over a UNIX socket.
- * Southbound: libafpclient's session layer.
+ * Southbound: libafpclient's session layer and its mid level.
  */
 
 #include <stdint.h>
@@ -41,6 +41,7 @@
 #include "lib/codepage.h"
 #include "lib/compat.h"
 #include "lib/mapping.h"
+#include "lib/midlevel.h"
 #include "lib/uam_registry.h"
 #include "lib/utils.h"
 
@@ -48,6 +49,7 @@
 #include "fuse_error.h"
 #include "fuse_fs.h"
 #include "fuse_ipc.h"
+#include "manager.h"
 
 #if defined(__APPLE__)
 #define FUSE_DEVICE "/dev/macfuse0"
@@ -289,9 +291,8 @@ static int end_fuse_thread(struct start_fuse_thread_arg *arg, int result,
     pthread_mutex_lock(&volume->startup_mutex);
     arg->fuse_result = result;
     arg->fuse_errno = error;
-    volume->starting = 0;
     abandoned = arg->abandoned;
-    pthread_cond_signal(&volume->startup_condition_cond);
+    afp_volume_start_ended(volume);
     pthread_mutex_unlock(&volume->startup_mutex);
     start_fuse_thread_release(arg);
     return abandoned;
@@ -511,6 +512,7 @@ static unsigned char process_suspend(struct afpfsd_client * c)
     struct afpfsd_ipc_suspend_request req;
     struct afp_server * s;
     struct afp_volume * v = NULL;
+    int rc;
     memcpy(&req, (void *)((uintptr_t)c->incoming_string + 1), sizeof(req));
 
     if ((v = afp_volume_find_by_mountpoint_hold(req.mountpoint)) == NULL) {
@@ -520,16 +522,18 @@ static unsigned char process_suspend(struct afpfsd_client * c)
     }
 
     s = v->server;
+    rc = afp_server_suspend(s);
+    afp_server_release(s);
 
-    if (afp_server_suspend(s)) {
-        afp_server_release(s);
+    if (rc) {
         log_for_client((void *) c, AFPFSD, LOG_ERR,
-                       "Unable to suspend the connection for %s",
-                       req.mountpoint);
+                       "Unable to suspend the connection for %s%s",
+                       req.mountpoint, rc == -EIO
+                       ? ": bytes written to open files could not be sent"
+                       : "");
         return AFPFSD_IPC_RESULT_ERROR;
     }
 
-    afp_server_release(s);
     log_for_client((void *) c, AFPFSD, LOG_NOTICE,
                    "Suspended connection for %s", req.mountpoint);
     return AFPFSD_IPC_RESULT_OK;
@@ -545,7 +549,8 @@ static int afp_server_resume_loud(struct afpfsd_client * c,
     memset(mesg, 0, sizeof(mesg));
     rc = afp_server_resume(s, mesg, &l, sizeof(mesg));
 
-    if (rc > 0)
+    /* A resume that found the session up fails with no reason written. */
+    if (rc > 0 && mesg[0] != '\0')
         log_for_client((void *) c, AFPFSD, LOG_ERR,
                        "%s", mesg);
 
@@ -597,11 +602,11 @@ static unsigned char process_resume(struct afpfsd_client * c)
 }
 
 /*!
- * @brief Unmount the volume at a mount point, for afpc fs unmount
+ * @brief Unmount a mount's volume, for afpc fs unmount or a foreground stop
  *
  * @param[in] c  the client, whose command names the mount point
- * @returns AFPFSD_IPC_RESULT_OK, or AFPFSD_IPC_RESULT_ERROR when no volume is
- *          mounted there, the build cannot unmount, or the unmount fails
+ * @returns AFPFSD_IPC_RESULT_OK, AFPFSD_IPC_RESULT_UNMOUNTED_LOST, or
+ *          AFPFSD_IPC_RESULT_ERROR where the unmount did not run or failed
  */
 static unsigned char process_unmount(struct afpfsd_client * c)
 {
@@ -615,14 +620,6 @@ static unsigned char process_unmount(struct afpfsd_client * c)
     }
 
     s = v->server;
-
-    if (__atomic_load_n(&v->mounted, __ATOMIC_ACQUIRE) != AFP_VOLUME_MOUNTED) {
-        log_for_client((void *) c, AFPFSD, LOG_NOTICE,
-                       "%s was not mounted", v->mountpoint);
-        afp_server_release(s);
-        return AFPFSD_IPC_RESULT_ERROR;
-    }
-
 #if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
     char mountpoint[AFP_MOUNTPOINT_LEN];
     int starting;
@@ -635,32 +632,69 @@ static unsigned char process_unmount(struct afpfsd_client * c)
     pthread_mutex_unlock(&v->startup_mutex);
     pthread_mutex_unlock(&mount_mutex);
 
-    if (starting) {
+    if (starting && !req.unrefusable) {
         log_for_client((void *) c, AFPFSD, LOG_NOTICE,
                        "%s is still starting", v->mountpoint);
         afp_server_release(s);
         return AFPFSD_IPC_RESULT_ERROR;
     }
 
+    if (starting) {
+        afp_volume_await_start(v);
+    }
+
     /* A successful unmount removes the server owning v, which the release
      * then frees. */
     strlcpy(mountpoint, v->mountpoint, sizeof(mountpoint));
-    ret = afp_unmount_volume(v);
+    ret = afp_unmount_volume(v, !req.unrefusable);
     afp_server_release(s);
 
-    if (ret != 0) {
+    if (ret > 0) {
         log_for_client((void *) c, AFPFSD, LOG_ERR,
-                       "Unmount failed for %s; try using 'umount' or 'fusermount -u'", mountpoint);
-        return AFPFSD_IPC_RESULT_ERROR;
+                       "Volume %s unmounted; %d open file(s) had written "
+                       "bytes the server did not acknowledge", mountpoint, ret);
+        return AFPFSD_IPC_RESULT_UNMOUNTED_LOST;
     }
 
-    log_for_client((void *) c, AFPFSD, LOG_NOTICE,
-                   "Volume %s unmounted", mountpoint);
-    return AFPFSD_IPC_RESULT_OK;
+    switch (ret) {
+    case 0:
+        log_for_client((void *) c, AFPFSD, LOG_NOTICE,
+                       "Volume %s unmounted", mountpoint);
+        return AFPFSD_IPC_RESULT_OK;
+
+    case AFP_UNMOUNT_NOT_MOUNTED:
+        log_for_client((void *) c, AFPFSD, LOG_NOTICE,
+                       "%s was not mounted", mountpoint);
+        break;
+
+    case AFP_UNMOUNT_UNDER_WAY:
+        log_for_client((void *) c, AFPFSD, LOG_NOTICE,
+                       "%s is still unmounting", mountpoint);
+        break;
+
+    case AFP_UNMOUNT_SUSPENDING:
+        log_for_client((void *) c, AFPFSD, LOG_ERR,
+                       "%s is suspending; unmount it once the suspend has "
+                       "ended", mountpoint);
+        break;
+
+    default:
+        log_for_client((void *) c, AFPFSD, LOG_ERR,
+                       "Unmount failed for %s; try using 'umount' or 'fusermount -u'", mountpoint);
+    }
+
+    return AFPFSD_IPC_RESULT_ERROR;
 #else
-    log_for_client((void *) c, AFPFSD, LOG_ERR,
-                   "Unmount of %s is not supported by this build; try using 'umount' or 'fusermount -u'",
-                   v->mountpoint);
+
+    if (__atomic_load_n(&v->mounted, __ATOMIC_ACQUIRE) != AFP_VOLUME_MOUNTED) {
+        log_for_client((void *) c, AFPFSD, LOG_NOTICE,
+                       "%s was not mounted", v->mountpoint);
+    } else {
+        log_for_client((void *) c, AFPFSD, LOG_ERR,
+                       "Unmount of %s is not supported by this build; try using 'umount' or 'fusermount -u'",
+                       v->mountpoint);
+    }
+
     afp_server_release(s);
     return AFPFSD_IPC_RESULT_ERROR;
 #endif
@@ -677,11 +711,44 @@ static unsigned char process_ping(struct afpfsd_client * c)
     return AFPFSD_IPC_RESULT_OK;
 }
 
+/*!
+ * @brief Land what every server's open files hold, for the exit
+ *
+ * @param[in,out] c  the client
+ * @returns AFPFSD_IPC_RESULT_OK where all landed, else AFPFSD_IPC_RESULT_ERROR
+ */
 static unsigned char process_exit(struct afpfsd_client * c)
 {
+    unsigned char ret = AFPFSD_IPC_RESULT_OK;
+    struct afp_server **held;
+    size_t count;
+    fuse_stop_listener();
+    held = afp_server_hold_listed(&count);
+
+    if (held == NULL) {
+        log_for_client((void *) c, AFPFSD, LOG_ERR,
+                       "No memory to send what open files hold");
+        return AFPFSD_IPC_RESULT_ERROR;
+    }
+
+    for (size_t n = 0; n < count; n++) {
+        if (afp_server_exit_drain(held[n]) != 0) {
+            log_for_client((void *) c, AFPFSD, LOG_ERR,
+                           "Server '%s': bytes written to open files not "
+                           "acknowledged", held[n]->server_name_printable);
+            log_for_client(NULL, AFPFSD, LOG_ERR,
+                           "Server '%s': bytes written to open files not "
+                           "acknowledged", held[n]->server_name_printable);
+            ret = AFPFSD_IPC_RESULT_ERROR;
+        }
+
+        afp_server_release(held[n]);
+    }
+
+    free(held);
     log_for_client((void *)c, AFPFSD, LOG_INFO,
                    "Exiting");
-    return AFPFSD_IPC_RESULT_OK;
+    return ret;
 }
 
 /*!
@@ -913,12 +980,20 @@ static int process_mount(struct afpfsd_client * c)
         goto error;
     }
 
-    volume->extra_flags |= req.volume_options;
+    volume->extra_flags |= req.volume_options & AFPFSD_IPC_FLAGS_MASK;
     volume->mapping = req.map;
     afp_detect_mapping(volume);
     snprintf(volume->mountpoint, 255, "%s", req.mountpoint);
     /* Set the mount time to current time for the root directory's birth time */
     volume->mount_time = time(NULL);
+    /* A mount whose sender cannot be made reads and writes with no counts. */
+    ml_start_deferred_sender(volume,
+                             afpfsd_ipc_count(req.volume_options,
+                                              AFPFSD_IPC_READAHEAD),
+                             afpfsd_ipc_count(req.volume_options,
+                                              AFPFSD_IPC_WRITEBEHIND),
+                             afpfsd_ipc_count(req.volume_options,
+                                              AFPFSD_IPC_PREFETCH));
     /* Create the new thread and block until we get an answer back */
     {
         struct timespec ts;
@@ -946,7 +1021,9 @@ static int process_mount(struct afpfsd_client * c)
         ts.tv_sec = tv.tv_sec;
         ts.tv_sec += 5;
         ts.tv_nsec = tv.tv_usec * 1000;
+        pthread_mutex_lock(&volume->startup_mutex);
         volume->starting = 1;
+        pthread_mutex_unlock(&volume->startup_mutex);
         /* The thread's own hold, which start_fuse_thread() releases */
         afp_server_hold(s);
         ret = pthread_create(&volume->thread, NULL, start_fuse_thread, arg);
@@ -954,6 +1031,9 @@ static int process_mount(struct afpfsd_client * c)
         if (ret != 0) {
             log_for_client((void *)c, AFPFSD, LOG_ERR,
                            "Could not start the mount: %s", strerror(ret));
+            pthread_mutex_lock(&volume->startup_mutex);
+            afp_volume_start_ended(volume);
+            pthread_mutex_unlock(&volume->startup_mutex);
             __atomic_store_n(&volume->mounted, AFP_VOLUME_UNMOUNTED,
                              __ATOMIC_RELEASE);
             afp_server_release(s);
@@ -1143,15 +1223,15 @@ static void run_command(struct afpfsd_client * c)
     unsigned char command = c->incoming_string[0];
     int command_result = ret;
 
-    if (command_result == AFPFSD_IPC_RESULT_OK
+    if ((command_result == AFPFSD_IPC_RESULT_OK
+            || command_result == AFPFSD_IPC_RESULT_UNMOUNTED_LOST)
             && command == AFPFSD_IPC_COMMAND_UNMOUNT) {
         pthread_mutex_lock(&mount_mutex);
         ending = ends_without_servers();
         pthread_mutex_unlock(&mount_mutex);
     }
 
-    int should_exit = ending || (command_result == AFPFSD_IPC_RESULT_OK
-                                 && command == AFPFSD_IPC_COMMAND_EXIT);
+    int should_exit = ending || command == AFPFSD_IPC_COMMAND_EXIT;
 
     /* Retire the listener before acknowledging shutdown so the next mount
      * cannot connect to this daemon while its main loop is still exiting. */

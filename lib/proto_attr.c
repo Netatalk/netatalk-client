@@ -335,6 +335,8 @@ int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
         unsigned int pathlen = sizeof_path_header(volume) + strlen(pathname);
         unsigned int path_offset = sizeof(*request_packet);
         unsigned int padding = (path_offset + pathlen) & 1;
+        unsigned int quantum = __atomic_load_n(&server->quantum,
+                                               __ATOMIC_RELAXED);
         /* The packet ends at the value's size; the value goes as data. */
         unsigned int len = sizeof(*request_packet) + pathlen + padding
                            + 2 + namelen + 4;
@@ -345,8 +347,8 @@ int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
 
         /* afpd drops the connection of a command longer than its
          * quantum. */
-        if (server->quantum && (uint64_t) len - sizeof(struct dsi_header)
-                + attribdatalen > server->quantum) {
+        if (quantum && (uint64_t) len - sizeof(struct dsi_header)
+                + attribdatalen > quantum) {
             return -E2BIG;
         }
 

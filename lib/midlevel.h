@@ -17,6 +17,8 @@
 
 #include "afp_internal.h"
 
+int ml_start_deferred_sender(struct afp_volume *volume, unsigned int readahead,
+                             unsigned int writebehind, unsigned int prefetch);
 int ml_resolve(struct afp_volume *volume, const char *path,
                struct ml_target *t);
 int ml_resolve_fork(struct afp_volume *volume, const char *path,
@@ -28,6 +30,10 @@ int ml_resolve_fork(struct afp_volume *volume, const char *path,
 
 int ml_entry(struct afp_volume *volume, const char *path, int how,
              struct ml_target *t, struct afp_dirent *e);
+int ml_entry_from_cache(struct afp_volume *volume, const char *path, int how,
+                        struct ml_target *t, struct afp_dirent *e);
+unsigned int ml_node_id(struct afp_volume *volume, const struct ml_target *t,
+                        int asks);
 int ml_dirent_to_stat(struct afp_volume *volume, const struct ml_target *t,
                       struct afp_dirent *e, struct stat *stbuf);
 int ml_list_directory(struct afp_volume *volume, const char *path,
@@ -35,6 +41,7 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
 
 int ml_open(struct afp_volume * volume, const char *path, int flags,
             struct afp_file_info **newfp);
+int ml_free_steps(struct afp_file_info *fp, int drains, int *gated);
 
 int ml_creat(struct afp_volume * volume, const char *path, mode_t mode,
              unsigned char *created);
@@ -57,10 +64,12 @@ int ml_unlink(struct afp_volume * vol, const char *path);
 int ml_mkdir(struct afp_volume * vol, const char *path, mode_t mode);
 
 int ml_close(struct afp_volume * volume, struct afp_file_info * fp);
+int ml_flush(struct afp_file_info *fp);
 
 int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp);
 
-int ml_close_flush(struct afp_volume * volume, struct afp_file_info * fp);
+int ml_close_flush(struct afp_volume *volume, struct afp_file_info *fp,
+                   unsigned char flags);
 
 int ml_getattr(struct afp_volume * volume, const char *path,
                struct stat *stbuf);

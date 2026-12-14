@@ -65,6 +65,7 @@ rm -f /var/lock/netatalk
 
 cat << EOF > /etc/netatalk/afp.conf
 [Global]
+afp read locks = yes
 log file = $AFP_SERVER_LOG
 log level = default:debug
 server name = afpfs_testsrv

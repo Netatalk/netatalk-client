@@ -24,6 +24,7 @@
 #include "lib/afp_internal.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
+#include "lib/forklist.h"
 #include "lib/mapping.h"
 #include "lib/midlevel.h"
 #include "tap.h"
@@ -111,7 +112,7 @@ int main(int argc, char **argv)
             CHECK(ml_rename(&fake.volume, "/mf", "/dst") == 0);
             CHECK(fp->did == 95);
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
         }
     }
     afp_fake_server_stop(&fake);

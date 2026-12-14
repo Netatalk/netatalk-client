@@ -11,8 +11,8 @@
  * @file
  * @brief The unit tests' calls on a server's request ring
  *
- * A wait for a count or an end has no limit of its own: the run's cap ends
- * a case whose count or end never comes.
+ * The ring_await_*() waits have no limit: the run's cap ends a hung case.
+ * A wait that answers -1 gives up at the dead wait.
  */
 
 #include <pthread.h>
@@ -20,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "afp_fake_server.h"
 #include "lib/afp_internal.h"
 #include "lib/dsi_protocol.h"
 #include "ring_helpers.h"
@@ -319,6 +320,27 @@ int ring_ask(struct afp_server *server, struct dsi_call *call,
              unsigned char command, unsigned short wait,
              afpc_dsi_reply_handler handler, void *other)
 {
+    return ring_ask_flags(server, call, command, wait, handler, other, 0);
+}
+
+/*!
+ * @brief Send a request of the test's own with per-send flags
+ *
+ * @param[in]     server   the server
+ * @param[in,out] call     the request's record, or NULL to send with no wait
+ * @param[in]     command  the AFP command
+ * @param[in]     wait     the seconds it may lead its connection unanswered,
+ *                         or DSI_NO_LIMIT
+ * @param[in]     handler  its reply's parser, or NULL to ignore the reply
+ * @param[in,out] other    what the parser receives, or a read's buffer
+ * @param[in]     flags    DSI_SEND_* flags
+ * @returns afpc_dsi_call_send()'s result
+ */
+int ring_ask_flags(struct afp_server *server, struct dsi_call *call,
+                   unsigned char command, unsigned short wait,
+                   afpc_dsi_reply_handler handler, void *other,
+                   unsigned char flags)
+{
     struct {
         struct dsi_header header __attribute__((__packed__));
         uint8_t command;
@@ -337,6 +359,7 @@ int ring_ask(struct afp_server *server, struct dsi_call *call,
     out.wait = wait;
     out.reply_handler = handler ? handler : &ignore_reply;
     out.other = other;
+    out.flags = flags;
     return afpc_dsi_call_send(server, call, &out);
 }
 
@@ -372,16 +395,24 @@ int hold_the_loop(struct afp_server *server, char *buf, unsigned int size,
  * @brief Wait until the loop runs a holding handler
  *
  * @param[in,out] h  the hold
+ * @returns 0, or -1 at the dead wait
  */
-void await_held_loop(struct loop_hold *h)
+int await_held_loop(struct loop_hold *h)
 {
+    struct timespec dead;
+    int waited = 0;
+    int entered;
+    clock_gettime(CLOCK_REALTIME, &dead);
+    dead.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
     pthread_mutex_lock(&h->lock);
 
-    while (!h->entered) {
-        pthread_cond_wait(&h->cond, &h->lock);
+    while (!h->entered && waited == 0) {
+        waited = pthread_cond_timedwait(&h->cond, &h->lock, &dead);
     }
 
+    entered = h->entered;
     pthread_mutex_unlock(&h->lock);
+    return entered ? 0 : -1;
 }
 
 /*!
@@ -395,4 +426,90 @@ void release_loop(struct loop_hold *h)
     h->released = 1;
     pthread_cond_broadcast(&h->cond);
     pthread_mutex_unlock(&h->lock);
+}
+
+/* The deferred sender's waits at its take, noted by the programs' points
+ * inside the state lock; their lock is a leaf there */
+static pthread_mutex_t take_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t take_cond = PTHREAD_COND_INITIALIZER;
+static unsigned int takes;
+static unsigned int take_pops;
+static const void *take_server;
+
+/*!
+ * @brief Note the deferred sender's wait at its take, inside the state lock
+ *
+ * @param[in] server  the take's server
+ */
+void note_port_take(const struct afp_server *server)
+{
+    pthread_mutex_lock(&take_lock);
+    takes++;
+    take_pops = (unsigned int) server->port.pops;
+    take_server = server;
+    pthread_cond_broadcast(&take_cond);
+    pthread_mutex_unlock(&take_lock);
+}
+
+/*!
+ * @brief Note a deferred sender's stop, at the stop hook's point
+ */
+void note_sender_stop(void)
+{
+    pthread_mutex_lock(&take_lock);
+    take_server = NULL;
+    pthread_mutex_unlock(&take_lock);
+}
+
+/*!
+ * @brief The port's pops at the deferred sender's last wait at its take
+ *
+ * @returns the pops
+ */
+unsigned int noted_take_pops(void)
+{
+    unsigned int pops;
+    pthread_mutex_lock(&take_lock);
+    pops = take_pops;
+    pthread_mutex_unlock(&take_lock);
+    return pops;
+}
+
+/*!
+ * @brief Wait until the deferred sender waits at its take, every post taken
+ *
+ * @param[in] server  the deferred sender's server
+ * @returns 0, or -1 at the dead wait
+ */
+int await_port(struct afp_server *server)
+{
+    struct timespec dead;
+    int settled = 0;
+    int waited = 0;
+    clock_gettime(CLOCK_REALTIME, &dead);
+    dead.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
+
+    while (!settled && waited == 0) {
+        unsigned int seen;
+        unsigned int pops;
+        unsigned int posts;
+        pthread_mutex_lock(&take_lock);
+        seen = takes;
+        pthread_mutex_unlock(&take_lock);
+        pthread_mutex_lock(&server->ring.lock);
+        pops = (unsigned int) server->port.pops;
+        posts = (unsigned int) server->port.posts;
+        pthread_mutex_unlock(&server->ring.lock);
+        pthread_mutex_lock(&take_lock);
+        settled = take_server == server && take_pops == pops && posts == pops;
+
+        /* A take since the counts' read is read again, not waited for. */
+        while (!settled && takes == seen && waited == 0) {
+            waited = pthread_cond_timedwait(&take_cond, &take_lock, &dead);
+        }
+
+        pthread_mutex_unlock(&take_lock);
+    }
+
+    return settled ? 0 : -1;
 }
