@@ -15,6 +15,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -27,10 +29,13 @@
 
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
+#include "lib/client.h"
 #include "lib/did.h"
 #include "lib/dsi.h"
 #include "lib/dsi_protocol.h"
 #include "lib/forklist.h"
+#include "lib/midlevel.h"
+#include "lib/uam_registry.h"
 #include "lib/utils.h"
 
 /* The largest request read; a larger one ends the server. */
@@ -416,6 +421,32 @@ static void record(struct afp_fake_server *fake, const unsigned char *payload,
 }
 
 /*!
+ * @brief Give the node ID of the file a request names
+ *
+ * @param[in] fake     the fake server
+ * @param[in] payload  the request's AFP bytes, its path's type at byte 12
+ * @param[in] length   the length of payload
+ * @returns params_cnid, plus a number from the name with cnid_by_name
+ */
+static uint32_t named_cnid(const struct afp_fake_server *fake,
+                           const unsigned char *payload, uint32_t length)
+{
+    /* The name follows a hint and a length of two bytes, or a length of one. */
+    const uint32_t at = length > 12 && payload[12] == kFPUTF8Name ? 19U : 14U;
+    uint32_t named = 0;
+
+    if (!fake->cnid_by_name || fake->params_cnid == 0 || length <= at) {
+        return fake->params_cnid;
+    }
+
+    for (uint32_t i = at; i < length; i++) {
+        named = named * 31U + (payload[i] | 0x20U);
+    }
+
+    return fake->params_cnid + 1U + named % 999983U;
+}
+
+/*!
  * @brief Answer a request by its AFP command
  *
  * @param[in,out] fake     the fake server, which counts the forks it opens
@@ -423,7 +454,7 @@ static void record(struct afp_fake_server *fake, const unsigned char *payload,
  * @param[in]     request  the request's DSI header
  * @param[in]     payload  the request's AFP bytes
  * @param[in]     length   the length of payload
- * @returns 0, or -1 when the reply cannot be sent
+ * @returns 0, or -1 to end the connection
  */
 static int answer(struct afp_fake_server *fake, int fd,
                   const struct dsi_header *request,
@@ -432,6 +463,7 @@ static int answer(struct afp_fake_server *fake, int fd,
     struct dsi_header header;
     unsigned char data[256];
     unsigned char *listing = NULL;
+    unsigned char *bytes = NULL;
     const void *body = data;
     uint32_t body_len = 0;
     int ret;
@@ -442,7 +474,9 @@ static int answer(struct afp_fake_server *fake, int fd,
     uint16_t access = 0;
     uint16_t bitmap = 0;
     int refused = 0;
+    int cut = 0;
     int counts;
+    unsigned int nth = payload[0] == afpReadExt ? fake->reads_seen++ : 0;
 
     if (payload[0] == afpOpenFork && length >= 12) {
         memcpy(&value, payload + 10, sizeof(value));
@@ -496,6 +530,8 @@ static int answer(struct afp_fake_server *fake, int fd,
         value = 0;
     }
 
+    pthread_mutex_lock(&fake->lock);
+
     /* A test may change the refusal while a session runs. */
     if (payload[0] == __atomic_load_n(&fake->refuse, __ATOMIC_ACQUIRE)) {
         refused = fake->refuse_skip == 0
@@ -503,8 +539,18 @@ static int answer(struct afp_fake_server *fake, int fd,
         fake->refuse_seen++;
     }
 
+    pthread_mutex_unlock(&fake->lock);
+
+    if (refused && fake->refuse_cuts && payload[0] == afpSetForkParms
+            && length >= 14 && payload[4] == (kFPExtDataForkLenBit >> 8)
+            && payload[5] == (kFPExtDataForkLenBit & 0xff)) {
+        memcpy(&offset, payload + 6, sizeof(offset));
+        fake->data_length = (uint32_t) ntoh64(offset);
+    }
+
     if (names_a_fork(payload[0])
-            && (fake->forks_open == 0 || ntohs(value) != AFP_FAKE_SERVER_FORK)) {
+            && (__atomic_load_n(&fake->forks_open, __ATOMIC_RELAXED) == 0
+                || ntohs(value) != AFP_FAKE_SERVER_FORK)) {
         /* afpd refuses a fork it never opened, or has closed. */
         result = kFPParamErr;
     } else if (refused
@@ -516,6 +562,11 @@ static int answer(struct afp_fake_server *fake, int fd,
         result = kFPRangeNotLocked;
     } else if (fake->read_only && refused_read_only(payload[0], access)) {
         result = kFPVolLocked;
+    } else if (payload[0] == afpOpenFork && fake->deny_conflicts
+               && (access & AFP_OPENFORK_DENYWRITE)
+               && __atomic_load_n(&fake->forks_open, __ATOMIC_RELAXED) > 0) {
+        /* afpd refuses a deny-write open of a file open for writing. */
+        result = kFPDenyConflict;
     } else if (payload[0] == afpCreateFile && fake->name_taken && length >= 2
                && !(payload[1] & kFPHardCreate)) {
         /* A soft create refuses a name taken; afpd's hard create empties
@@ -546,14 +597,16 @@ static int answer(struct afp_fake_server *fake, int fd,
                              & 1U;
         uint32_t mode = is_dir ? 040755 : 0100644;
         uint32_t privs[4];
-        uint32_t cnid = fake->params_cnid;
+        uint32_t cnid = named_cnid(fake, payload, length);
         const uint16_t cnid_bit = fake->params_cnid ? kFPNodeIDBit : 0;
         uint32_t directory;
         const uint32_t data_length = is_empty ? 0 : fake->data_length;
         const uint32_t resource_length = is_empty ? 0 : fake->resource_length;
         const uint32_t data_length32 = htonl(data_length);
         const uint32_t resource_length32 = htonl(resource_length);
-        const uint64_t data_length64 = hton64((uint64_t) data_length);
+        const uint64_t data_length64 = hton64(fake->answered_length && !is_empty
+                                              ? fake->answered_length
+                                              : (uint64_t) data_length);
         const uint64_t resource_length64 = hton64((uint64_t) resource_length);
 
         if (fake->params_mode) {
@@ -673,6 +726,13 @@ static int answer(struct afp_fake_server *fake, int fd,
         const uint32_t listed = length >= path + 7U && payload[path + 5U] == 0
                                 && payload[path + 6U] == 0
                                 ? AFP_ROOT_DID : AFP_FAKE_SERVER_LISTED_DID;
+        /* A file's parameters, and the bytes of its entry ahead of the name */
+        const uint16_t file_bitmap = kFPParentDirIDBit | kFPNodeIDBit
+                                     | kFPUTF8NameBit
+                                     | (fake->listing_lengths
+                                        ? kFPModDateBit | kFPExtDataForkLenBit
+                                        : 0);
+        const uint32_t fixed = fake->listing_lengths ? 36U : 24U;
         uint16_t reqcount;
         uint32_t start;
         uint64_t at;
@@ -711,9 +771,8 @@ static int answer(struct afp_fake_server *fake, int fd,
                 return -1;
             }
 
-            p = put16(listing, kFPParentDirIDBit | kFPNodeIDBit
-                      | kFPUTF8NameBit);
-            p = put16(p, kFPParentDirIDBit | kFPNodeIDBit | kFPUTF8NameBit);
+            p = put16(listing, file_bitmap);
+            p = put16(p, file_bitmap);
             p = put16(p, 0);
 
             for (; n < reqcount + fake->listing_over && at <= names; at++) {
@@ -724,7 +783,7 @@ static int answer(struct afp_fake_server *fake, int fd,
                 const uint16_t len = fake->listing_long
                                      && named >= fake->listing_long ? 100 : 6;
                 const uint16_t size = file == fake->listing_fat
-                                      ? 1200 : 24U + len;
+                                      ? 1200 : (uint16_t)(fixed + len);
                 char name[101];
 
                 if (at == fake->listing_unlisted) {
@@ -740,14 +799,26 @@ static int answer(struct afp_fake_server *fake, int fd,
                 *p++ = 0;
                 *p++ = 0;
                 p = put32(p, listed);
+
+                if (fake->listing_lengths) {
+                    memcpy(p, &fake->params_date, 4);
+                    p += 4;
+                }
+
                 p = put32(p, 1000U + (file == fake->listing_twin ? 1U : file));
-                p = put16(p, 14);
+
+                if (fake->listing_lengths) {
+                    p = put32(p, 0);
+                    p = put32(p, fake->data_length);
+                }
+
+                p = put16(p, (uint16_t)(fixed - 10U));
                 p = put32(p, 0);
                 p = put32(p, 0x08000103);
                 p = put16(p, len);
                 memcpy(p, name, len);
-                memset(p + len, 0, size - 24U - len);
-                p += size - 24U;
+                memset(p + len, 0, size - fixed - len);
+                p += size - fixed;
                 used += size;
                 n++;
             }
@@ -809,13 +880,22 @@ static int answer(struct afp_fake_server *fake, int fd,
         memcpy(data, &did, sizeof(did));
         body_len = sizeof(did);
     } else if (payload[0] == afpOpenFork) {
-        /* The fork number, then the node ID and the data fork's length
-         * where the open asks for them. */
+        /* The fork number, then the date, the node ID and the data fork's
+         * length where the open asks for them, in the block's order. */
         uint16_t asked = 0;
 
         if (length >= 10) {
             memcpy(&value, payload + 8, sizeof(value));
-            asked = ntohs(value) & (kFPNodeIDBit | kFPExtDataForkLenBit);
+            asked = ntohs(value) & (kFPModDateBit | kFPNodeIDBit
+                                    | kFPExtDataForkLenBit);
+        }
+
+        if (fake->open_no_date) {
+            asked &= (uint16_t) ~kFPModDateBit;
+        }
+
+        if (fake->open_no_length) {
+            asked &= (uint16_t) ~kFPExtDataForkLenBit;
         }
 
         value = htons(asked);
@@ -824,21 +904,34 @@ static int answer(struct afp_fake_server *fake, int fd,
         memcpy(data + 2, &value, sizeof(value));
         body_len = 4;
 
+        if (asked & kFPModDateBit) {
+            memcpy(data + body_len, &fake->params_date,
+                   sizeof(fake->params_date));
+            body_len += sizeof(fake->params_date);
+        }
+
         if (asked & kFPNodeIDBit) {
-            const uint32_t cnid = htonl(fake->params_cnid);
+            const uint32_t cnid = htonl(named_cnid(fake, payload, length));
             memcpy(data + body_len, &cnid, sizeof(cnid));
             body_len += sizeof(cnid);
         }
 
         if (asked & kFPExtDataForkLenBit) {
-            const uint64_t fork_len = hton64((uint64_t) fake->data_length);
+            const uint64_t fork_len = hton64(fake->answered_length
+                                             ? fake->answered_length
+                                             : (uint64_t) fake->data_length);
             memcpy(data + body_len, &fork_len, sizeof(fork_len));
             body_len += sizeof(fork_len);
         }
 
-        fake->forks_open++;
+        __atomic_add_fetch(&fake->forks_open, 1, __ATOMIC_RELAXED);
     } else if (payload[0] == afpCloseFork) {
-        fake->forks_open--;
+        __atomic_sub_fetch(&fake->forks_open, 1, __ATOMIC_RELAXED);
+    } else if (payload[0] == afpSetForkParms && length >= 14
+               && payload[4] == (kFPExtDataForkLenBit >> 8)
+               && payload[5] == (kFPExtDataForkLenBit & 0xff)) {
+        memcpy(&offset, payload + 6, sizeof(offset));
+        fake->data_length = (uint32_t) ntoh64(offset);
     } else if ((payload[0] == afpReadExt || payload[0] == afpWriteExt)
                && length >= 20) {
         memcpy(&offset, payload + 4, sizeof(offset));
@@ -853,23 +946,32 @@ static int answer(struct afp_fake_server *fake, int fd,
                 offset += fake->data_length;
             }
 
+            /* A volume that fills inside a write: afpd up to 4.6.1 answers
+             * the bytes it wrote and no error. */
+            count = count > fake->write_short ? count - fake->write_short : 0;
+
             if (offset + count > fake->data_length) {
                 fake->data_length = (uint32_t)(offset + count);
+            }
+
+            if (fake->written && offset + count <= fake->written_room
+                    && count <= length - 20) {
+                memcpy(fake->written + offset, payload + 20, (size_t) count);
             }
 
             offset = hton64(offset + count);
             memcpy(data, &offset, sizeof(offset));
             body_len = 8;
         } else if (fake->read_file) {
-            /* A file of data_length zeros, which a read gets in any count,
-             * short with kFPEOFErr at its end. */
+            /* A file of data_length zeros, or of each offset's byte, which a
+             * read gets in any count, short with kFPEOFErr at its end. */
             static const char zeros[65536];
 
             if (offset > fake->data_length) {
                 offset = fake->data_length;
             }
 
-            if (count > sizeof(zeros)) {
+            if (count > sizeof(zeros) && !fake->read_pattern) {
                 count = sizeof(zeros);
             }
 
@@ -878,8 +980,28 @@ static int answer(struct afp_fake_server *fake, int fd,
                 result = kFPEOFErr;
             }
 
+            if (fake->read_short && nth == fake->read_short_skip
+                    && result == kFPNoErr && count > fake->read_short) {
+                count -= fake->read_short;
+            }
+
             body = zeros;
             body_len = (uint32_t) count;
+
+            if (fake->read_written && fake->written
+                    && offset + count <= fake->written_room) {
+                body = fake->written + offset;
+            } else if (fake->read_pattern && count > 0) {
+                if ((bytes = malloc(count)) == NULL) {
+                    return -1;
+                }
+
+                for (uint64_t i = 0; i < count; i++) {
+                    bytes[i] = afp_fake_server_byte(offset + i);
+                }
+
+                body = bytes;
+            }
         } else {
             /* A link's target, which afpd reads whole: a read that asks
              * for some of it but less than the rest is refused, and one
@@ -934,7 +1056,8 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (asked & kFPVolSignatureBit) {
-            p = put16(p, AFP_VOL_FIXED);
+            p = put16(p, fake->volume_variable ? AFP_VOL_VARIABLE
+                      : AFP_VOL_FIXED);
         }
 
         if (asked & kFPVolCreateDateBit) {
@@ -942,7 +1065,7 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (asked & kFPVolIDBit) {
-            p = put16(p, 1);
+            p = put16(p, fake->volume_id ? fake->volume_id : 1);
         }
 
         if (asked & kFPVolNameBit) {
@@ -983,6 +1106,13 @@ static int answer(struct afp_fake_server *fake, int fd,
     header.return_code.error_code = (int) htonl((uint32_t) result);
     header.length = htonl(body_len);
 
+    /* The reply ends inside its payload, its connection with it. */
+    if (fake->read_cut && payload[0] == afpReadExt && body_len > fake->read_cut
+            && nth == fake->read_cut_skip) {
+        body_len = fake->read_cut;
+        cut = 1;
+    }
+
     if (send_reply(fake, fd, &header, sizeof(header)) < 0) {
         ret = -1;
     } else {
@@ -990,7 +1120,19 @@ static int answer(struct afp_fake_server *fake, int fd,
     }
 
     free(listing);
-    return ret;
+    free(bytes);
+    return cut ? -1 : ret;
+}
+
+/*!
+ * @brief The byte read_pattern's file holds at an offset
+ *
+ * @param[in] offset  the offset
+ * @returns the byte
+ */
+unsigned char afp_fake_server_byte(uint64_t offset)
+{
+    return (unsigned char)(offset ^ (offset >> 8) ^ (offset >> 16));
 }
 
 /*!
@@ -1062,7 +1204,8 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
 
     /* afpd over its cap answers busy a connection's first request, a
      * status's too, when it arrives before the refusal. */
-    if (fake->busy == AFP_FAKE_SERVER_BUSY_ALWAYS) {
+    if (__atomic_load_n(&fake->busy, __ATOMIC_RELAXED)
+            == AFP_FAKE_SERVER_BUSY_ALWAYS) {
         pthread_mutex_lock(&fake->lock);
         fake->refused++;
         pthread_mutex_unlock(&fake->lock);
@@ -1113,7 +1256,8 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
 
         body[0] = 0;
         body[1] = 4;
-        put32(body + 2, AFP_FAKE_SERVER_QUANTUM);
+        put32(body + 2, fake->session_quantum ? fake->session_quantum
+              : AFP_FAKE_SERVER_QUANTUM);
         body_len = 6;
 
         /* afpd announces its replay cache, of 128 requests. */
@@ -1147,6 +1291,43 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
 }
 
 /*!
+ * @brief Send a case's attention ahead of its command's next answer
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     fd       the connection
+ * @param[in]     command  the command about to be answered
+ */
+static void send_notice(struct afp_fake_server *fake, int fd, uint8_t command)
+{
+    struct dsi_header header;
+    uint16_t flags = 0;
+    int sends;
+    pthread_mutex_lock(&fake->lock);
+    sends = fake->notice_on != 0 && fake->notice_on == command;
+
+    if (sends) {
+        fake->notice_on = 0;
+        flags = htons(fake->notice_flags ? fake->notice_flags
+                      : AFPATTN_SHUTDOWN);
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+
+    if (!sends) {
+        return;
+    }
+
+    memset(&header, 0, sizeof(header));
+    header.flags = DSI_REQUEST;
+    header.command = DSI_DSIAttention;
+    header.length = htonl(sizeof(flags));
+
+    if (send_reply(fake, fd, &header, sizeof(header)) == 0) {
+        (void) send_reply(fake, fd, &flags, sizeof(flags));
+    }
+}
+
+/*!
  * @brief Hold a request's answer or a connection's end until the release
  *
  * @param[in,out] fake  the fake server
@@ -1164,8 +1345,92 @@ static void hold_until_released(struct afp_fake_server *fake)
     pthread_mutex_unlock(&fake->hold_mutex);
 }
 
+/* A request set aside, whose answer waits for the test's release */
+struct aside {
+    struct dsi_header header;
+    unsigned char *payload; /*!< its AFP bytes, or NULL while none is aside */
+    uint32_t length;
+};
+
 /*!
- * @brief Wait until the held request or end has arrived, five seconds at most
+ * @brief Set the held request aside, unless released or another is aside
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in,out] aside    receives the request
+ * @param[in]     header   its DSI header
+ * @param[in]     payload  its AFP bytes, which aside keeps
+ * @param[in]     length   their length
+ * @returns 1 when the request is aside, 0 when it is to be answered now
+ */
+static int set_aside(struct afp_fake_server *fake, struct aside *aside,
+                     const struct dsi_header *header, unsigned char *payload,
+                     uint32_t length)
+{
+    int kept;
+    pthread_mutex_lock(&fake->hold_mutex);
+    fake->held = 1;
+    pthread_cond_broadcast(&fake->hold_cond);
+    kept = !fake->released && !aside->payload;
+    pthread_mutex_unlock(&fake->hold_mutex);
+
+    if (kept) {
+        aside->header = *header;
+        aside->payload = payload;
+        aside->length = length;
+    }
+
+    return kept;
+}
+
+/*!
+ * @brief Answer the request aside once released, or return at the next request
+ *
+ * @param[in,out] fake   the fake server
+ * @param[in]     fd     the connection
+ * @param[in,out] aside  the request aside, if any
+ * @returns 0, or -1 to end the connection
+ */
+static int answer_aside(struct afp_fake_server *fake, int fd,
+                        struct aside *aside)
+{
+    while (aside->payload) {
+        struct pollfd pfd[2] = {
+            { fd, POLLIN, 0 },
+            { fake->aside_pipe[0], POLLIN, 0 },
+        };
+        char byte;
+        int rc;
+
+        if (poll(pfd, 2, -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return -1;
+        }
+
+        if (pfd[1].revents & POLLIN) {
+            if (read(fake->aside_pipe[0], &byte, 1) != 1) {
+                return -1;
+            }
+
+            rc = answer(fake, fd, &aside->header, aside->payload,
+                        aside->length);
+            free(aside->payload);
+            aside->payload = NULL;
+            return rc;
+        }
+
+        if (pfd[0].revents) {
+            break;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Wait until the held request or end has arrived, or the dead wait
  *
  * @param[in,out] fake  the fake server
  * @returns 0 once it has, -1 when it did not arrive
@@ -1176,7 +1441,7 @@ int afp_fake_server_wait_held(struct afp_fake_server *fake)
     int waited = 0;
     int held;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 5;
+    deadline.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
     pthread_mutex_lock(&fake->hold_mutex);
 
     while (!fake->held && waited == 0) {
@@ -1200,6 +1465,30 @@ void afp_fake_server_release(struct afp_fake_server *fake)
     fake->released = 1;
     pthread_cond_broadcast(&fake->hold_cond);
     pthread_mutex_unlock(&fake->hold_mutex);
+
+    /* A request aside waits on the pipe, beside its connection. */
+    if (write(fake->aside_pipe[1], "", 1) != 1) {
+        return;
+    }
+}
+
+/*!
+ * @brief Let the request aside go, the next held request set aside again
+ *
+ * The hold is rearmed first: no request the answer lets out can pass it.
+ *
+ * @param[in,out] fake  the fake server, its hold aside
+ */
+void afp_fake_server_release_aside(struct afp_fake_server *fake)
+{
+    pthread_mutex_lock(&fake->hold_mutex);
+    fake->held = 0;
+    fake->released = 0;
+    pthread_mutex_unlock(&fake->hold_mutex);
+
+    if (write(fake->aside_pipe[1], "", 1) != 1) {
+        return;
+    }
 }
 
 /*!
@@ -1262,8 +1551,10 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
      * cache spans the session's connections, and holds AFP requests alone. */
     unsigned char *own = fake->replay_cache ? NULL : calloc(65536 / 8, 1);
     unsigned char *seen = fake->replay_cache ? fake->session_ids : own;
+    struct aside aside = { .payload = NULL };
 
-    while (read_full(fd, &header, sizeof(header)) == 0) {
+    while (answer_aside(fake, fd, &aside) == 0
+            && read_full(fd, &header, sizeof(header)) == 0) {
         uint32_t length = ntohl(header.length);
         uint16_t id = ntohs(header.requestid);
         unsigned char *payload;
@@ -1282,8 +1573,15 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
             pthread_mutex_unlock(&fake->lock);
         }
 
-        if (length > AFP_FAKE_SERVER_MAX_REQUEST) {
+        if (length > (fake->max_request ? fake->max_request
+                      : AFP_FAKE_SERVER_MAX_REQUEST)) {
             break;
+        }
+
+        /* Its sender's frame stays part written until the release. */
+        if (fake->hold_unread && length > fake->hold_unread) {
+            fake->hold_unread = 0;
+            hold_until_released(fake);
         }
 
         payload = malloc(length ? length : 1);
@@ -1333,11 +1631,14 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
         if (fake->hold && payload[0] == fake->hold) {
             if (fake->hold_skip) {
                 fake->hold_skip--;
-            } else {
+            } else if (!fake->hold_aside) {
                 hold_until_released(fake);
+            } else if (set_aside(fake, &aside, &header, payload, length)) {
+                continue;
             }
         }
 
+        send_notice(fake, fd, payload[0]);
         rc = answer(fake, fd, &header, payload, length);
         free(payload);
 
@@ -1346,6 +1647,7 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
         }
     }
 
+    free(aside.payload);
     free(own);
 
     if (fake->hold_close && opened) {
@@ -1413,6 +1715,7 @@ static void *accept_connections(void *arg)
     for (;;) {
         struct accepted_connection *connection;
         struct pollfd pfd = { fake->listener, POLLIN, 0 };
+        const int nodelay = 1;
         int stopping;
         int error;
         int fd;
@@ -1441,6 +1744,9 @@ static void *accept_connections(void *arg)
 
         /* The BSDs give the connection the listener's O_NONBLOCK. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+        /* As on afpd's sockets: a reply's body, written after its header,
+         * would else wait for the client's delayed ACK, 200 ms on NetBSD. */
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         pthread_mutex_lock(&fake->lock);
 
         if (fake->stopping) {
@@ -1509,6 +1815,8 @@ static void release(struct afp_fake_server *fake)
     pthread_cond_destroy(&fake->volume.startup_condition_cond);
     pthread_mutex_destroy(&fake->hold_mutex);
     pthread_cond_destroy(&fake->hold_cond);
+    close(fake->aside_pipe[0]);
+    close(fake->aside_pipe[1]);
     dir_cache_destroy(&fake->volume);
 }
 
@@ -1528,7 +1836,13 @@ int afp_fake_server_start(struct afp_fake_server *fake)
     fake->listener = -1;
     pthread_mutex_init(&fake->lock, NULL);
 
+    if (pipe(fake->aside_pipe) != 0) {
+        return -1;
+    }
+
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        close(fake->aside_pipe[0]);
+        close(fake->aside_pipe[1]);
         return -1;
     }
 
@@ -1537,6 +1851,8 @@ int afp_fake_server_start(struct afp_fake_server *fake)
     if (!fake->server) {
         close(fds[0]);
         close(fds[1]);
+        close(fake->aside_pipe[0]);
+        close(fake->aside_pipe[1]);
         return -1;
     }
 
@@ -1576,6 +1892,7 @@ int afp_fake_server_start(struct afp_fake_server *fake)
  */
 void afp_fake_server_stop(struct afp_fake_server *fake)
 {
+    afp_server_run_stop_hook(fake->server);
     shutdown(fake->server->fd, SHUT_WR);
     pthread_join(fake->thread, NULL);
     release(fake);
@@ -1637,6 +1954,12 @@ int afp_fake_server_listen(struct afp_fake_server *fake)
     memset(&fake->listen_addr, 0, sizeof(fake->listen_addr));
     fake->listen_addr.sin_family = AF_INET;
     fake->listen_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (pipe(fake->aside_pipe) != 0) {
+        fake->listener = -1;
+        return -1;
+    }
+
     fake->listener = socket(AF_INET, SOCK_STREAM, 0);
 
     if (fake->listener < 0
@@ -1652,11 +1975,78 @@ int afp_fake_server_listen(struct afp_fake_server *fake)
             close(fake->listener);
         }
 
+        close(fake->aside_pipe[0]);
+        close(fake->aside_pipe[1]);
         fake->listener = -1;
         return -1;
     }
 
     return 0;
+}
+
+/*!
+ * @brief Connect to the fake server as a guest, as a mount does
+ *
+ * @param[in] fake  a listening fake server
+ * @returns the connected server, or NULL with errno set
+ */
+struct afp_server *afp_fake_server_connect(const struct afp_fake_server *fake)
+{
+    struct afp_connection_request request;
+    memset(&request, 0, sizeof(request));
+    afp_default_url(&request.url);
+    snprintf(request.url.servername, sizeof(request.url.servername),
+             "127.0.0.1");
+    request.url.port = ntohs(fake->listen_addr.sin_port);
+    request.uam_mask = UAM_NOUSERAUTHENT;
+    return afp_server_full_connect(NULL, &request);
+}
+
+/*!
+ * @brief Connect, attach the volume as a mount does and open a file there
+ *
+ * @param[in,out] fake         a listening fake server
+ * @param[in]     readahead    the mount's readahead
+ * @param[in]     writebehind  the mount's writebehind
+ * @param[in]     prefetch     the mount's prefetch
+ * @param[in]     path         the file's path
+ * @param[out]    volume       receives the attached volume
+ * @param[out]    fp           receives the file, open for reading and writing
+ * @returns the connected server, or NULL where a step fails
+ */
+struct afp_server *afp_fake_server_mount(struct afp_fake_server *fake,
+                                         unsigned int readahead,
+                                         unsigned int writebehind,
+                                         unsigned int prefetch,
+                                         const char *path,
+                                         struct afp_volume **volume,
+                                         struct afp_file_info **fp)
+{
+    struct afp_server *server = afp_fake_server_connect(fake);
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+
+    if (!server) {
+        return NULL;
+    }
+
+    *volume = find_volume_by_name(server, "vol");
+
+    if (!*volume
+            || afp_connect_volume(*volume, server, mesg, &len, sizeof(mesg))
+            != 0) {
+        afp_server_remove(server);
+        return NULL;
+    }
+
+    ml_start_deferred_sender(*volume, readahead, writebehind, prefetch);
+
+    if (ml_open(*volume, path, O_RDWR, fp) != 0) {
+        afp_server_logout(server);
+        return NULL;
+    }
+
+    return server;
 }
 
 /*!
@@ -1684,6 +2074,50 @@ void afp_fake_server_drop(struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Refuse a command, or none, while the server's connections run
+ *
+ * A request already on its way may be answered either way.
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     command  the command refused, or 0
+ */
+void afp_fake_server_refuse(struct afp_fake_server *fake, uint8_t command)
+{
+    pthread_mutex_lock(&fake->lock);
+    fake->refuse = command;
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
+ * @brief Answer sessions busy, or not, while the server's connections run
+ *
+ * @param[in,out] fake  the fake server
+ * @param[in]     busy  an AFP_FAKE_SERVER_BUSY_* way, or 0
+ */
+void afp_fake_server_busy(struct afp_fake_server *fake, uint8_t busy)
+{
+    pthread_mutex_lock(&fake->lock);
+    __atomic_store_n(&fake->busy, busy, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
+ * @brief Send an attention ahead of a command's next answer, or none
+ *
+ * @param[in,out] fake     the fake server
+ * @param[in]     command  the command, or 0
+ * @param[in]     flags    the attention's flags, AFPATTN_SHUTDOWN where 0
+ */
+void afp_fake_server_notice(struct afp_fake_server *fake, uint8_t command,
+                            uint16_t flags)
+{
+    pthread_mutex_lock(&fake->lock);
+    fake->notice_on = command;
+    fake->notice_flags = flags;
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
  * @brief Stop accepting, end every accepted connection and join the threads
  *
  * @param[in,out] fake  the fake server
@@ -1704,6 +2138,8 @@ void afp_fake_server_stop_listening(struct afp_fake_server *fake)
     }
 
     fake->listener = -1;
+    close(fake->aside_pipe[0]);
+    close(fake->aside_pipe[1]);
     pthread_mutex_destroy(&fake->lock);
     pthread_mutex_destroy(&fake->hold_mutex);
     pthread_cond_destroy(&fake->hold_cond);

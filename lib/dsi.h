@@ -50,9 +50,22 @@ int afpc_dsi_give_up_head(struct afp_server *server, unsigned int generation,
 int afpc_dsi_end_ring(struct afp_server *server, unsigned int generation,
                       int error);
 
-/* A session's end or suspend: the ending mark and the logout's half-close */
-void afpc_dsi_mark_ending(struct afp_server *server);
-void afpc_dsi_clear_ending(struct afp_server *server);
+/* The ending mark's names: the setter of a session end or suspend */
+#define DSI_ENDING_NONE 0
+#define DSI_ENDING_UNMOUNT 1
+#define DSI_ENDING_SUSPEND 2
+#define DSI_ENDING_EXIT 3
+
+/* A session's end or suspend: the ending mark, the sleeping flag and the
+ * logout's half-close */
+int afpc_dsi_take_ending(struct afp_server *server, unsigned char name,
+                         unsigned char *found);
+void afpc_dsi_store_exit(struct afp_server *server);
+int afpc_dsi_clear_ending(struct afp_server *server, unsigned char name);
+void afpc_dsi_end_suspend(struct afp_server *server);
+int afpc_dsi_take_suspended(struct afp_server *server);
+void afpc_dsi_store_suspended(struct afp_server *server);
+void afpc_dsi_await_suspend_clear(struct afp_server *server);
 int afpc_dsi_is_ending(struct afp_server *server);
 void afpc_dsi_half_close(struct afp_server *server);
 

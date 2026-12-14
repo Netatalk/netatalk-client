@@ -63,24 +63,6 @@ static struct libafpclient quiet_client = {
 };
 
 /*!
- * @brief Connect to the fake server as a guest, as a mount does
- *
- * @param[in] fake  a listening fake server
- * @returns the connected server, or NULL with errno set
- */
-static struct afp_server *connect_guest(const struct afp_fake_server *fake)
-{
-    struct afp_connection_request request;
-    memset(&request, 0, sizeof(request));
-    afp_default_url(&request.url);
-    snprintf(request.url.servername, sizeof(request.url.servername),
-             "127.0.0.1");
-    request.url.port = ntohs(fake->listen_addr.sin_port);
-    request.uam_mask = UAM_NOUSERAUTHENT;
-    return afp_server_full_connect(NULL, &request);
-}
-
-/*!
  * @brief Milliseconds since a start on CLOCK_MONOTONIC
  *
  * @param[in] start  the start
@@ -175,7 +157,7 @@ struct connector {
 static void *connect_once(void *arg)
 {
     struct connector *c = arg;
-    c->server = connect_guest(c->fake);
+    c->server = afp_fake_server_connect(c->fake);
     c->error = c->server == NULL ? errno : 0;
     return NULL;
 }
@@ -416,7 +398,7 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS;
         fake.server_name = "fake";
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(server->connect_state == SERVER_STATE_CONNECTED);
         CHECK(server->flags == FAKE_FLAGS);
@@ -441,7 +423,7 @@ int main(int argc, char **argv)
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         __atomic_sub_fetch(&server->ring.last_frame, DSI_TICKLE_WAIT,
                            __ATOMIC_ACQ_REL);
@@ -478,7 +460,7 @@ int main(int argc, char **argv)
         fake.hold_status_ms = 2000;
         CHECK(afp_fake_server_listen(&fake) == 0);
         clock_gettime(CLOCK_MONOTONIC, &start);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(elapsed_ms(&start) < 1500);
         pthread_mutex_lock(&fake.lock);
@@ -610,7 +592,7 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS;
         fake.busy = AFP_FAKE_SERVER_BUSY_AT_OPEN;
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(afp_fake_server_count(&fake, afpLogin) == 1);
         afp_logout(server);
@@ -699,7 +681,7 @@ int main(int argc, char **argv)
         fake.bad_status = 1;
         CHECK(afp_fake_server_listen(&fake) == 0);
         errno = 0;
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server == NULL);
         CHECK(errno == EPROTO);
         afp_fake_server_stop_listening(&fake);
@@ -724,7 +706,7 @@ int main(int argc, char **argv)
         fake.machine_type = "Macintosh";
         fake.server_name = "Caf\x8e";
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "Caf\xc3\xa9") == 0);
         afp_logout(server);
@@ -739,7 +721,7 @@ int main(int argc, char **argv)
                             & ~kSupportsTCP;
         fake.server_name = "fake";
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "fake") == 0);
         afp_logout(server);
@@ -756,7 +738,7 @@ int main(int argc, char **argv)
         fake.afpd_offsets = 1;
         fake.server_name = "fake";
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(strcmp(server->server_name_printable, "fake") == 0);
         afp_logout(server);
@@ -771,7 +753,7 @@ int main(int argc, char **argv)
         fake.machine_type = "Macintosh";
         fake.server_name = "mac";
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         CHECK(memcmp(server->signature, AFP_FAKE_SERVER_SIGNATURE,
                      AFP_SIGNATURE_LEN) == 0);
@@ -789,7 +771,7 @@ int main(int argc, char **argv)
         memset(&fake, 0, sizeof(fake));
         fake.status_flags = FAKE_FLAGS;
         CHECK(afp_fake_server_listen(&fake) == 0);
-        server = connect_guest(&fake);
+        server = afp_fake_server_connect(&fake);
         CHECK(server != NULL);
         memset(&held, 0, sizeof(held));
         pthread_mutex_init(&held.lock, NULL);

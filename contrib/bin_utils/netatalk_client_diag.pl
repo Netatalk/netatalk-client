@@ -2230,7 +2230,8 @@ sub scope_labels {
 }
 
 # the figures whose value does not count up over a run
-my $LEVEL = qr/\A(in queue|id|quantum|attribs|cache entries|window \w+|transmit delay)\z/;
+my $LEVEL = qr/\A(in\ queue|id|quantum|attribs|cache\ entries|window\ \w+|transmit\ delay
+    |(?:read-ahead\ windows|write-behind\ entries)\ \w+|(?:readahead|writebehind)\ requests)\z/x;
 
 # the machine types a report shows: fixed words and short numbers, which
 # hold none of a server's own text
@@ -3125,6 +3126,7 @@ my @IO_CALLS = (
                 ['ml_read',  'read',  4, 3,     2],
                 ['ml_write', 'write', 5, 3,     2],
                 ['ml_fsync', 'fsync', 1, undef, undef],
+                ['ml_flush', 'flush', 0, undef, undef],
                 ['ml_close', 'close', 1, undef, undef],
 );
 
@@ -3134,9 +3136,11 @@ my @SEND_CALLS = (
                   ['afp_read',           'read',  1, 2, 3, 1],
                   ['afp_readext',        'read',  1, 2, 3, 0],
                   ['afp_readext_async',  'read',  2, 3, 4, 0],
+                  ['afp_readext_ask',    'read',  1, 3, 4, 0],
                   ['afp_write',          'write', 1, 3, 4, 1],
                   ['afp_writeext',       'write', 1, 3, 4, 0],
                   ['afp_writeext_async', 'write', 2, 4, 5, 0],
+                  ['afp_writeext_ask',   'write', 1, 3, 4, 0],
 );
 
 # what a library is taken to export when its symbols were not listed

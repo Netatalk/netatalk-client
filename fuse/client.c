@@ -646,34 +646,31 @@ static int start_foreground_daemon(const char *mountpoint)
 /*!
  * @brief Ask the daemon of a mount in the foreground to unmount it
  *
- * The daemon unmounts as at afpc fs unmount; with libfuse 3 outside macOS
- * it logs out and ends with its last server.
- *
- * @returns 1 once the daemon has unmounted, 0 when it has not
+ * With libfuse 3 outside macOS the daemon waits out a start or a suspend, then
+ * unmounts and ends with its last server; elsewhere the mount awaits umount(8).
  */
-static int unmount_foreground(void)
+static void unmount_foreground(void)
 {
     struct afpfsd_ipc_unmount_request request;
     char command[1 + sizeof(request)];
-    int unmounted = 0;
     int sock = connect_socket(foreground_socket);
 
     if (sock < 0) {
-        return 0;
+        return;
     }
 
     memset(&request, 0, sizeof(request));
     snprintf(request.mountpoint, sizeof(request.mountpoint), "%s",
              foreground_mountpoint);
+    request.unrefusable = 1;
     command[0] = AFPFSD_IPC_COMMAND_UNMOUNT;
     memcpy(command + 1, &request, sizeof(request));
 
     if (send_command(sock, command, (int) sizeof(command)) == 0) {
-        unmounted = read_response(sock) == AFPFSD_IPC_RESULT_OK;
+        read_response(sock);
     }
 
     close(sock);
-    return unmounted;
 }
 
 /*!
@@ -714,18 +711,8 @@ static int wait_foreground_daemon(int result)
             /* A second signal during the unmount ends the daemon at once,
              * a SIGHUP excepted. */
             sigprocmask(SIG_SETMASK, &waiting, NULL);
-            asked = unmount_foreground();
-#if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
-
-            /* A start still pending refuses the unmount, which goes again. */
-            if (!asked) {
-                sleep(1);
-            }
-
-#else
-            /* The daemon cannot unmount; its refusal points to umount(8). */
+            unmount_foreground();
             asked = 1;
-#endif
             sigprocmask(SIG_BLOCK, &held, NULL);
             continue;
         }
@@ -772,6 +759,15 @@ static void usage(void)
         "         -F, --flush-on-close       : flush a written file at its last close\n"
         "             --locking <yes|no>     : refuse a second open for\n"
         "                                      writing (default no)\n"
+        "             --readahead <count>    : requests a file's reads keep\n"
+        "                                      on their way, 0 (off) to 64\n"
+        "                                      (default 32)\n"
+        "             --writebehind <count>  : requests a file's writes keep\n"
+        "                                      on their way, 0 (off) to 64\n"
+        "                                      (default 32)\n"
+        "             --prefetch <quanta>    : quanta of the longest file\n"
+        "                                      read whole from its start,\n"
+        "                                      1 to 128 (default 1)\n"
         "             --foreground           : keep the mount's daemon under\n"
         "                                      afpc until the mount ends; the\n"
         "                                      mount point may be /dev/fd/N\n"
@@ -1080,6 +1076,63 @@ static int parse_locking(const char *value, int *enabled)
 }
 
 /*!
+ * @brief Read the value of a mount option that takes a count
+ *
+ * @param[in]     option  the option, below AFPFSD_IPC_COUNTS
+ * @param[in]     value   a count within the option's bounds
+ * @param[in,out] counts  the volume options' bits of the counts given so far
+ * @returns 0, or -1 after saying so for any other value
+ */
+static int parse_count(unsigned int option, const char *value,
+                       unsigned int *counts)
+{
+    const struct afpfsd_ipc_count *count = &afpfsd_ipc_counts[option];
+    char *end;
+    unsigned long n = strtoul(value, &end, 10);
+
+    if (*value < '0' || *value > '9' || *end != '\0' || n < count->least
+            || n > count->most) {
+        printf("The %s option takes %u to %u %s, not %s\n", count->name,
+               count->least, count->most, count->unit, value);
+        return -1;
+    }
+
+    afpfsd_ipc_set_count(counts, option, (unsigned int) n);
+    return 0;
+}
+
+/*!
+ * @brief Read a mount_afpfs option that takes a count, if it is one
+ *
+ * @param[in]     command  an option of -o, with its value if it has one
+ * @param[in,out] counts   the volume options' bits of the counts given so far
+ * @returns 1 for a count taken, 0 for another option, or -1 after saying why
+ */
+static int take_count_option(const char *command, unsigned int *counts)
+{
+    for (unsigned int i = 0; i < AFPFSD_IPC_COUNTS; i++) {
+        const struct afpfsd_ipc_count *option = &afpfsd_ipc_counts[i];
+        size_t len = strlen(option->name);
+
+        if (strncmp(command, option->name, len) != 0) {
+            continue;
+        }
+
+        if (command[len] == '=') {
+            return parse_count(i, command + len + 1, counts) < 0 ? -1 : 1;
+        }
+
+        if (command[len] == '\0') {
+            printf("The %s option needs a count of %s\n", option->name,
+                   option->unit);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
  * @brief Build the mount request of afpc fs mount from its command line
  *
  * Prompts for a password given as "-", or left empty with a user name.
@@ -1099,10 +1152,14 @@ static int do_mount(int argc, char **argv)
     int flush_on_close = 0;
     int locking = 0;
     int spec_end = 0;
+    unsigned int counts = 0;
     unsigned int uam_mask = default_uams_mask();
     const char *service_name = NULL;
     const char *volume_name = NULL;
-    enum { OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND };
+    enum {
+        OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND, OPT_READAHEAD,
+        OPT_WRITEBEHIND, OPT_PREFETCH
+    };
     struct option long_options[] = {
         {"afpversion", 1, 0, 'f'},
         {"volpass", 1, 0, 'P'},
@@ -1115,6 +1172,9 @@ static int do_mount(int argc, char **argv)
         {"service", 1, 0, 's'},
         {"volume", 1, 0, OPT_VOLUME},
         {"locking", 1, 0, OPT_LOCKING},
+        {"readahead", 1, 0, OPT_READAHEAD},
+        {"writebehind", 1, 0, OPT_WRITEBEHIND},
+        {"prefetch", 1, 0, OPT_PREFETCH},
         {"foreground", 0, 0, OPT_FOREGROUND},
         {"flush-on-close", 0, 0, 'F'},
         {0, 0, 0, 0},
@@ -1152,14 +1212,26 @@ static int do_mount(int argc, char **argv)
 
             break;
 
+        case OPT_READAHEAD:
+        case OPT_WRITEBEHIND:
+        case OPT_PREFETCH:
+            if (parse_count((unsigned int)(c - OPT_READAHEAD), optarg,
+                            &counts) < 0) {
+                return -1;
+            }
+
+            break;
+
         case OPT_FOREGROUND:
             foreground_mount = 1;
             break;
 
         case '?':
 
-            /* A --locking without its value would mount without the mode. */
-            if (optopt == OPT_LOCKING) {
+            /* A --locking without its value would mount without the mode,
+             * and an option without its count with the default. */
+            if (optopt == OPT_LOCKING || (optopt >= OPT_READAHEAD
+                                          && optopt <= OPT_PREFETCH)) {
                 return -1;
             }
 
@@ -1317,7 +1389,7 @@ static int do_mount(int argc, char **argv)
     }
 
     request.uam_mask = uam_mask;
-    request.volume_options = DEFAULT_MOUNT_FLAGS;
+    request.volume_options = DEFAULT_MOUNT_FLAGS | counts;
 
     if (flush_on_close) {
         request.volume_options |= VOLUME_EXTRA_FLAGS_FLUSH_ON_CLOSE;
@@ -1456,6 +1528,8 @@ static int handle_mount_afpfs(int argc, char *argv[])
     int readonly = 0;
     int flush_on_close = 0;
     int locking = 0;
+    unsigned int counts = 0;
+    int counted;
     int ret = -1;
     char *temp_url = NULL;
 
@@ -1548,6 +1622,10 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 if (parse_locking(command + 8, &locking) < 0) {
                     goto cleanup;
                 }
+            } else if ((counted = take_count_option(command, &counts)) != 0) {
+                if (counted < 0) {
+                    goto cleanup;
+                }
             } else if (strncmp(command, "attr_timeout=", 13) == 0
                        || strncmp(command, "entry_timeout=", 14) == 0
                        || strncmp(command, "negative_timeout=", 17) == 0) {
@@ -1587,7 +1665,7 @@ static int handle_mount_afpfs(int argc, char *argv[])
 
     afp_default_url(&req->url);
     req->changeuid = changeuid;
-    req->volume_options |= DEFAULT_MOUNT_FLAGS;
+    req->volume_options |= DEFAULT_MOUNT_FLAGS | counts;
 
     if (readonly) {
         req->volume_options |= VOLUME_EXTRA_FLAGS_READONLY;
@@ -1801,9 +1879,8 @@ static int read_response(int sock)
  * @param[in] argc      argument count
  * @param[in] argv      the arguments
  * @param[in] url_mode  1 for mount_afpfs's URL form
- * @returns the command's result (0 for success), 1 when a foreground mount's
- *          daemon did not exit with status 0, 2 for unusable arguments, or
- *          -1 when no daemon answers
+ * @returns the command's result; 1 where bytes were lost or a foreground daemon
+ *          did not exit 0; 2 for unusable arguments; -1 when no daemon answers
  */
 static int afpc_fs_run(int argc, char *argv[], int url_mode)
 {
@@ -1840,7 +1917,7 @@ static int afpc_fs_run(int argc, char *argv[], int url_mode)
         return ret;
     }
 
-    /* A suspend, resume or unmount request holds the mount point alone. */
+    /* A suspend, resume or unmount request starts with the mount point. */
     if (mountpoint == NULL) {
         if (outgoing_buffer[0] == AFPFSD_IPC_COMMAND_MOUNT && outgoing_len > 1) {
             const struct afpfsd_ipc_mount_request *req =
@@ -1891,6 +1968,11 @@ static int afpc_fs_run(int argc, char *argv[], int url_mode)
 
     ret = read_response(sock);
     close(sock);
+
+    if (ret == AFPFSD_IPC_RESULT_UNMOUNTED_LOST) {
+        ret = 1;
+    }
+
     return foreground_mount ? wait_foreground_daemon(ret) : ret;
 }
 

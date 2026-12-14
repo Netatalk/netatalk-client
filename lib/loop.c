@@ -229,6 +229,8 @@ void signal_main_thread(void)
 }
 
 static int ending = 0;
+/* Set once, before the loop's end that the exit's hook made */
+static int hook_returned = 0;
 
 /*!
  * @brief Run the front end's exit hook once, then end the loop
@@ -248,9 +250,20 @@ void *just_end_it_now(void *ignore _U_)
         libafpclient->forced_ending_hook();
     }
 
+    __atomic_store_n(&hook_returned, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&exit_program, 2, __ATOMIC_RELEASE);
     signal_main_thread();
     return NULL;
+}
+
+/*!
+ * @brief Whether the loop's end came from the exit's hook, once it returned
+ *
+ * @returns 1 where it did, else 0
+ */
+int loop_hook_returned(void)
+{
+    return __atomic_load_n(&hook_returned, __ATOMIC_ACQUIRE);
 }
 
 /*This is a hack to handle a problem where the first pthread_kill doesnt' work*/
@@ -368,7 +381,10 @@ void loop_end_generation(struct afp_server *s, unsigned int generation,
 {
     int saved_errno = errno;
     int fd = -1;
+    int replaced = 0;
+    int wakes;
     afpc_dsi_end_ring(s, generation, error);
+    afpc_point(AFPC_POINT_END_RING, s);
     afp_lock_server_list();
 
     if (afp_server_connection_generation(s) == generation) {
@@ -378,6 +394,7 @@ void loop_end_generation(struct afp_server *s, unsigned int generation,
     afp_unlock_server_list();
 
     if (fd >= 0) {
+        afpc_point(AFPC_POINT_END_DESCRIPTOR, s);
         loop_close_descriptor(s, fd);
     }
 
@@ -388,11 +405,21 @@ void loop_end_generation(struct afp_server *s, unsigned int generation,
     if (afp_server_connection_generation(s) == generation &&
             (s->connect_state == SERVER_STATE_CONNECTED ||
              s->connect_state == SERVER_STATE_CONNECTING)) {
+        replaced = s->connect_state;
         __atomic_store_n(&s->connect_state, SERVER_STATE_DISCONNECTED,
                          __ATOMIC_RELEASE);
     }
 
     afp_unlock_server_list();
+    afpc_point(AFPC_POINT_END_WAKE, s);
+    /* A connecting connection's reconnect wakes its waiters at its end. */
+    wakes = replaced == SERVER_STATE_CONNECTED;
+
+    if (wakes) {
+        afp_server_wake_waiters();
+    }
+
+    afpc_point(wakes ? AFPC_POINT_END_WOKE : AFPC_POINT_END_QUIET, s);
     errno = saved_errno;
 }
 

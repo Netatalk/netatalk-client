@@ -169,9 +169,11 @@ together, and the low level, outside the volume's root and from AFP 3.1 on, asks
 directory's count, then the later pages ahead.
 
 The primitives are implemented in the lib/proto_*.c files, and both kinds are declared in
-lib/afp_internal.h. Besides the protocol layer, only the session layer's lib/afp.c, the event loop, the status
-text's request lines and the public transport's raw command call the DSI layer below it. The fork list and the
-mid level use two of its helpers, `afpc_dsi_fork()` and `afpc_dsi_unanswered()`.
+lib/afp_internal.h. Besides the protocol layer, only the session layer (lib/afp.c and its accessors in
+lib/afp_internal.h), the event loop, the status text's request lines and the public transport's raw command call
+the DSI layer below it. The reads ahead, the writes behind, the rings and the deferred sender call only its
+completion port. The fork list and the mid level use two of its helpers, `afpc_dsi_fork()` and
+`afpc_dsi_unanswered()`.
 
 You should almost never use this set of functions.
 
@@ -217,6 +219,43 @@ request's caller still waits for it, and restarts the clock. Every other expiry 
 request out on it fails with ETIMEDOUT. The loop tickles a connected connection that is not half-closed once
 its last frame is `DSI_TICKLE_WAIT` (30 seconds) old. The public transport's raw command takes its caller's
 timeout as its wait, up to 65,535 seconds: 0 is `DSI_REPLY_WAIT`, and a negative timeout no limit.
+
+### Read ahead and write behind
+
+A FUSE mount on AFP 3 or later reads ahead of a program that reads a file in order, and writes behind one that
+writes. Each server keeps two rings in lib/rings.c, fixed arrays reused by number: up to `AFP_RING_ENTRIES` (128)
+read-ahead windows and as many write-behind entries. Every request of a reader, a writer and the deferred sender
+takes a slot of the connection's one request ring: one ordered stream to the server.
+
+![Many readers and writers, two rings of windows and write-behind entries per server, and the connection's request
+ring, feeding one stream to afpd](developer/images/three-rings.png)
+
+A window is a fork's run of reads asked ahead: `readahead` places, 32 by default, each asking one quantum. A
+reader opens one at a read of 64 KiB or more, after 64 KiB read in a row, or at a read at the start of a file of
+`prefetch` quanta or fewer. The deferred sender then asks ahead; the event loop receives each reply straight into
+its place's quantum, taken from the server's spare list, and the reader gives the quantum back once it has read
+it. A window closes at a read elsewhere, at a write's answer that meets its asked bytes, at a change of the file
+that an open, a stat or a listing records, at a reconnect, at the file's end, and at the close.
+
+A write-behind entry holds up to `writebehind` writes on their way, 32 by default, and a held run of one quantum. A
+`write(2)` returns once its bytes are sent or held; a failure answered afterwards fails the fork's later
+`write(2)`, `fsync(2)` and `close(2)`. FUSE's FLUSH, at each `close(2)`, lands what the fork holds. A `readahead`
+or `writebehind` of 0 turns that one off.
+
+The work no program waits for, a window's asks and an entry's held run, goes through the server's completion port
+in lib/dsi.c: a first-in, first-out queue of posts, one in each window, each entry and the server, that needs no
+allocation. One deferred sender per mount, lib/sender.c, takes the posts in order and does that work, with no
+timer. The figure below follows one window's reads and one entry's writes over time, down to each request's
+round trip.
+
+![The lives of the server, its connection, the deferred sender, an open fork, its windows and its write-behind
+entry on one time axis, with a window's places and an entry's writes magnified](developer/images/data-lifecycle.png)
+
+The policies sit in the low level, in the data lane: lib/ahead.c, lib/behind.c and lib/sender.c. The rings, the
+spare quanta and lib/turn.h's send turn, which keeps a fork's sends in order, sit in the shared lane.
+
+![Where each part sits in libafpclient's layers and lanes, and the calls between
+them](developer/images/data-and-layers-2.png)
 
 Other topics
 
@@ -357,10 +396,11 @@ Compared to a single shared daemon with per-mount multi threading or multiplexin
 1. Client connects to manager socket `afpfsd-501` (NULL mountpoint)
 2. Sends `AFP_SERVER_COMMAND_EXIT`
 3. Manager daemon:
-   - Answers at once, and stops listening
+   - Stops listening, and keeps the client's socket for its answer
    - Sends the exit command once to every daemon of its user: each daemon it started from its record, every
      other daemon socket from a scan of its user's sockets. It reads no answer: a mount daemon that reads the
-     command ends its sessions, unmounts and exits
+     command lands what its open files hold (`afp_server_exit_drain()`), ends its sessions, unmounts and
+     exits, with status 1 where the server did not acknowledge every written byte
    - Gives a daemon it started that cannot be told yet, its socket not made, gone or refusing, until two
      seconds into the exit to send its ready byte or to end. At the byte it connects again; one still refused
      at the two seconds gets one more connect, and one refused then is logged as giving no answer and sent
@@ -371,11 +411,15 @@ Compared to a single shared daemon with per-mount multi threading or multiplexin
      and the reap releases a mount that a daemon left. A daemon it did not start, a foreground mount's, is
      told and not waited for
    - At SIGINT or SIGTERM during the exit, sends SIGKILL to the daemons it started that still run
+   - Answers from the exit statuses of the daemons it started, reaped since the exit began: OK where each exited
+     0 and left no mount, else an error naming by mount point each daemon that ended otherwise and how, each
+     dead mount the reap could not release and each daemon a termination killed, as stopped; past the answer's
+     16 KiB, a count of those it does not name
    - Exits manager daemon
 
-Result: `afpc fs exit` returns at the manager's answer, before the daemons end. Unless a termination cuts it short, the
-manager ends once every daemon it started has ended and its mount is released. A daemon killed at the two seconds does
-not log its session out; a foreground mount's daemon ends on its own.
+Result: `afpc fs exit` returns once every daemon the manager started has ended, or at a termination, and names each
+one that did not end cleanly. A daemon killed at the two seconds does not log its session out; a foreground mount's
+daemon ends on its own, and shows lost bytes in its log and its exit status.
 
 **Key Functions**:
 
@@ -393,7 +437,7 @@ not log its session out; a foreground mount's daemon ends on its own.
   - Sends `AFP_SERVER_COMMAND_SPAWN_MOUNT` request
   - Manager spawns mount daemon with unique socket ID
 
-- `run_manager_daemon()` in `fuse/daemon.c`
+- `run_manager_daemon()` in `fuse/manager.c`
   - Listens on shared socket (e.g., `afpfsd-501`)
   - Handles `SPAWN_MOUNT`, `EXIT`, `PING` commands
   - Tracks child daemon PIDs in linked list

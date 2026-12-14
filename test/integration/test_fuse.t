@@ -25,6 +25,7 @@ use Getopt::Long qw(GetOptions);
 use IO::Handle;
 use IO::Select;
 use IO::Socket::INET;
+use IO::Socket::IP;
 use IO::Socket::UNIX;
 use Math::BigInt;
 use Time::HiRes ();
@@ -220,6 +221,17 @@ sub counts_after_release {
     BAIL_OUT("$closes FPCloseFork did not arrive");
 }
 
+# Return the bytes the mount has received once a file read since $before is
+# released and no request is out: the release ends its window's asks.
+sub received_after_release {
+    my ($before) = @_;
+    my $text;
+    counts_after_release($before, 1);
+    within(5, sub { ($text = status_text()) =~ /in queue: 0$/m })
+      or BAIL_OUT('requests stayed out after the release');
+    return ($text =~ /transfer: (\d+)\(rx\)/)[0];
+}
+
 # Write $bytes to $path in system calls of at most 1 MiB. Each four-byte word
 # holds, big-endian, the count of four-byte words before it, so data at a
 # wrong offset fails cmp.
@@ -412,6 +424,55 @@ sub within {
     }
 
     return 1;
+}
+
+# Check the suite's manager ends within $seconds; kill it and @others if not.
+sub manager_ends {
+    my ($name, $seconds, @others) = @_;
+    my $ended = within($seconds, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
+    ok($ended, $name);
+
+    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
+        kill 'KILL', $afpfsd_pid, @others;
+        waitpid($afpfsd_pid, 0);
+    }
+
+    undef $afpfsd_pid;
+}
+
+# Start afpc fs exit in the background, which answers once the manager's
+# daemons have ended; return its pid and the pipe of its output.
+sub exit_in_background {
+    pipe(my $out, my $in) or BAIL_OUT("Cannot make a pipe: $!");
+    my $pid = fork() // BAIL_OUT("Cannot fork afpc: $!");
+
+    if ($pid == 0) {
+        close $out;
+        open(STDOUT, '>&', $in) or die "stdout: $!";
+        open(STDERR, '>&', $in) or die "stderr: $!";
+        exec('afpc', 'fs', 'exit') or die "exec afpc: $!";
+    }
+
+    close $in;
+    return ($pid, $out);
+}
+
+# Wait up to $seconds for a background afpc fs exit; return its exit status
+# (128 plus a signal that ended it; undef where it did not end) and output.
+sub exit_answer {
+    my ($pid, $out, $seconds) = @_;
+    my $ended  = within($seconds, sub { waitpid($pid, WNOHANG) == $pid });
+    my $status = !$ended ? undef : $? & 127 ? 128 + ($? & 127) : $? >> 8;
+
+    if (!$ended) {
+        kill 'KILL', $pid;
+        waitpid($pid, 0);
+    }
+
+    my $text = do { local $/; <$out> }
+      // '';
+    close $out;
+    return ($status, $text);
 }
 
 # Return the pids of the running mount daemons.
@@ -2840,7 +2901,7 @@ unmount_or_bail('fuse_appledouble_listing: unmount succeeds');
     mount_or_bail('fuse_command_unterminated: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     my $socket = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => mount_socket($mnt_dir))
       or BAIL_OUT("Cannot connect to the mount's daemon: $!");
-    syswrite($socket, pack('C', 6) . ('x' x 255));
+    syswrite($socket, pack('C', 6) . ('x' x 255) . "\0");
     my $read = IO::Select->new($socket)->can_read(5) ? sysread($socket, my $answer, 8) : -1;
     is($read, 0, 'fuse_command_unterminated: the daemon ends the connection unanswered');
     close $socket;
@@ -3179,9 +3240,9 @@ SKIP: {
     unlink $other_path;
     my $other = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $other_path, Listen => 1)
       or BAIL_OUT("Cannot listen on $other_path: $!");
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_own_user: afpc fs exit succeeds');
-    ok(within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid }), 'fuse_exit_own_user: the manager ends');
-    undef $afpfsd_pid;
+    my ($status) = exit_answer(exit_in_background(), 10);
+    is($status, 0, 'fuse_exit_own_user: afpc fs exit succeeds');
+    manager_ends('fuse_exit_own_user: the manager ends', 5);
     $other->blocking(0);
     ok(!defined($other->accept()), 'fuse_exit_own_user: the other user\'s socket takes no connection');
     close $other;
@@ -3194,9 +3255,9 @@ SKIP: {
 # and output, so $(...) around the mount ends when the mount returns.
 # -----------------------------------------------------------------------
 {
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_manager_detached: the suite\'s manager exits');
-    ok(within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid }), 'fuse_manager_detached: it ends');
-    undef $afpfsd_pid;
+    my ($status) = exit_answer(exit_in_background(), 10);
+    is($status, 0, 'fuse_manager_detached: the suite\'s manager exits');
+    manager_ends('fuse_manager_detached: it ends', 5);
     my $read = eval {
         local $SIG{ALRM} = sub { die "timeout\n" };
         alarm 20;
@@ -3215,7 +3276,7 @@ SKIP: {
     }
     unmount_or_bail('fuse_manager_detached: the mount unmounts')
       if !-r '/proc/self/mounts' || fuse_mounted();
-    system('afpc', 'fs', 'exit');
+    exit_answer(exit_in_background(), 10);
     # The manager the mount started removes its socket as it ends.
     my $manager_socket = sprintf('/tmp/afp_server-%d', $>);
     within(15, sub { !-e $manager_socket });
@@ -3235,15 +3296,16 @@ SKIP: {
     unmount_or_bail('fuse_manager_restart: the mount unmounts');
 }
 
-# Start afpc fs mount --foreground on a path, $mnt_dir by default, and return
-# its pid.
+# Start afpc fs mount --foreground on a path, $mnt_dir by default, with its
+# output to a file, /dev/null by default, and return its pid.
 sub foreground_mount {
     my $path = shift  // $mnt_dir;
+    my $said = shift  // '/dev/null';
     my $afpc = fork() // BAIL_OUT("Cannot fork afpc: $!");
 
     if ($afpc == 0) {
-        open(STDOUT, '>',  '/dev/null') or die "stdout: $!";
-        open(STDERR, '>&', \*STDOUT)    or die "stderr: $!";
+        open(STDOUT, '>',  $said)    or die "stdout: $!";
+        open(STDERR, '>&', \*STDOUT) or die "stderr: $!";
         exec(
               'afpc', 'fs', 'mount', '--foreground', '--user', $AFP_USER, '--pass', $AFP_PASS, "$AFP_HOST:$AFP_VOL",
               $path
@@ -3255,7 +3317,7 @@ sub foreground_mount {
 
 # -----------------------------------------------------------------------
 # fuse_foreground_dead: a foreground mount whose daemon a SIGTERM ends, as a
-# cgroup stop does, leaves a dead mount; the next one releases it and runs.
+# cgroup stop does, ends afpc with status 1; the next one releases it and runs.
 # -----------------------------------------------------------------------
 SKIP: {
     skip 'the mount table is read from /proc/self/mounts', 3 unless -r '/proc/self/mounts';
@@ -3264,7 +3326,8 @@ SKIP: {
        'fuse_foreground_dead: a foreground mount runs');
     chomp(my @daemons = `pgrep -P $afpc afpfsd`);
     kill 'TERM', @daemons;
-    ok(within(5, sub { waitpid($afpc, WNOHANG) == $afpc }), 'fuse_foreground_dead: afpc ends with its daemon');
+    ok(within(5, sub { waitpid($afpc, WNOHANG) == $afpc }) && $? >> 8 == 1,
+       'fuse_foreground_dead: afpc ends with its daemon, which the signal ended with status 1');
     $afpc = foreground_mount();
     ok(within(10, sub { fuse_mounted() && opendir(my $dh, $mnt_dir) }),
        'fuse_foreground_dead: the next foreground mount runs');
@@ -3327,7 +3390,7 @@ SKIP: {
         # The unmount afpc sends the manager when no daemon listens.
         my $manager = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => sprintf('/tmp/afp_server-%d', $>))
           or POSIX::_exit(1);
-        syswrite($manager, pack('C Z255', 6, $mnt_dir));
+        syswrite($manager, pack('C Z255 C', 6, $mnt_dir, 0));
         POSIX::_exit(sysread($manager, my $header, 8) == 8 ? 0 : 1);
     }
 
@@ -3356,16 +3419,9 @@ SKIP: {
     my @before = afpd_pids_besides();
     mount_or_bail('fuse_exit_logout: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     ok(scalar afpd_pids_besides(@before), 'fuse_exit_logout: the mount\'s session has an afpd');
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_logout: afpc fs exit succeeds');
-    my $ended = within(10, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_logout: the manager ends');
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid, mount_daemons();
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
+    my ($status) = exit_answer(exit_in_background(), 10);
+    is($status, 0, 'fuse_exit_logout: afpc fs exit succeeds');
+    manager_ends('fuse_exit_logout: the manager ends', 10, mount_daemons());
     ok(within(2, sub { !afpd_pids_besides(@before) }), 'fuse_exit_logout: the exit ends the session\'s afpd');
     clear_mnt_dir();
     start_afpfsd_manager();
@@ -3376,30 +3432,31 @@ SKIP: {
 # exit waits for its stopped daemon runs on, and the wait has no timer.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip 'the mount table is read from /proc/self/mounts', 8 unless -r '/proc/self/mounts';
+    skip 'the mount table is read from /proc/self/mounts', 10 unless -r '/proc/self/mounts';
     my $other = getcwd() . '/afpfs_mnt_exit';
     mkdir $other;
     mount_or_bail('fuse_exit_spares_foreground: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     my @daemons = mount_daemons();
     my %stopped = map { $_ => 1 } @daemons;
     kill 'STOP', @daemons;
+    # The exit's scan ends at this socket; one made after the scan is not told.
+    my $after_path = sprintf('/tmp/afp_server-%d-z', $>);
+    unlink $after_path;
+    my $after = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $after_path, Listen => 5)
+      or BAIL_OUT("Cannot listen on $after_path: $!");
     my $asked = Time::HiRes::time();
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_spares_foreground: afpc fs exit succeeds');
+    my @exit  = exit_in_background();
+    ok(IO::Select->new($after)->can_read(5), 'fuse_exit_spares_foreground: the exit\'s scan has passed');
     my $afpc = foreground_mount($other);
     ok(within(10, sub { fuse_mounted($other) && opendir(my $dh, $other) }),
        'fuse_exit_spares_foreground: a foreground mount runs');
     my $waiting = !within($asked + 15 - Time::HiRes::time(), sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
     ok($waiting, 'fuse_exit_spares_foreground: the manager still waits for its stopped daemon 15 s after the exit');
     kill 'TERM', $afpfsd_pid if $waiting;
-    my $ended = $waiting && within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_spares_foreground: a termination signal ends the manager');
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
+    manager_ends('fuse_exit_spares_foreground: a termination signal ends the manager', $waiting ? 5 : 0);
+    my ($status, $said) = exit_answer(@exit, 5);
+    is($status, 1, 'fuse_exit_spares_foreground: the exit fails');
+    like($said, qr/The daemon of \Q$mnt_dir\E was stopped/, 'fuse_exit_spares_foreground: naming the stopped daemon');
     ok(
        within(
               5,
@@ -3421,6 +3478,8 @@ SKIP: {
         waitpid($afpc, 0);
     }
 
+    close $after;
+    unlink $after_path;
     system('fusermount3', '-u', '-z', $other) if fuse_mounted($other);
     rmdir $other;
     clear_mnt_dir();
@@ -3431,7 +3490,7 @@ SKIP: {
 # fuse_exit_full_queue: the exit kills its own daemon whose queue stays full.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip 'the mount table is read from /proc/self/mounts', 9 unless -r '/proc/self/mounts';
+    skip 'the mount table is read from /proc/self/mounts', 10 unless -r '/proc/self/mounts';
     mount_or_bail('fuse_exit_full_queue: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     my @daemons = mount_daemons();
     is(scalar @daemons, 1, 'fuse_exit_full_queue: one daemon serves the mount');
@@ -3440,7 +3499,7 @@ SKIP: {
     is($refusal, Errno::EAGAIN(), 'fuse_exit_full_queue: the stopped daemon\'s listen queue fills');
     my $offset = $AFP_FUSE_DEBUG_LOG ? -s $AFP_FUSE_DEBUG_LOG : 0;
     my $start  = Time::HiRes::time();
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_full_queue: afpc fs exit succeeds');
+    my @exit   = exit_in_background();
     my $killed = within(
                         10,
                         sub {
@@ -3451,16 +3510,12 @@ SKIP: {
     ok($killed, 'fuse_exit_full_queue: the manager kills the stopped daemon');
     cmp_ok($took, '>=', 1.5,
            sprintf('fuse_exit_full_queue: the kill comes once the 2 s have passed, at %.1f s', $took));
-    my $ended = within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_full_queue: the manager ends');
+    my ($status, $said) = exit_answer(@exit, 5);
+    is($status, 1, 'fuse_exit_full_queue: afpc fs exit answers, and fails');
+    like( $said, qr/The daemon of \Q$mnt_dir\E ended with signal 9/,
+          'fuse_exit_full_queue: naming the daemon the kill ended by its signal');
+    manager_ends('fuse_exit_full_queue: the manager ends', 5);
     kill 'KILL', @daemons unless $killed;
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
 
   SKIP: {
         skip $DEBUG_LOG_SKIP, 1 unless $AFP_FUSE_DEBUG_LOG;
@@ -3489,20 +3544,14 @@ SKIP: {
       or BAIL_OUT("Cannot listen on $started_path: $!");
     my $unrecorded = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $unrecorded_path, Listen => 5)
       or BAIL_OUT("Cannot listen on $unrecorded_path: $!");
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_told_once: afpc fs exit succeeds');
+    my @exit = exit_in_background();
     my $told = IO::Select->new($started)->can_read(5) ? 1 : 0;
     ok($told, 'fuse_exit_told_once: the exit tells the daemon it started');
     # The daemon, which its socket's path does not reach, ends at its unmount.
     system('fusermount3', '-u', $mnt_dir);
-    my $ended = within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_told_once: the manager ends once that daemon has');
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid, mount_daemons();
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
+    my ($status) = exit_answer(@exit, 10);
+    is($status, 0, 'fuse_exit_told_once: afpc fs exit succeeds once that daemon has exited 0');
+    manager_ends('fuse_exit_told_once: the manager ends once that daemon has', 5, mount_daemons());
     is_deeply([taken_bytes($started)],    [$EXIT_BYTE], 'fuse_exit_told_once: the daemon it started is told once');
     is_deeply([taken_bytes($unrecorded)], [$EXIT_BYTE], 'fuse_exit_told_once: a daemon it did not start is told once');
     close $started;
@@ -3532,7 +3581,7 @@ SKIP: {
       or BAIL_OUT("Cannot listen on $after_path: $!");
     my $offset = $AFP_FUSE_DEBUG_LOG ? -s $AFP_FUSE_DEBUG_LOG : 0;
     my $start  = Time::HiRes::time();
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_second_connect: afpc fs exit succeeds');
+    my @exit   = exit_in_background();
     my $passed = IO::Select->new($after)->can_read(5) ? 1 : 0;
     ok($passed, 'fuse_exit_second_connect: the exit\'s scan reaches a socket after the daemon\'s');
     close $_ for @$held;
@@ -3542,15 +3591,9 @@ SKIP: {
     ok($told, 'fuse_exit_second_connect: the daemon is told and ends with its mount');
     cmp_ok($took, '>=', 1.5,
            sprintf('fuse_exit_second_connect: the second connect comes once the 2 s have passed, at %.1f s', $took));
-    my $ended = within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_second_connect: the manager ends');
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
+    my ($status) = exit_answer(@exit, 5);
+    is($status, 0, 'fuse_exit_second_connect: afpc fs exit then succeeds');
+    manager_ends('fuse_exit_second_connect: the manager ends', 5);
 
   SKIP: {
         skip $DEBUG_LOG_SKIP, 1 unless $AFP_FUSE_DEBUG_LOG;
@@ -3589,8 +3632,9 @@ SKIP: {
     start_afpfsd_manager(POSIX::SIGCHLD(), POSIX::SIGTERM());
     mount_or_bail('fuse_exit_blocked_signals: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     my @daemons = mount_daemons();
-    is(scalar @daemons,              1, 'fuse_exit_blocked_signals: one daemon serves the mount');
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_blocked_signals: afpc fs exit succeeds');
+    is(scalar @daemons, 1, 'fuse_exit_blocked_signals: one daemon serves the mount');
+    my ($status) = exit_answer(exit_in_background(), 10);
+    is($status, 0, 'fuse_exit_blocked_signals: afpc fs exit succeeds');
     my $gone = within(
                       10,
                       sub {
@@ -3598,16 +3642,8 @@ SKIP: {
                       }
     );
     ok($gone, 'fuse_exit_blocked_signals: the daemon ends');
-    my $ended = within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_blocked_signals: the manager ends once its daemon has');
+    manager_ends('fuse_exit_blocked_signals: the manager ends once its daemon has', 5);
     kill 'KILL', @daemons unless $gone;
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
     clear_mnt_dir();
     start_afpfsd_manager();
 }
@@ -3630,20 +3666,15 @@ SKIP: {
     unlink $scan_path;
     my $scan = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $scan_path, Listen => 5)
       or BAIL_OUT("Cannot listen on $scan_path: $!");
-    is(system('afpc', 'fs', 'exit'), 0, 'fuse_exit_term_blocked: afpc fs exit succeeds');
+    my @exit    = exit_in_background();
     my $waiting = IO::Select->new($scan)->can_read(5)
       && !within(1, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
     ok($waiting, 'fuse_exit_term_blocked: the manager still waits 1 s after its exit\'s scan');
     kill 'TERM', $afpfsd_pid if $waiting;
-    my $ended = $waiting && within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_term_blocked: a termination signal ends the manager');
-
-    if (!$ended && waitpid($afpfsd_pid, WNOHANG) == 0) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
-    }
-
-    undef $afpfsd_pid;
+    manager_ends('fuse_exit_term_blocked: a termination signal ends the manager', $waiting ? 5 : 0);
+    my ($status, $said) = exit_answer(@exit, 5);
+    ok(($status // -1) == 1 && $said =~ /The daemon of \Q$mnt_dir\E was stopped/,
+       'fuse_exit_term_blocked: the exit fails, naming the stopped daemon');
     my $killed = within(
                         5,
                         sub {
@@ -3663,7 +3694,7 @@ SKIP: {
 # signal ends its daemons too.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip 'the manager\'s descriptors are read from /proc', 4 unless -d "/proc/$afpfsd_pid/fd";
+    skip 'the manager\'s descriptors are read from /proc', 5 unless -d "/proc/$afpfsd_pid/fd";
 
     mount_or_bail('fuse_exit_after_term: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     my $open  = sub { scalar(() = glob("/proc/$afpfsd_pid/fd/*")) };
@@ -3678,20 +3709,24 @@ SKIP: {
         local $SIG{PIPE} = 'IGNORE';
         syswrite($asker, pack('C', $EXIT_BYTE));
     }
-    my $answered = $accepted && (sysread($asker, my $header, 8) // 0) == 8;
-    close $asker;
-    my $ended = within(5, sub { waitpid($afpfsd_pid, WNOHANG) == $afpfsd_pid });
-    ok($ended, 'fuse_exit_after_term: the manager ends');
+    my ($result, $len, $text) = (-1, 0, '');
 
-    if (!$ended) {
-        kill 'KILL', $afpfsd_pid;
-        waitpid($afpfsd_pid, 0);
+    # The answer comes once the termination has stopped the daemons.
+    if ($accepted && IO::Select->new($asker)->can_read(10) && (sysread($asker, my $header, 8) // 0) == 8) {
+        ($result, $len) = unpack('C x3 L', $header);
+        1 while length $text < $len
+          && IO::Select->new($asker)->can_read(5)
+          && sysread($asker, $text, $len - length $text, length $text);
     }
 
-    undef $afpfsd_pid;
+    my $answered = $result >= 0;
+    close $asker;
+    manager_ends('fuse_exit_after_term: the manager ends', 5);
 
   SKIP: {
-        skip 'the manager gave the client up before its command came', 1 unless $answered;
+        skip 'the manager gave the client up before its command came', 2 unless $answered;
+        ok($result == 1 && $text =~ /The daemon of \Q$mnt_dir\E was stopped/,
+           'fuse_exit_after_term: the exit fails, naming the daemon the termination stopped');
         ok(within(5, sub { !mount_daemons() }), 'fuse_exit_after_term: the answered exit ends its daemon');
     }
 
@@ -3716,6 +3751,744 @@ SKIP: {
     my $text = do { local $/; <$status> };
     close $status;
     like($text, qr/^Manager daemon: /m, 'fuse_manager_held: the manager answers once it runs again');
+}
+
+# The share's directory on the server, which afpd serves on this host.
+my $SHARE_DIR  = '/mnt/afpfs';
+my $SHARE_SKIP = 'the share\'s directory is not on this host';
+
+# Return the pid and release pipe of a child that locks the first $len bytes of
+# the server's copy of $name, where afpd, which locks each write, refuses one.
+sub lock_on_server {
+    my ($name, $len) = @_;
+    pipe(my $ready_r,   my $ready_w)   or BAIL_OUT("Cannot make a pipe: $!");
+    pipe(my $release_r, my $release_w) or BAIL_OUT("Cannot make a pipe: $!");
+    my $pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+    if ($pid == 0) {
+        close $ready_r;
+        close $release_w;
+        sysopen(my $fh, "$SHARE_DIR/$name", O_RDWR) or POSIX::_exit(1);
+        # struct flock of 64-bit Linux: type, whence, start, length, pid.
+        my $lock = pack('s s x4 q q l x4', Fcntl::F_WRLCK(), Fcntl::SEEK_SET(), 0, $len, 0);
+        fcntl($fh, Fcntl::F_SETLK(), $lock) or POSIX::_exit(2);
+        syswrite($ready_w, 'x');
+        sysread($release_r, my $byte, 1);
+        POSIX::_exit(0);
+    }
+
+    close $ready_w;
+    close $release_r;
+    sysread($ready_r, my $ready, 1) == 1 or BAIL_OUT("The lock on $SHARE_DIR/$name was not taken");
+    close $ready_r;
+    return ($pid, $release_w);
+}
+
+# Release a lock_on_server() child.
+sub unlock_on_server {
+    my ($pid, $release) = @_;
+    close $release;
+    waitpid($pid, 0);
+}
+
+# Open $mnt_dir/$name and write a short run that afpd refuses under a lock;
+# return the handle, whose fork failed, write(2)'s count and the lock.
+sub refused_write {
+    my ($name) = @_;
+    my $path = "$mnt_dir/$name";
+    sysopen(my $fh, $path, O_RDWR | O_CREAT | O_TRUNC) or BAIL_OUT("Cannot create $path: $!");
+    my @lock = lock_on_server($name, 1 << 20);
+    my $n    = syswrite($fh, 'x' x 100);
+    return ($fh, $n, @lock);
+}
+
+# -----------------------------------------------------------------------
+# fuse_lost: a write that returned before afpd refused it is a loss, for which
+# the daemon, afpc fs unmount and afpc fs exit all end with status 1.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 10 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    mount_or_bail('fuse_lost: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my ($fh, $n, @lock) = refused_write('lost.bin');
+    is($n, 100, 'fuse_lost: the write(2) returns its count');
+    my $said = `afpc fs unmount $mnt_dir 2>&1`;
+    is($? >> 8, 1, 'fuse_lost: afpc fs unmount exits 1');
+    like( $said, qr/Volume \Q$mnt_dir\E unmounted; 1 open file\(s\) had written bytes the server did not acknowledge/,
+          'fuse_lost: and says the volume unmounted with one file\'s bytes lost');
+    ok(within(5, sub { !mount_daemons() }), 'fuse_lost: the daemon ends');
+    close $fh;
+    unlock_on_server(@lock);
+    clear_mnt_dir();
+    mount_or_bail('fuse_lost: the volume mounts again', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    ($fh, $n, @lock) = refused_write('lost.bin');
+    my ($status, $text) = exit_answer(exit_in_background(), 20);
+    is($status, 1, 'fuse_lost: afpc fs exit exits 1');
+    like($text, qr/The daemon of \Q$mnt_dir\E exited with status 1/, 'fuse_lost: naming the daemon by its status 1');
+    manager_ends('fuse_lost: the manager ends', 5);
+    close $fh;
+    unlock_on_server(@lock);
+    unlink "$SHARE_DIR/lost.bin";
+    clear_mnt_dir();
+    start_afpfsd_manager();
+}
+
+# -----------------------------------------------------------------------
+# fuse_foreground_lost: a foreground mount stopped with a loss unmounts once,
+# and afpc returns the daemon's status, 1.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 4 unless -d $SHARE_DIR && -w $SHARE_DIR && -r '/proc/self/mounts';
+    my $said_at = tempdir(CLEANUP => 1) . '/said';
+    my $afpc    = foreground_mount($mnt_dir, $said_at);
+    ok(within(10, sub { fuse_mounted() && opendir(my $dh, $mnt_dir) }),
+       'fuse_foreground_lost: a foreground mount runs');
+    my ($fh, $n, @lock) = refused_write('lost.fg');
+    kill 'INT', $afpc;
+    ok(within(10, sub { waitpid($afpc, WNOHANG) == $afpc }) && $? >> 8 == 1,
+       'fuse_foreground_lost: afpc ends with status 1');
+    open(my $said_fh, '<', $said_at) or BAIL_OUT("Cannot read $said_at: $!");
+    my $said = do { local $/; <$said_fh> };
+    close $said_fh;
+    my $unmounted = () = $said =~ /Volume \Q$mnt_dir\E unmounted/g;
+    is($unmounted, 1, 'fuse_foreground_lost: having unmounted once');
+    ok(!fuse_mounted(), 'fuse_foreground_lost: the mount is released');
+    close $fh;
+    unlock_on_server(@lock);
+    unlink "$SHARE_DIR/lost.fg";
+
+    if (waitpid($afpc, WNOHANG) == 0) {
+        kill 'KILL', $afpc;
+        waitpid($afpc, 0);
+    }
+
+    clear_mnt_dir();
+}
+
+# -----------------------------------------------------------------------
+# fuse_flush: close(2) of a handle that never writes behind sends no FLUSH,
+# and one that may does; a mount that writes nothing behind gets none.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $DEBUG_LOG_SKIP,                         7 unless $AFP_FUSE_DEBUG_LOG;
+    skip 'Linux honours FOPEN_NOFLUSH from 5.16', 7 unless $^O eq 'linux';
+    my $flushes = sub {
+        my ($offset) = @_;
+        return scalar(() = daemon_log_since($offset) =~ /\*\*\* flush "\/flush\.txt"/g);
+    };
+    mount_or_bail('fuse_flush: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    write_bytes("$mnt_dir/flush.txt", 4096);
+    my $offset = -s $AFP_FUSE_DEBUG_LOG;
+    sysopen(my $fh, "$mnt_dir/flush.txt", O_RDONLY) or BAIL_OUT("Cannot open $mnt_dir/flush.txt: $!");
+    close $fh;
+    is($flushes->($offset), 0, 'fuse_flush: a read-only handle\'s close sends no FLUSH');
+    $offset = -s $AFP_FUSE_DEBUG_LOG;
+    sysopen($fh, "$mnt_dir/flush.txt", O_WRONLY) or BAIL_OUT("Cannot open $mnt_dir/flush.txt: $!");
+    close $fh;
+    is($flushes->($offset), 1, 'fuse_flush: a writer\'s close sends one');
+    unmount_or_bail('fuse_flush: the mount unmounts');
+    mount_or_bail(
+                  'fuse_flush: an AFP 2.2 mount succeeds',
+                  'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, '-f', '2.2', "$AFP_HOST:$AFP_VOL", $mnt_dir
+    );
+    $offset = -s $AFP_FUSE_DEBUG_LOG;
+    sysopen($fh, "$mnt_dir/flush.txt", O_WRONLY) or BAIL_OUT("Cannot open $mnt_dir/flush.txt: $!");
+    close $fh;
+    is($flushes->($offset), 0, 'fuse_flush: an AFP 2.2 mount, which writes nothing behind, takes no FLUSH');
+    unlink "$mnt_dir/flush.txt";
+    unmount_or_bail('fuse_flush: the AFP 2.2 mount unmounts');
+}
+
+# Start a relay to afpd that marks the first FPOpenVol reply read-only and
+# makes a resume open a new session; return its pid, port and liveness pipe.
+sub start_relay {
+    # An afp URL takes no port above 32767, where Linux's ephemeral ports start.
+    my $listener = IO::Socket::IP->new(LocalHost => '127.0.0.1', LocalPort => 10548, Listen => 4, ReuseAddr => 1)
+      or BAIL_OUT("Cannot listen for the relay: $!");
+    pipe(my $alive_r, my $alive_w) or BAIL_OUT("Cannot make a pipe: $!");
+    my $pid = fork() // BAIL_OUT("Cannot fork the relay: $!");
+
+    if ($pid) {
+        close $alive_r;
+        return ($pid, $listener->sockport, $alive_w);
+    }
+
+    close $alive_w;
+    # A child left by a bail-out holds no pipe that prove reads to its end.
+    open(STDOUT, '>', '/dev/null');
+    open(STDERR, '>', '/dev/null');
+    local $SIG{PIPE} = 'IGNORE';
+    my $ready = IO::Select->new($listener, $alive_r);
+    my (%peer, %bytes, %asked);
+    my $marked = 0;
+
+    while (1) {
+        for my $fh ($ready->can_read) {
+            POSIX::_exit(0) if $fh == $alive_r;
+
+            if ($fh == $listener) {
+                my $client = $listener->accept;
+                my $server = IO::Socket::IP->new(PeerHost => $AFP_HOST, PeerPort => 548) or POSIX::_exit(1);
+                @peer{$client, $server}  = ($server, $client);
+                @bytes{$client, $server} = ('', '');
+                $ready->add($client, $server);
+                next;
+            }
+
+            next unless $ready->exists($fh);
+            my $to = $peer{$fh};
+
+            if (!sysread($fh, $bytes{$fh}, 65536, length $bytes{$fh})) {
+                $ready->remove($fh, $to);
+                close $fh;
+                close $to;
+                next;
+            }
+
+            # A header: flags, command, request ID, offset, data length, reserved.
+            while (length $bytes{$fh} >= 16) {
+                my ($reply, $command, $id, $length) = unpack('C C n x4 N', $bytes{$fh});
+                last if length $bytes{$fh} < 16 + $length;
+                my $frame = substr($bytes{$fh}, 0, 16 + $length, '');
+                my $afp   = !$reply && $command == 2 ? ord(substr($frame, 16, 1)) : 0;
+
+                # A DSICommand's (2) FPOpenVol (24): its reply's attributes follow its bitmap.
+                if ($afp == 24) {
+                    $asked{$to}{$id} = 1;
+                } elsif ($reply && delete $asked{$fh}{$id} && !$marked++) {
+                    vec($frame, 19, 8) |= 1;
+                } elsif ($afp == 65) {
+                    # FPDisconnectOldSession's token length 0, which afpd refuses at once.
+                    vec($frame, 5, 32) = 0;
+                }
+
+                print {$to} $frame;
+            }
+        }
+    }
+}
+
+# -----------------------------------------------------------------------
+# fuse_share_made_writable: a share read-only at the mount keeps the FLUSH
+# callback: once a resume finds it writable, close(2) reports a refused write.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 4 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    my ($relay, $port, $relay_alive) = start_relay();
+    my $url = sprintf(
+                      'afp://%s:%s@127.0.0.1:%d/%s',
+                      url_escape_component($AFP_USER),
+                      url_escape_component($AFP_PASS),
+                      $port, $AFP_VOL
+    );
+    mount_or_bail('fuse_share_made_writable: a mount through the relay succeeds', 'mount_afpfs', $url, $mnt_dir);
+    ok(!sysopen(my $fh, "$mnt_dir/writable.bin", O_WRONLY | O_CREAT) && $!{EROFS},
+       'fuse_share_made_writable: the share, marked read-only, refuses a write open');
+    system('afpc', 'fs', 'suspend', $mnt_dir) == 0 or BAIL_OUT('fuse_share_made_writable: the suspend failed');
+    system('afpc', 'fs', 'resume',  $mnt_dir) == 0 or BAIL_OUT('fuse_share_made_writable: the resume failed');
+    my ($writer, undef, @lock) = refused_write('writable.bin');
+    ok(!close($writer) && $!{EBUSY}, 'fuse_share_made_writable: close(2) reports the write afpd refused')
+      or diag("close(2): $!");
+    unlock_on_server(@lock);
+    unlink "$SHARE_DIR/writable.bin";
+    unmount_or_bail('fuse_share_made_writable: the mount unmounts');
+    kill 'TERM', $relay;
+    waitpid($relay, 0);
+    close $relay_alive;
+}
+
+# -----------------------------------------------------------------------
+# fuse_counts: readahead and writebehind take 0 (off) to 64 requests, prefetch 1
+# to 128 quanta, each shown in the status; another count, or none, is refused.
+# -----------------------------------------------------------------------
+{
+    mount_or_bail('fuse_counts: a mount without the options succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $quantum = server_quantum();
+    my $status  = status_text();
+    my $whole   = 'prefetch: files to ' . ($quantum >> 10) . ' KiB';
+    like($status, qr/^\s+readahead: 32 requests$/m,   'fuse_counts: a mount without the options reads 32 ahead');
+    like($status, qr/^\s+writebehind: 32 requests$/m, 'fuse_counts: and writes 32 behind');
+    like($status, qr/^\s+\Q$whole\E$/m,               'fuse_counts: and reads whole a file of a quantum');
+    unmount_or_bail('fuse_counts: the mount without the options unmounts');
+
+    for my $option (
+                    ['readahead',   0, 64,  sub {"readahead: $_[0] requests"}],
+                    ['writebehind', 0, 64,  sub {"writebehind: $_[0] requests"}],
+                    ['prefetch',    1, 128, sub { 'prefetch: files to ' . ($_[0] * $quantum >> 10) . ' KiB' }]
+    ) {
+        my ($name, $least, $most, $line) = @$option;
+        my $over = $most + 1;
+
+        for my $value (($least > 0 ? ('0') : ()), $over, 'x', '') {
+            refused_mount("fuse_counts: mount_afpfs -o refuses $name=$value", 'mount_afpfs', '-o', "$name=$value",
+                          $AFP_AUTH_URL);
+        }
+
+        refused_mount("fuse_counts: mount_afpfs -o refuses $name without a count", 'mount_afpfs', '-o', $name,
+                      $AFP_AUTH_URL);
+        refused_mount(
+                      "fuse_counts: afpc fs mount refuses --$name $over",
+                      'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, "--$name", $over, "$AFP_HOST:$AFP_VOL"
+        );
+        # Last, or the option would take the mount point for its count.
+        my $countless = system('afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, "$AFP_HOST:$AFP_VOL", $mnt_dir,
+                               "--$name");
+        is($countless, 2 << 8, "fuse_counts: afpc fs mount refuses --$name without a count");
+        unmount_or_bail("fuse_counts: the mount --$name made unmounts") if $countless == 0;
+
+        for my $count (1, 2, $most) {
+            my $want = $line->($count);
+            mount_or_bail(
+                          "fuse_counts: a mount with $name=$count succeeds",
+                          'mount_afpfs', '-o', "$name=$count", $AFP_AUTH_URL, $mnt_dir
+            );
+            like(status_text(), qr/^\s+\Q$want\E$/m, "fuse_counts: the status shows $name=$count");
+            unmount_or_bail("fuse_counts: the mount with $name=$count unmounts");
+        }
+
+        my $want = $line->(3);
+        mount_or_bail(
+                      "fuse_counts: afpc fs mount takes --$name 3",
+                      'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, "--$name", '3', "$AFP_HOST:$AFP_VOL",
+                      $mnt_dir
+        );
+        like(status_text(), qr/^\s+\Q$want\E$/m, "fuse_counts: the status shows the $name afpc fs mount was given");
+        unmount_or_bail("fuse_counts: the mount afpc made with --$name unmounts");
+    }
+
+    for my $off (
+                 ['readahead',   qr/^\s+(?:readahead|prefetch): /m, 'writebehind: 32 requests'],
+                 ['writebehind', qr/^\s+writebehind: /m,            'readahead: 32 requests']
+    ) {
+        my ($name, $lines, $other) = @$off;
+        mount_or_bail("fuse_counts: a mount with $name=0 succeeds", 'mount_afpfs', '-o', "$name=0", $AFP_AUTH_URL,
+                      $mnt_dir);
+        $status = status_text();
+        unlike($status, $lines, "fuse_counts: $name=0 turns it off");
+        like($status, qr/^\s+\Q$other\E$/m, "fuse_counts: $name=0 leaves the other count at its default");
+        unmount_or_bail("fuse_counts: the mount with $name=0 unmounts");
+        mount_or_bail(
+                      "fuse_counts: afpc fs mount takes --$name 0",
+                      'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, "--$name", '0', "$AFP_HOST:$AFP_VOL",
+                      $mnt_dir
+        );
+        unlike(status_text(), $lines, "fuse_counts: --$name 0 turns it off");
+        unmount_or_bail("fuse_counts: the mount afpc made with --$name 0 unmounts");
+    }
+
+    my $bytes = 12 << 20;
+    my $local = tempdir(CLEANUP => 1) . '/counts.bin';
+    mount_or_bail(
+                  'fuse_counts: a mount with the most of each succeeds',
+                  'mount_afpfs', '-o', 'readahead=64,writebehind=64,prefetch=128', $AFP_AUTH_URL, $mnt_dir
+    );
+    $status = status_text();
+    like($status, qr/^\s+readahead: 64 requests$/m,   'fuse_counts: the status shows the most reads');
+    like($status, qr/^\s+writebehind: 64 requests$/m, 'fuse_counts: and the most writes');
+    write_bytes($local,                $bytes);
+    write_bytes("$mnt_dir/counts.bin", $bytes);
+    ok(same_bytes($local, "$mnt_dir/counts.bin", $bytes),
+       'fuse_counts: a file written and read at the most of each has its bytes');
+    unlink "$mnt_dir/counts.bin", $local;
+    unmount_or_bail('fuse_counts: the mount with the most of each unmounts');
+    mount_or_bail(
+                  'fuse_counts: a mount with both counts 0 succeeds',
+                  'mount_afpfs', '-o', 'readahead=0,writebehind=0', $AFP_AUTH_URL, $mnt_dir
+    );
+    unlike(status_text(), qr/^\s+(?:readahead|writebehind|prefetch): /m, 'fuse_counts: and shows none of them');
+    write_bytes($local,                $bytes);
+    write_bytes("$mnt_dir/counts.bin", $bytes);
+    ok(same_bytes($local, "$mnt_dir/counts.bin", $bytes),
+       'fuse_counts: a file written and read with both off has its bytes');
+    unlink "$mnt_dir/counts.bin", $local;
+    unmount_or_bail('fuse_counts: the mount with both counts 0 unmounts');
+    mount_or_bail(
+                  'fuse_counts: a mount with readahead=2 alone succeeds',
+                  'mount_afpfs', '-o', 'readahead=2', $AFP_AUTH_URL, $mnt_dir
+    );
+    like(status_text(), qr/^\s+writebehind: 32 requests$/m, 'fuse_counts: readahead leaves writebehind at its default');
+    unmount_or_bail('fuse_counts: the mount with readahead=2 alone unmounts');
+    mount_or_bail(
+                  'fuse_counts: an AFP 2.2 mount succeeds',
+                  'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, '-f', '2.2', "$AFP_HOST:$AFP_VOL", $mnt_dir
+    );
+    unlike(status_text(), qr/^\s+(?:readahead|writebehind|prefetch): /m,
+           'fuse_counts: an AFP 2.2 mount, which uses none of them, shows none');
+    unmount_or_bail('fuse_counts: the AFP 2.2 mount unmounts');
+}
+
+# -----------------------------------------------------------------------
+# fuse_write_behind: writes that return before the server has them read back
+# whole, show their length at once, and keep their order through two handles.
+# -----------------------------------------------------------------------
+mount_or_bail('fuse_write_behind: authenticated mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+
+{
+    my $local   = tempdir(CLEANUP => 1);
+    my $source  = "$local/behind.src";
+    my $file    = "$mnt_dir/behind.bin";
+    my $held    = "$mnt_dir/behind.txt";
+    my $ordered = "$mnt_dir/behind.order";
+    write_bytes($source, 2 << 20);
+    is(system('dd', "if=$source", "of=$file", 'bs=32k', 'status=none'), 0,
+       'fuse_write_behind: dd writes the file in writes of 32 KiB');
+    like( status_text(), qr/^\s+write-behind entries: \d+ taken, [1-9]\d* made$/m,
+          'fuse_write_behind: which leave behind');
+    is(system('cmp', '-s', $source, $file), 0, 'fuse_write_behind: the file reads back whole');
+    sysopen(my $writer, $held, O_WRONLY | O_CREAT | O_TRUNC) or BAIL_OUT("Cannot create $held: $!");
+    syswrite($writer, 'x' x 100) == 100                      or BAIL_OUT("Cannot write to $held: $!");
+    is(-s $held, 100, 'fuse_write_behind: the file shows the length its writer reached');
+    open(my $reader, '<', $held) or BAIL_OUT("Cannot open $held: $!");
+    my $read = do { local $/; <$reader> };
+    close $reader;
+    is($read, 'x' x 100, 'fuse_write_behind: another descriptor reads what the writer wrote');
+    ok(close($writer), 'fuse_write_behind: the writer closes');
+
+    sysopen(my $first, $ordered, O_WRONLY | O_CREAT | O_TRUNC)  or BAIL_OUT("Cannot create $ordered: $!");
+    syswrite($first, "a\n") == 2                                or BAIL_OUT("Cannot write to $ordered: $!");
+    sysopen(my $second, $ordered, O_WRONLY | Fcntl::O_APPEND()) or BAIL_OUT("Cannot open $ordered: $!");
+    syswrite($second, "b\n") == 2                               or BAIL_OUT("Cannot append to $ordered: $!");
+    close $second;
+    close $first;
+    sysopen(my $check, $ordered, O_RDONLY | $O_DIRECT) or BAIL_OUT("Cannot read $ordered: $!");
+    my $content = '';
+    sysread($check, $content, 64);
+    close $check;
+    is($content, "a\nb\n", 'fuse_write_behind: an append lands after the bytes another descriptor wrote');
+    sysopen($first, $ordered, O_WRONLY | O_TRUNC)  or BAIL_OUT("Cannot open $ordered: $!");
+    syswrite($first, 'hello') == 5                 or BAIL_OUT("Cannot write to $ordered: $!");
+    sysopen($second, $ordered, O_WRONLY | O_TRUNC) or BAIL_OUT("Cannot open $ordered: $!");
+    close $second;
+    is(-s $ordered, 0, 'fuse_write_behind: an open that truncates leaves none of another descriptor\'s bytes');
+    close $first;
+
+    unlink $file, $held, $ordered;
+}
+
+unmount_or_bail('fuse_write_behind: unmount succeeds');
+
+# -----------------------------------------------------------------------
+# fuse_held: every write that returned is at the server after a suspend, an
+# unmount and an exit that come while a process still writes the file.
+# -----------------------------------------------------------------------
+{
+    my $second_dir = "$mnt_dir.other";
+    my $piece      = 1 << 18;
+    my $cap        = 768 << 20;
+    mkdir $second_dir unless -d $second_dir;
+    mount_or_bail('fuse_held: authenticated mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+
+    # A process writes pieces of 256 KiB until one fails, up to the cap; the
+    # sub returned waits for it and gives the bytes its writes returned for.
+    my $writer_of = sub {
+        my ($path) = @_;
+        pipe(my $told_r, my $told_w) or BAIL_OUT("Cannot make a pipe: $!");
+        my $pid = fork();
+        BAIL_OUT("Cannot fork: $!") unless defined $pid;
+
+        if ($pid == 0) {
+            close $told_r;
+            my $done = 0;
+
+            if (sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_TRUNC)) {
+                while ($done < $cap) {
+                    my $n = syswrite($fh, pack('N*', $done >> 2 .. ($done + $piece >> 2) - 1));
+                    last unless defined $n;
+                    $done += $n;
+                    last if $n != $piece;
+                }
+            }
+
+            syswrite($told_w, "$done\n");
+            POSIX::_exit(0);
+        }
+
+        close $told_w;
+        return sub {
+            my $line = <$told_r> // '';
+            waitpid($pid, 0);
+            chomp $line;
+            diag("the writer of $path ended with status $? and told nothing") if $line eq '';
+            return $line eq '' ? 0 : $line;
+        };
+    };
+
+    # Whether a file holds the pattern in the megabyte before an offset.
+    my $has_tail = sub {
+        my ($path, $end) = @_;
+        my $start = $end > 1 << 20 ? $end - (1 << 20) : 0;
+        sysopen(my $fh, $path, O_RDONLY) or return 0;
+        sysseek($fh, $start, 0);
+        my $text = '';
+        1 while length $text < $end - $start && sysread($fh, $text, $end - $start - length $text, length $text);
+        close $fh;
+        return $text eq pack('N*', $start >> 2 .. ($end >> 2) - 1);
+    };
+
+    my $written = $writer_of->("$mnt_dir/held.bin");
+    ok(within(5, sub { (-s "$mnt_dir/held.bin" // 0) > $piece }), 'fuse_held: a process writes a file');
+    like( status_text(), qr/^\s+write-behind entries: \d+ taken, [1-9]\d* made$/m,
+          'fuse_held: whose writes leave behind');
+    is(system('afpc', 'fs', 'suspend', $mnt_dir), 0, 'fuse_held: a suspend succeeds under the writes');
+    my $returned = $written->();
+    ok($returned > $piece && $returned < $cap, "fuse_held: the writes returned for $returned bytes before one failed");
+    mount_or_bail('fuse_held: the volume mounts a second time', 'mount_afpfs', $AFP_AUTH_URL, $second_dir);
+    cmp_ok(-s "$second_dir/held.bin", '>=', $returned,
+           'fuse_held: the server has every byte written before the session went to sleep');
+    ok($has_tail->("$second_dir/held.bin", $returned), 'fuse_held: the last of them as they were written');
+    is(system('afpc', 'fs', 'unmount', $second_dir), 0, 'fuse_held: the second mount unmounts');
+    rmdir $second_dir;
+    is(system('afpc', 'fs', 'resume', $mnt_dir), 0, 'fuse_held: a resume succeeds');
+    $written = $writer_of->("$mnt_dir/held.more");
+    ok(within(5, sub { (-s "$mnt_dir/held.more" // 0) > $piece }), 'fuse_held: a process writes a second file');
+    is(system('afpc', 'fs', 'unmount', $mnt_dir), 0, 'fuse_held: an unmount under the writes succeeds');
+    $returned = $written->();
+    ok($returned > $piece && $returned < $cap, "fuse_held: the writes returned for $returned bytes before one failed");
+    mount_or_bail('fuse_held: the volume mounts again', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    cmp_ok(-s "$mnt_dir/held.more", '>=', $returned, 'fuse_held: the server has every byte written before the unmount');
+    ok($has_tail->("$mnt_dir/held.more", $returned), 'fuse_held: the last of them as they were written');
+    # The share has room for the third file.
+    unlink "$mnt_dir/held.bin", "$mnt_dir/held.more";
+    $written = $writer_of->("$mnt_dir/held.exit");
+    ok(within(5, sub { (-s "$mnt_dir/held.exit" // 0) > $piece }), 'fuse_held: a process writes a third file');
+    my ($status) = exit_answer(exit_in_background(), 60);
+    is($status, 0, 'fuse_held: an exit under the writes succeeds');
+    manager_ends('fuse_held: the manager ends', 20, mount_daemons());
+    # A daemon that outlived its manager would hold the writer.
+    kill 'KILL', mount_daemons();
+    $returned = $written->();
+    ok($returned > $piece && $returned < $cap, "fuse_held: the writes returned for $returned bytes before one failed");
+
+  SKIP: {
+        skip 'the mount table is read from /proc/self/mounts', 1 unless -r '/proc/self/mounts';
+        ok(within(5, sub { !fuse_mounted() }), 'fuse_held: the exit releases the mount');
+    }
+
+    clear_mnt_dir();
+    start_afpfsd_manager();
+    mount_or_bail('fuse_held: the volume mounts after the exit', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    cmp_ok(-s "$mnt_dir/held.exit", '>=', $returned, 'fuse_held: the server has every byte written before the exit');
+    ok($has_tail->("$mnt_dir/held.exit", $returned), 'fuse_held: the last of them as they were written');
+    unlink "$mnt_dir/held.exit";
+    unmount_or_bail('fuse_held: unmount succeeds');
+}
+
+# -----------------------------------------------------------------------
+# fuse_exit_direct: the manager ends at an exit, and so does a daemon that
+# serves the manager's socket itself.
+# -----------------------------------------------------------------------
+{
+    my $socket = sprintf('/tmp/afp_server-%d', $>);
+    my ($status) = exit_answer(exit_in_background(), 20);
+    is($status, 0, 'fuse_exit_direct: the manager takes an exit');
+    manager_ends('fuse_exit_direct: and ends', 20);
+    my $pid = fork();
+    BAIL_OUT("Cannot fork afpfsd: $!") unless defined $pid;
+
+    if ($pid == 0) {
+        setsid()                                 or die "setsid: $!";
+        open(STDOUT, '>', File::Spec->devnull()) or die "stdout: $!";
+        open(STDERR, '>&', \*STDOUT)             or die "stderr: $!";
+        exec('afpfsd', '--foreground')           or die "exec afpfsd: $!";
+    }
+
+    ok(within(5, sub { -S $socket }), 'fuse_exit_direct: a daemon without a manager listens on its socket');
+    ($status) = exit_answer(exit_in_background(), 20);
+    is($status, 0, 'fuse_exit_direct: afpc fs exit succeeds');
+    my $ended = within(10, sub { waitpid($pid, WNOHANG) == $pid });
+    ok($ended, 'fuse_exit_direct: and the daemon ends');
+
+    if (!$ended) {
+        kill 'KILL', $pid;
+        waitpid($pid, 0);
+    }
+
+    start_afpfsd_manager();
+}
+
+# -----------------------------------------------------------------------
+# fuse_read_ahead: a file read in order comes a quantum a request, and its first
+# 256 KiB in six quanta at most; a reader back later reads another's change.
+# -----------------------------------------------------------------------
+{
+    my $local  = tempdir(CLEANUP => 1);
+    my $source = "$local/ahead.src";
+    my $other  = "$mnt_dir.other";
+    my $file   = "$mnt_dir/ahead.bin";
+    mount_or_bail('fuse_read_ahead: authenticated mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $quantum = server_quantum();
+    write_bytes($source, 8 << 20);
+    is(system('cp', $source, $file), 0, 'fuse_read_ahead: a file of 8 MiB is written');
+    # A new mount has none of the file's pages.
+    unmount_or_bail('fuse_read_ahead: unmount succeeds');
+    mount_or_bail('fuse_read_ahead: the volume mounts again', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $before = request_counts();
+    is(system('cmp', '-s', $source, $file), 0, 'fuse_read_ahead: the file reads back whole');
+    received_after_release($before);
+    my $reads = request_delta($before, request_counts(), 'afpReadExt');
+    # The kernel's reads of 128 KiB are 64 requests without the window, and
+    # one per quantum with it, after the few a program's first small reads take.
+    cmp_ok($reads, '<=', (8 << 20) / $quantum + 4, "fuse_read_ahead: 8 MiB read in order are $reads requests");
+    unmount_or_bail('fuse_read_ahead: unmount succeeds');
+    mount_or_bail('fuse_read_ahead: the volume mounts once more', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my ($rx_before) = status_text() =~ /transfer: (\d+)\(rx\)/;
+    $before = request_counts();
+    is(system('dd', "if=$file", 'of=/dev/null', 'bs=4k', 'count=2', 'status=none'), 0,
+       'fuse_read_ahead: a program reads the first 8 KiB of the file');
+    my $rx_after = received_after_release($before);
+    cmp_ok($rx_after - $rx_before, '<', $quantum, 'fuse_read_ahead: which is sent less than a quantum');
+    unmount_or_bail('fuse_read_ahead: unmount succeeds');
+    mount_or_bail('fuse_read_ahead: the volume mounts for a short read', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    ($rx_before) = status_text() =~ /transfer: (\d+)\(rx\)/;
+    $before = request_counts();
+    is(system('dd', "if=$file", 'of=/dev/null', 'bs=64k', 'count=4', 'status=none'), 0,
+       'fuse_read_ahead: a program reads the first 256 KiB of the file');
+    $rx_after = received_after_release($before);
+    cmp_ok($rx_after - $rx_before, '<', 13 * $quantum / 2, 'fuse_read_ahead: which is sent no more than six quanta');
+    unmount_or_bail('fuse_read_ahead: unmount succeeds');
+
+    # AFP dates count seconds: the second mount's rewrite, a byte longer, tells
+    # the change by its length.
+    mount_or_bail('fuse_read_ahead: the volume mounts for a reader', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    mkdir $other unless -d $other;
+    sysopen(my $reader, $file, O_RDONLY) or BAIL_OUT("Cannot open $file: $!");
+    my $piece;
+
+    for (1 .. 16) {
+        sysread($reader, $piece, 131072) == 131072 or BAIL_OUT("Cannot read $file: $!");
+    }
+
+    mount_or_bail('fuse_read_ahead: the volume mounts a second time', 'mount_afpfs', $AFP_AUTH_URL, $other);
+    sysopen(my $writer, "$other/ahead.bin", O_WRONLY) or BAIL_OUT("Cannot open $other/ahead.bin: $!");
+
+    for (1 .. 8) {
+        syswrite($writer, "\xab" x (1 << 20)) == 1 << 20 or BAIL_OUT("Cannot write to $other/ahead.bin: $!");
+    }
+
+    syswrite($writer, "\xab") == 1 or BAIL_OUT("Cannot write to $other/ahead.bin: $!");
+    close $writer;
+    is(system('afpc', 'fs', 'unmount', $other), 0, 'fuse_read_ahead: the second mount unmounts');
+    rmdir $other;
+    # An open asks date and length; the new length closes the reader's window.
+    sysopen(my $opener, $file, O_RDONLY) or BAIL_OUT("Cannot open $file: $!");
+    close $opener;
+    my $read_on = '';
+
+    for (1 .. 32) {
+        sysread($reader, $piece, 131072) == 131072 or BAIL_OUT("Cannot read $file: $!");
+        $read_on .= $piece;
+    }
+
+    close $reader;
+    # The kernel had read a little past the reader before the rewrite.
+    ok(substr($read_on, 1 << 19) eq "\xab" x ((4 << 20) - (1 << 19)),
+       'fuse_read_ahead: the reader reads what another client wrote');
+    unlink $file;
+    unmount_or_bail('fuse_read_ahead: unmount succeeds');
+}
+
+# -----------------------------------------------------------------------
+# fuse_exit_refused, fuse_exit_no_socket: at the 2 s limit the exit kills the
+# manager's daemon whose socket refuses or is gone, naming it by its signal.
+# -----------------------------------------------------------------------
+for my $case (['fuse_exit_refused', 1], ['fuse_exit_no_socket', 0]) {
+  SKIP: {
+        my ($name, $deaf_socket) = @$case;
+        skip 'the mount table is read from /proc/self/mounts', 5 unless -r '/proc/self/mounts';
+        mount_or_bail("$name: a mount succeeds", 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+        # The daemon listens on under a name the manager does not look for.
+        my $path  = mount_socket($mnt_dir);
+        my $aside = sprintf('/tmp/afp_aside-%d', $$);
+        rename($path, $aside) or BAIL_OUT("Cannot rename $path: $!");
+        my $deaf = $deaf_socket ? IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $path) : undef;
+        BAIL_OUT("Cannot bind $path: $!") if $deaf_socket && !$deaf;
+        my ($status, $said) = exit_answer(exit_in_background(), 20);
+        is($status, 1, "$name: afpc fs exit fails");
+        like($said, qr/The daemon of \Q$mnt_dir\E ended with signal 9/, "$name: naming the daemon by its signal");
+        manager_ends("$name: the manager ends", 5);
+        close $deaf if $deaf;
+        unlink $path, $aside;
+        clear_mnt_dir();
+        start_afpfsd_manager();
+    }
+}
+
+# -----------------------------------------------------------------------
+# fuse_exit_killed: a daemon a signal ends while the exit waits for it is
+# named by its signal.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip 'the mount table is read from /proc/self/mounts', 6 unless -r '/proc/self/mounts';
+    mount_or_bail('fuse_exit_killed: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my @daemons = mount_daemons();
+    my $path    = mount_socket($mnt_dir);
+    my $aside   = sprintf('/tmp/afp_aside-%d', $$);
+    rename($path, $aside) or BAIL_OUT("Cannot rename $path: $!");
+    my $listener = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $path, Listen => 5)
+      or BAIL_OUT("Cannot listen on $path: $!");
+    my @exit = exit_in_background();
+    ok(IO::Select->new($listener)->can_read(5), 'fuse_exit_killed: the exit tells the daemon');
+    kill 'KILL', @daemons;
+    my ($status, $said) = exit_answer(@exit, 10);
+    is($status, 1, 'fuse_exit_killed: afpc fs exit fails');
+    like( $said, qr/The daemon of \Q$mnt_dir\E ended with signal 9/,
+          'fuse_exit_killed: naming the daemon by its signal');
+    manager_ends('fuse_exit_killed: the manager ends', 5);
+    close $listener;
+    unlink $path, $aside;
+    clear_mnt_dir();
+    start_afpfsd_manager();
+}
+
+# -----------------------------------------------------------------------
+# fuse_exit_abandoned: an exit whose asker goes before the answer still ends
+# the daemons it told, and the manager with them.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip 'the mount table is read from /proc/self/mounts', 4 unless -r '/proc/self/mounts';
+    mount_or_bail('fuse_exit_abandoned: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $manager = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => sprintf('/tmp/afp_server-%d', $>))
+      or BAIL_OUT("Cannot connect to the manager: $!");
+    syswrite($manager, pack('C', $EXIT_BYTE));
+    close $manager;
+    manager_ends('fuse_exit_abandoned: the manager ends', 10);
+    ok(within(5, sub { !fuse_mounted() }), 'fuse_exit_abandoned: the mount is released');
+    clear_mnt_dir();
+    start_afpfsd_manager();
+}
+
+# -----------------------------------------------------------------------
+# fuse_foreground_slow_unmount: a foreground afpc whose daemon is stopped at
+# its stop's unmount asks for it once, and ends with the daemon's status.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip 'the mount table is read from /proc/self/mounts', 5 unless -r '/proc/self/mounts';
+    my $said_at = tempdir(CLEANUP => 1) . '/said';
+    my $afpc    = foreground_mount($mnt_dir, $said_at);
+    ok(within(10, sub { fuse_mounted() && opendir(my $dh, $mnt_dir) }),
+       'fuse_foreground_slow_unmount: a foreground mount runs');
+    chomp(my @daemons = `pgrep -P $afpc afpfsd`);
+    kill 'STOP', @daemons;
+    kill 'INT',  $afpc;
+    # A timer's absence has no event: the stop lasts 5 s.
+    sleep 5;
+    ok(waitpid($afpc, WNOHANG) == 0, 'fuse_foreground_slow_unmount: afpc waits for the daemon');
+    kill 'CONT', @daemons;
+    ok(within(30, sub { waitpid($afpc, WNOHANG) == $afpc }) && $? == 0,
+       'fuse_foreground_slow_unmount: afpc ends with the daemon\'s status 0 once it runs');
+    open(my $said_fh, '<', $said_at) or BAIL_OUT("Cannot read $said_at: $!");
+    my $said = do { local $/; <$said_fh> };
+    close $said_fh;
+    my $unmounted = () = $said =~ /Volume \Q$mnt_dir\E unmounted/g;
+    ok($unmounted == 1 && $said !~ /was not mounted|is still unmounting|Failed to read response/,
+       'fuse_foreground_slow_unmount: having asked for the unmount once');
+    ok(!fuse_mounted(), 'fuse_foreground_slow_unmount: the mount is released');
+
+    if (waitpid($afpc, WNOHANG) == 0) {
+        kill 'KILL', $afpc, @daemons;
+        waitpid($afpc, 0);
+    }
+
+    clear_mnt_dir();
 }
 
 done_testing;
