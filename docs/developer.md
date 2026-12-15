@@ -38,6 +38,12 @@ answer different questions. FUSE asks "how do I make this remote volume look
 like a local filesystem?" `afpcmd` asks "how do I copy this remote object to
 or from a regular local path?"
 
+Images for this page go in `docs/developer/images/`. Link each by a relative
+path with the alt text that markdownlint requires, as in
+`![Request ring](developer/images/request-ring.svg)`. If a build folder
+already exists when `docs/developer/` first appears, run
+`meson setup --reconfigure build`.
+
 ## Architectural Diagram
 
     ┌──────────────────────────────────────────────────────────────┐
