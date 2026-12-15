@@ -1,3 +1,5 @@
+fs = import('fs')
+
 readme_docs_files = [
     'benchmarks.md',
     'developer.md',
@@ -26,5 +28,20 @@ install_data(
     readme_docs_files + ['index.md'],
     install_dir: datadir / 'doc' / 'netatalk-client',
 )
+
+if fs.is_dir('developer')
+    install_subdir(
+        'developer',
+        install_dir: datadir / 'doc' / 'netatalk-client',
+    )
+
+    if website_docs
+        install_subdir(
+            'developer',
+            install_dir: website_docs_install_dir / 'client' / 'manual' / 'en',
+            install_tag: 'doc',
+        )
+    endif
+endif
 
 subdir('manpages')
