@@ -332,17 +332,16 @@ broken Unix privilege support, notably when setting the execute bit.
 On 64-bit Linux, a copy of a whole file into a new file with
 `copy_file_range(2)`, as `cp` makes, is one `FPCopyFile` on the server. The
 server's `FPGetSrvrInfo` flags must announce that command, as Netatalk's do.
-The data fork must hold 1 MiB or more. Before Netatalk 4.5, the two forks
+The data fork must hold 8 MiB or more. Before Netatalk 4.5, the two forks
 together must hold at most 1 GiB.
 
 Such a copy carries the source's resource fork, extended attributes, Finder
 information, and creation date. The new file keeps its mode and takes the
-time of the copy as its modification time. Netatalk 2 creates the copy with
-the source's mode, which can refuse the client's reopen of it for writing.
-The client then removes that copy, and the copy goes through the client into
-a new file. On an Apple server's volume with Unix privileges, a source that
-its owner cannot both read and write goes through the client. That server's
-copy may keep the source's mode.
+time of the copy as its modification time. When the client cannot open a
+server copy for writing, it removes that copy, and the file goes through the
+client. On an Apple server's volume with Unix privileges, a source that its
+owner cannot both read and write goes through the client. That server's copy
+may keep the source's mode.
 
 Before 4.5, afpd drops a session whose command runs past
 its idle limit, 2 minutes by default, so the 1 GiB holds on a server that

@@ -41,13 +41,15 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
 
 int ml_open(struct afp_volume * volume, const char *path, int flags,
             struct afp_file_info **newfp);
+int ml_create_open(struct afp_volume *volume, const char *path, int flags,
+                   mode_t mode, struct afp_file_info **newfp);
 int ml_free_steps(struct afp_file_info *fp, int drains, int *gated);
 
 int ml_creat(struct afp_volume * volume, const char *path, mode_t mode,
              unsigned char *created);
 
 void ml_set_created_mode(struct afp_volume * volume, const char *path,
-                         mode_t mode);
+                         mode_t mode, int read_back);
 
 int ml_readdir(struct afp_volume * volume,
                const char *path,

@@ -28,6 +28,24 @@ int afp_readext_request(struct afp_server *server, unsigned short forkid,
 int afp_writeext_request(struct afp_server *server, unsigned short forkid,
                          unsigned char flag, uint64_t offset,
                          uint64_t reqcount, char *frame);
+int afp_fork_request(struct afp_server *server, unsigned char command,
+                     unsigned short forkid, char *frame);
+int afp_createfile_request(struct afp_volume *volume, unsigned char flag,
+                           unsigned int did, const char *pathname,
+                           char *frame, size_t size);
+int afp_openfork_request(struct afp_volume *volume, unsigned char forktype,
+                         unsigned int dirid, unsigned short accessmode,
+                         unsigned short bitmap, const char *filename,
+                         char *frame, size_t size);
+int afp_delete_request(struct afp_volume *volume, unsigned int dirid,
+                       const char *pathname, char *frame, size_t size);
+int afp_copyfile_request(struct afp_volume *volume, unsigned int srcdid,
+                         const char *srcname, unsigned int dstdid,
+                         const char *dstname, char *frame, size_t size);
+int afp_setparams_request(struct afp_volume *volume, uint8_t command,
+                          unsigned int dirid, const char *pathname,
+                          unsigned short bitmap, const struct afp_dirent *e,
+                          char *frame, size_t size);
 
 int parse_reply_block(struct afp_server *server, const char *buf,
                       size_t size, unsigned char isdir,

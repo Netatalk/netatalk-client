@@ -36,6 +36,8 @@ int forklist_drain_volume(struct afp_volume *volume, const char *text,
 unsigned short fork_number(const struct afp_volume *volume,
                            const struct afp_file_info *fp);
 void close_unclosed_forks(struct afp_server *server);
+void close_fork_unsent(struct afp_server *server, unsigned int session,
+                       unsigned short forkid);
 int close_fork(struct afp_volume *volume, const struct afp_file_info *fp,
                unsigned char flags);
 struct afp_behind *fork_behind_take(struct afp_volume *volume,

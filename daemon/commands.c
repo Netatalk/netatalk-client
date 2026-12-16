@@ -1534,7 +1534,7 @@ static unsigned char process_creat(struct daemon_client * c)
     ret = ml_creat(v, path, request->mode, &created);
 
     if (ret == 0 && created) {
-        ml_set_created_mode(v, path, request->mode);
+        ml_set_created_mode(v, path, request->mode, 0);
     }
 
     if (ret < 0) {
