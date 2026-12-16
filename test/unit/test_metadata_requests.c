@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3096,7 +3097,7 @@ static int utest_mode_requests_carry_unset_ids(int created)
 
     if (created) {
         rc = ml_creat(&fake.volume, "/file", 0640, &made);
-        ml_set_created_mode(&fake.volume, "/file", 0640);
+        ml_set_created_mode(&fake.volume, "/file", 0640, 0);
     } else {
         rc = ml_chmod(&fake.volume, "/file", 0600);
     }
@@ -3811,7 +3812,7 @@ static int utest_created_mode_on_another_server_reads_the_ids(void)
     }
 
     identify_as(&fake, "Mac mini");
-    ml_set_created_mode(&fake.volume, "/file", 0600);
+    ml_set_created_mode(&fake.volume, "/file", 0600, 0);
     afp_fake_server_stop(&fake);
 
     for (unsigned int i = 0; i < fake.ncommands; i++) {
@@ -3911,6 +3912,758 @@ static int utest_attribute_past_the_quantum_fails_with_e2big(void)
 
     afp_fake_server_stop(&fake);
     return ret;
+}
+
+/*!
+ * @brief Start the fake server, identified as Netatalk
+ *
+ * @param[in,out] fake  the fake server, zeroed with its fields set
+ * @returns afp_fake_server_start()'s result
+ */
+static int netatalk_start(struct afp_fake_server *fake)
+{
+    int rc = afp_fake_server_start(fake);
+
+    if (rc == 0) {
+        fake->server->server_type = AFPC_SERVER_TYPE_NETATALK;
+    }
+
+    return rc;
+}
+
+/*!
+ * @brief Whether the fake server received these commands and no others, in
+ *        their order
+ *
+ * @param[in] fake   the fake server, stopped
+ * @param[in] count  how many commands follow
+ * @param[in] ...    the commands
+ * @returns 1 when they match, 0 otherwise
+ */
+static int received_in_order(const struct afp_fake_server *fake,
+                             unsigned int count, ...)
+{
+    va_list commands;
+    int match = fake->ncommands == count;
+    va_start(commands, count);
+
+    for (unsigned int n = 0; n < count; n++) {
+        int command = va_arg(commands, int);
+        match = match && fake->commands[n] == command;
+    }
+
+    va_end(commands);
+    return match;
+}
+
+/*!
+ * @brief Create a file with ml_create_open(), close it, and stop the fake
+ *        server
+ *
+ * @param[in,out] fake   the fake server, started
+ * @param[in]     path   UTF-8 path of the file
+ * @param[in]     flags  the open's flags
+ * @returns ml_create_open()'s result, or ml_close()'s after one that opened
+ */
+static int create_closed(struct afp_fake_server *fake, const char *path,
+                         int flags)
+{
+    struct afp_file_info *fp = NULL;
+    int rc = ml_create_open(&fake->volume, path, flags, 0640, &fp);
+
+    if (rc == 0) {
+        rc = ml_close(&fake->volume, fp);
+        fork_record_put(fp);
+    }
+
+    afp_fake_server_stop(fake);
+    return rc;
+}
+
+/* A create on a thread of its own, for a case that holds one of its answers */
+struct create_call {
+    struct afp_volume *volume;
+    int result;  /*!< the create's, or the close's after one that opened */
+    pthread_t thread;
+};
+
+/*!
+ * @brief Create /file for reading and writing, and close it
+ *
+ * @param[in,out] arg  the struct create_call, whose result receives the
+ *                     create's or the close's
+ * @returns NULL
+ */
+static void *create_apart(void *arg)
+{
+    struct create_call *c = arg;
+    struct afp_file_info *fp = NULL;
+    c->result = ml_create_open(c->volume, "/file", O_RDWR | O_CREAT, 0640,
+                               &fp);
+
+    if (c->result == 0) {
+        c->result = ml_close(c->volume, fp);
+        fork_record_put(fp);
+    }
+
+    return NULL;
+}
+
+/*!
+ * @brief A create's open goes behind it on Netatalk inside the open lock's read
+ *        hold, and its mode's read behind the mode
+ *
+ * The fake server holds the first request of a pair; the second is out beside
+ * it. The create's hold keeps a writer out.
+ *
+ * @param[in] held  afpCreateFile, or afpSetFileDirParms on a volume with UNIX
+ *                  privileges
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_sends_its_open_behind_it(uint8_t held)
+{
+    struct afp_fake_server fake;
+    struct create_call c = { .result = -1 };
+    int moded = held == afpSetFileDirParms;
+    int locked;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = held;
+    fake.volume.extra_flags = moded ? VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX : 0;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    c.volume = &fake.volume;
+
+    if (pthread_create(&c.thread, NULL, create_apart, &c) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else {
+        ring_await_out(fake.server, 2);
+        locked = moded ? EBUSY
+                 : pthread_rwlock_trywrlock(&fake.volume.open_lock);
+
+        if (locked == 0) {
+            pthread_rwlock_unlock(&fake.volume.open_lock);
+        }
+
+        ret = locked == EBUSY ? 0 : 4;
+    }
+
+    afp_fake_server_release(&fake);
+    pthread_join(c.thread, NULL);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && c.result != 0) {
+        ret = 5;
+    } else if (ret == 0 && !moded
+               && !received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                                     afpCloseFork)) {
+        ret = 6;
+    } else if (ret == 0 && moded
+               && !received_in_order(&fake, 5, afpCreateFile, afpOpenFork,
+                                     afpSetFileDirParms, afpGetFileDirParms,
+                                     afpCloseFork)) {
+        ret = 7;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A create makes its file whatever flags the kernel gives it
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_makes_its_file_without_o_creat(void)
+{
+    struct afp_fake_server fake;
+    memset(&fake, 0, sizeof(fake));
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (create_closed(&fake, "/file", O_RDWR) != 0) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpCloseFork) ? 0 : 3;
+}
+
+/*!
+ * @brief An exclusive create of a name taken closes the fork its open opened
+ *
+ * The open went behind the create, and no fork stays listed after the call.
+ *
+ * @param[in] flags    the open's access mode
+ * @param[in] locking  whether the mount denies a second writer
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_exclusive_create_closes_its_opens_fork(int flags,
+                                                        int locking)
+{
+    struct afp_fake_server fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.name_taken = 1;
+    fake.volume.extra_flags = locking ? VOLUME_EXTRA_FLAGS_DENY_WRITE : 0;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (create_closed(&fake, "/file", flags | O_CREAT | O_EXCL) != -EEXIST) {
+        return 2;
+    }
+
+    if (fake.volume.open_forks != NULL) {
+        return 3;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpCloseFork) ? 0 : 4;
+}
+
+/*!
+ * @brief An open that denies writers, one on AFP 2, and one on a server other
+ *        than Netatalk wait for the create's answer
+ *
+ * An exclusive create of a name taken then sends nothing after its own.
+ *
+ * @param[in] how  0 for a mount that denies writers, 1 for a thread that does,
+ *                 2 for AFP 2, 3 for a server identified as "Mac mini"
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_waits_for_its_answer(int how)
+{
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
+    struct afp_fake_server fake;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.name_taken = 1;
+    fake.volume.extra_flags = how == 0 ? VOLUME_EXTRA_FLAGS_DENY_WRITE : 0;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (how == 2) {
+        fake.server->using_version = &afp22;
+    } else if (how == 3) {
+        identify_as(&fake, "Mac mini");
+    }
+
+    ll_set_thread_deny_write(how == 1);
+    rc = create_closed(&fake, "/file", O_RDWR | O_CREAT | O_EXCL);
+    ll_set_thread_deny_write(0);
+
+    if (rc != -EEXIST) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 1, afpCreateFile) ? 0 : 3;
+}
+
+/*!
+ * @brief A create whose open finds no file or a folder at the name leaves that
+ *        object, another client's: nothing deleted, no mode set
+ *
+ * @param[in] code        the open's refusal
+ * @param[in] err         the errno it gives
+ * @param[in] identified  1 for Netatalk, where the open goes behind the
+ *                        create, 0 for a server where it waits
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_another_clients_object_stays(int32_t code, int err,
+                                              int identified)
+{
+    struct afp_fake_server fake;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.refusals[0].command = afpOpenFork;
+    fake.refusals[0].code = code;
+
+    if ((identified ? netatalk_start(&fake) : afp_fake_server_start(&fake))
+            != 0) {
+        return 1;
+    }
+
+    rc = create_closed(&fake, "/file", O_RDWR | O_CREAT);
+
+    if (rc != -err) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 2, afpCreateFile, afpOpenFork) ? 0 : 3;
+}
+
+/*!
+ * @brief An open refused behind its create deletes the file it made, but a
+ *        deny conflict keeps it with its mode
+ *
+ * @param[in] code  the open's refusal
+ * @param[in] err   the errno it gives
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_refused_open_after_its_create(int32_t code, int err)
+{
+    struct afp_fake_server fake;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.params_cnid = 50;
+    fake.refusals[0].command = afpOpenFork;
+    fake.refusals[0].code = code;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = create_closed(&fake, "/file", O_RDWR | O_CREAT);
+
+    if (rc != -err) {
+        return 2;
+    }
+
+    if (code == kFPDenyConflict) {
+        return received_in_order(&fake, 4, afpCreateFile, afpOpenFork,
+                                 afpSetFileDirParms, afpGetFileDirParms)
+               && fake.set_uid == UINT32_MAX ? 0 : 3;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpDelete) ? 0 : 4;
+}
+
+/*!
+ * @brief A create that fails closes the fork its open opened, and fails as
+ *        the create says, whatever the open answered
+ *
+ * @param[in] open_refused  whether the open finds no file
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_failed_create_fails_its_open(int open_refused)
+{
+    struct afp_fake_server fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.refusals[0].command = afpCreateFile;
+    fake.refusals[0].code = kFPAccessDenied;
+    fake.refusals[1].command = open_refused ? afpOpenFork : 0;
+    fake.refusals[1].code = kFPObjectNotFound;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (create_closed(&fake, "/file", O_RDWR | O_CREAT) != -EACCES) {
+        return 2;
+    }
+
+    if (open_refused) {
+        return received_in_order(&fake, 2, afpCreateFile, afpOpenFork)
+               ? 0 : 3;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpCloseFork)
+           && fake.volume.open_forks == NULL ? 0 : 4;
+}
+
+/*!
+ * @brief A create that finds a file opens it and sets no mode; afpsld's open
+ *        with O_CREAT sets none either
+ *
+ * @param[in] found  1 for a name taken, 0 for afpsld's open of a new file
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_create_without_a_mode_to_set(int found)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.name_taken = (uint8_t) found;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (found) {
+        rc = create_closed(&fake, "/file", O_RDWR | O_CREAT);
+    } else {
+        rc = ml_open(&fake.volume, "/file", O_RDWR | O_CREAT, &fp);
+
+        if (rc == 0) {
+            rc = ml_close(&fake.volume, fp);
+            fork_record_put(fp);
+        }
+
+        afp_fake_server_stop(&fake);
+    }
+
+    if (rc != 0) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpCloseFork) ? 0 : 3;
+}
+
+/*!
+ * @brief A FUSE create of a resource fork's pseudo-file sends its open alone
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_resource_fork_create_sends_no_create(void)
+{
+    struct afp_fake_server fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (create_closed(&fake, "/.AppleDouble/file", O_RDWR | O_CREAT) != 0) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 2, afpOpenFork, afpCloseFork) ? 0 : 3;
+}
+
+/*!
+ * @brief afpsld's open of a resource fork with O_CREAT sends its open behind
+ *        the file's create
+ *
+ * A refused create closes the fork its open opened.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_afpsld_resource_fork_create_sends_its_open_behind(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+    fake.refusals[0].command = afpCreateFile;
+    fake.refusals[0].code = kFPAccessDenied;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_open(&fake.volume, "/.AppleDouble/file", O_RDWR | O_CREAT, &fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EACCES) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 3, afpCreateFile, afpOpenFork,
+                             afpCloseFork) ? 0 : 3;
+}
+
+/*!
+ * @brief afpsld's exclusive open of a name taken waits for its create's answer
+ *        and sends no open
+ *
+ * afpsld's open looks no name up first, so its open would open the file at
+ * the name.
+ *
+ * @param[in] path  the data fork's path, or the resource fork's
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_afpsld_exclusive_create_waits_for_its_create(
+    const char *path)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+    fake.name_taken = 1;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = ml_open(&fake.volume, path, O_RDWR | O_CREAT | O_EXCL, &fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != -EEXIST) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 1, afpCreateFile) ? 0 : 3;
+}
+
+/*!
+ * @brief A created file's mode goes with a read behind it on Netatalk, and
+ *        the read answers the stat after the create
+ *
+ * @param[in] mode        the mode the server's read gives, 0 for 0644
+ * @param[in] refuse_set  whether the server refuses the mode
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_mode_is_read_into_the_record(uint32_t mode,
+                                                      int refuse_set)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    unsigned int reads;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.params_cnid = 50;
+    fake.volume.mapping = AFP_MAPPING_COMMON;
+    fake.params_mode = mode;
+    fake.refuse_privs = (uint8_t) refuse_set;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create_open(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
+            != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+    if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+        ret = 3;
+    } else if (afp_fake_server_count(&fake, afpGetFileDirParms) != reads) {
+        ret = 4;
+    } else if (st.st_mode != (mode ? mode : 0100644U)) {
+        ret = 5;
+    }
+
+    ml_close(&fake.volume, fp);
+    fork_record_put(fp);
+    afp_fake_server_stop(&fake);
+
+    if (ret == 0 && !received_in_order(&fake, 5, afpCreateFile, afpOpenFork,
+                                       afpSetFileDirParms, afpGetFileDirParms,
+                                       afpCloseFork)) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A read behind the created mode that fails or carries no node ID
+ *        leaves no record, so the stat asks the server
+ *
+ * @param[in] no_id  1 for a read without a node ID, 0 for a refused read
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_unread_created_mode_leaves_no_record(int no_id)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct stat st;
+    unsigned int reads;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.params_cnid = 50;
+    fake.volume.mapping = AFP_MAPPING_COMMON;
+    fake.params_no_id = no_id ? 1 : 0;
+    fake.refusals[0].command = no_id ? 0 : afpGetFileDirParms;
+    fake.refusals[0].code = kFPAccessDenied;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create_open(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
+            != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+
+    if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+        ret = 3;
+    } else if (afp_fake_server_count(&fake, afpGetFileDirParms)
+               != reads + 1) {
+        ret = 4;
+    }
+
+    ml_close(&fake.volume, fp);
+    fork_record_put(fp);
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A created file's mode on a server other than Netatalk reads the ids
+ *        first, and nothing behind the set
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_mode_elsewhere_reads_the_ids_first(void)
+{
+    struct afp_fake_server fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    identify_as(&fake, "Mac mini");
+
+    if (create_closed(&fake, "/file", O_RDWR | O_CREAT) != 0) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 5, afpCreateFile, afpOpenFork,
+                             afpGetFileDirParms, afpSetFileDirParms,
+                             afpCloseFork) && fake.set_uid == 1000 ? 0 : 3;
+}
+
+/*!
+ * @brief A created file's mode forgets its folder's record, as afpd dates the
+ *        folder
+ *
+ * The folder's record is read again after the create and before the mode.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_created_mode_forgets_the_folders_record(void)
+{
+    struct afp_fake_server fake;
+    struct stat st;
+    unsigned char made = 0;
+    unsigned int reads = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.file_params = 1;
+    fake.params_cnid = 50;
+    fake.volume.mapping = AFP_MAPPING_COMMON;
+    fake.cnid_by_name = 1;
+    /* Every read is the folder's. */
+    fake.params_dirs = 0x7;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_getattr(&fake.volume, "/d", &st) != 0 || !S_ISDIR(st.st_mode)
+            || ml_creat(&fake.volume, "/d/file", 0640, &made) != 0 || !made
+            || ml_getattr(&fake.volume, "/d", &st) != 0) {
+        ret = 2;
+    } else if ((reads = afp_fake_server_count(&fake, afpGetFileDirParms)) == 0
+               || ml_getattr(&fake.volume, "/d", &st) != 0
+               || afp_fake_server_count(&fake, afpGetFileDirParms) != reads) {
+        /* The folder's record answers a stat until the mode's set. */
+        ret = 3;
+    } else {
+        ml_set_created_mode(&fake.volume, "/d/file", 0640, 0);
+
+        if (ml_getattr(&fake.volume, "/d", &st) != 0) {
+            ret = 4;
+        } else if (afp_fake_server_count(&fake, afpGetFileDirParms)
+                   != reads + 1) {
+            ret = 5;
+        }
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A create that finds a file opens it, and with O_TRUNC empties it; an
+ *        open of it the server refuses deletes nothing
+ *
+ * @param[in] refused  whether the server refuses the open
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_found_file_on_netatalk(int refused)
+{
+    struct afp_fake_server fake;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    fake.name_taken = 1;
+    fake.refusals[0].command = refused ? afpOpenFork : 0;
+    fake.refusals[0].code = kFPAccessDenied;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    rc = create_closed(&fake, "/file", O_RDWR | O_CREAT | O_TRUNC);
+
+    if (rc != (refused ? -EACCES : 0)) {
+        return 2;
+    }
+
+    if (refused) {
+        return received_in_order(&fake, 2, afpCreateFile, afpOpenFork)
+               ? 0 : 3;
+    }
+
+    return received_in_order(&fake, 4, afpCreateFile, afpOpenFork,
+                             afpSetForkParms, afpCloseFork) ? 0 : 4;
+}
+
+/*!
+ * @brief A create on a read-only volume fails with EROFS and sends nothing, a
+ *        pseudo-file's too
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_read_only_create_open_fails_with_erofs(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.volume.attributes = kReadOnly;
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+
+    if (netatalk_start(&fake) != 0) {
+        return 1;
+    }
+
+    if (ml_create_open(&fake.volume, "/file", O_RDONLY | O_CREAT, 0640, &fp)
+            != -EROFS) {
+        ret = 2;
+    } else if (ml_create_open(&fake.volume, "/.AppleDouble/file",
+                              O_RDONLY | O_CREAT, 0640, &fp) != -EROFS) {
+        ret = 3;
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (ret != 0) {
+        return ret;
+    }
+
+    return fake.ncommands == 0 ? 0 : 4;
 }
 
 /*!
@@ -4246,5 +4999,83 @@ int main(int argc, char **argv)
     TEST_int(utest_attribute_past_the_quantum_fails_with_e2big(), 0,
              "an attribute's value past the server's quantum fails with "
              "E2BIG, unsent");
+    TEST_int(utest_create_sends_its_open_behind_it(afpCreateFile), 0,
+             "a create's open goes behind it on Netatalk, inside the open "
+             "lock's read hold");
+    TEST_int(utest_create_sends_its_open_behind_it(afpSetFileDirParms), 0,
+             "a created file's mode goes with a read behind it on Netatalk");
+    TEST_int(utest_create_makes_its_file_without_o_creat(), 0,
+             "a create makes its file without O_CREAT in its flags");
+    TEST_int(utest_exclusive_create_closes_its_opens_fork(O_RDWR, 0), 0,
+             "an exclusive create of a name taken closes the fork its open "
+             "opened");
+    TEST_int(utest_exclusive_create_closes_its_opens_fork(O_RDONLY, 1), 0,
+             "a read-only create on a mount that denies a second writer sends "
+             "its open behind it");
+    TEST_int(utest_create_waits_for_its_answer(0), 0,
+             "a create on a mount that denies a second writer waits for its "
+             "answer");
+    TEST_int(utest_create_waits_for_its_answer(1), 0,
+             "a create on a thread that denies writers waits for its answer");
+    TEST_int(utest_create_waits_for_its_answer(2), 0,
+             "a create on AFP 2 waits for its answer");
+    TEST_int(utest_create_waits_for_its_answer(3), 0,
+             "a create on a server other than Netatalk waits for its answer");
+    TEST_int(utest_another_clients_object_stays(kFPObjectNotFound, ENOENT, 1),
+             0, "a created file whose open finds no file is not deleted");
+    TEST_int(utest_another_clients_object_stays(kFPObjectTypeErr, EISDIR, 1),
+             0, "a created file whose open finds a folder is not deleted");
+    TEST_int(utest_another_clients_object_stays(kFPObjectNotFound, ENOENT, 0),
+             0,
+             "a created file whose open waited and found no file is not "
+             "deleted");
+    TEST_int(utest_refused_open_after_its_create(kFPAccessDenied, EACCES), 0,
+             "an open refused behind its create deletes the file it made");
+    TEST_int(utest_refused_open_after_its_create(kFPDenyConflict, EBUSY), 0,
+             "a deny conflict behind its create keeps the file with its mode");
+    TEST_int(utest_failed_create_fails_its_open(0), 0,
+             "a refused create closes the fork its open opened");
+    TEST_int(utest_failed_create_fails_its_open(1), 0,
+             "a refused create fails as it says beside a refused open");
+    TEST_int(utest_create_without_a_mode_to_set(1), 0,
+             "a create that finds a file opens it and sets no mode");
+    TEST_int(utest_create_without_a_mode_to_set(0), 0,
+             "afpsld's open with O_CREAT sets no mode");
+    TEST_int(utest_resource_fork_create_sends_no_create(), 0,
+             "a resource fork's create sends no create");
+    TEST_int(utest_afpsld_resource_fork_create_sends_its_open_behind(), 0,
+             "afpsld's open of a resource fork with O_CREAT sends its open "
+             "behind the file's create");
+    TEST_int(utest_afpsld_exclusive_create_waits_for_its_create("/file"), 0,
+             "afpsld's exclusive open of a name taken sends no open");
+    TEST_int(utest_afpsld_exclusive_create_waits_for_its_create(
+                 "/.AppleDouble/file"), 0,
+             "afpsld's exclusive open of a resource fork's name taken sends "
+             "no open");
+    TEST_int(utest_created_mode_is_read_into_the_record(0, 0), 0,
+             "a created file's mode goes with a read that answers the stat");
+    TEST_int(utest_created_mode_is_read_into_the_record(0100660, 0), 0,
+             "a created file's record holds the mode the server gave it");
+    TEST_int(utest_created_mode_is_read_into_the_record(0, 1), 0,
+             "a refused mode leaves the server's in the created file's "
+             "record");
+    TEST_int(utest_unread_created_mode_leaves_no_record(0), 0,
+             "a refused read behind a created mode leaves no record");
+    TEST_int(utest_unread_created_mode_leaves_no_record(1), 0,
+             "a read without a node ID behind a created mode leaves no "
+             "record");
+    TEST_int(utest_created_mode_elsewhere_reads_the_ids_first(), 0,
+             "a created mode on another server reads the ids first, and "
+             "nothing behind");
+    TEST_int(utest_created_mode_forgets_the_folders_record(), 0,
+             "a created file's mode forgets its folder's record");
+    TEST_int(utest_found_file_on_netatalk(0), 0,
+             "a create that finds a file opens it and, with O_TRUNC, empties "
+             "it");
+    TEST_int(utest_found_file_on_netatalk(1), 0,
+             "a refused open of a file its create found deletes nothing");
+    TEST_int(utest_read_only_create_open_fails_with_erofs(), 0,
+             "a create on a read-only volume fails with EROFS and sends "
+             "nothing");
     return test_tap_finish();
 }

@@ -168,6 +168,18 @@ and what an answer means: the directory cache's walk sends lookups of up to eigh
 together, and the low level, outside the volume's root and from AFP 3.1 on, asks a listing's first page with the
 directory's count, then the later pages ahead.
 
+Netatalk's afpd carries a session's requests out one at a time, in the order sent
+(`afp_server_runs_requests_in_order()`). To such a server, a pipelined operation may send a command that needs an
+earlier command's effect, never its reply, before that reply: the low level sends a create and the open of the
+file it makes (`afp_createfile_open()`), and the mid level a created file's mode and the read that shows it
+(`afp_setfiledirparms_read()`), a server copy's delete and copy (`afp_delete_copy()`), then the copy's mode and
+its reopen (`afp_setfiledirparms_open()`). Each sends its two requests in order, the second only behind a first
+that left and with no reconnect of its own, then waits for both; the caller reads both answers. Every other
+server gets each request after the reply before it: the mode with no read behind it, the copy only after a
+delete that succeeded, and its reopen before its set. On every server the copy reads both files together, with
+`afp_getfiledirparms_all()`. An afpd that runs two of a session's requests at once must keep these in their
+order.
+
 The primitives are implemented in the lib/proto_*.c files, and both kinds are declared in
 lib/afp_internal.h. Besides the protocol layer, only the session layer's lib/afp.c, the event loop, the status
 text's request lines, the public transport's raw command and the session layer's accessors in lib/afp_internal.h

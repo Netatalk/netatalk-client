@@ -45,25 +45,27 @@ static char *put_word(char *p, uint32_t value)
 }
 
 /*!
- * @brief Set parameters of a file or a directory with one AFP command
+ * @brief Write an FPSetFileDirParms or FPSetDirParms request into a caller's
+ *        frame
  *
  * The parameters follow the path in the order of their bits.
  *
- * @param[in] volume    volume of the object
- * @param[in] command   afpSetFileDirParms or afpSetDirParms
- * @param[in] dirid     its directory
- * @param[in] pathname  its AFP name in dirid
- * @param[in] bitmap    the parameters to set: kFPAttributeBit, the creation
- *                      and modification dates, kFPFinderInfoBit, the owner,
- *                      the group and kFPUnixPrivsBit
- * @param[in] e         their values; kFPOwnerIDBit and kFPGroupIDBit, which a
- *                      directory alone has, take unixprivs' uid and gid
- * @returns the server's AFP result, -ENAMETOOLONG for a frame past
- *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ * @param[in]  volume    volume of the object
+ * @param[in]  command   afpSetFileDirParms or afpSetDirParms
+ * @param[in]  dirid     its directory
+ * @param[in]  pathname  its AFP name in dirid
+ * @param[in]  bitmap    which to set: attributes, creation and modification
+ *                       dates, Finder info, owner, group, UNIX privileges
+ * @param[in]  e         their values; kFPOwnerIDBit and kFPGroupIDBit, which a
+ *                       directory alone has, take unixprivs' uid and gid
+ * @param[out] frame     receives the request, DSI header first
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
  */
-static int set_params(struct afp_volume * volume, uint8_t command,
-                      unsigned int dirid, const char *pathname,
-                      unsigned short bitmap, const struct afp_dirent *e)
+int afp_setparams_request(struct afp_volume *volume, uint8_t command,
+                          unsigned int dirid, const char *pathname,
+                          unsigned short bitmap, const struct afp_dirent *e,
+                          char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -77,10 +79,9 @@ static int set_params(struct afp_volume * volume, uint8_t command,
     /* Room for every parameter the bitmap can carry, and a byte of pad. */
     unsigned int len = sizeof(*request_packet) +
                        sizeof_path_header(volume) + strlen(pathname) + 200 + 1;
-    char frame[AFP_FRAME_MAX];
     char *pathptr, *p;
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -141,7 +142,34 @@ static int set_params(struct afp_volume * volume, uint8_t command,
         p = put_word(p, htonl(e->unixprivs.ua_permissions));
     }
 
-    return afpc_dsi_send(server, frame, (int)(p - frame), command, NULL);
+    return (int)(p - frame);
+}
+
+/*!
+ * @brief Set parameters of a file or a directory with one AFP command
+ *
+ * @param[in] volume    volume of the object
+ * @param[in] command   afpSetFileDirParms or afpSetDirParms
+ * @param[in] dirid     its directory
+ * @param[in] pathname  its AFP name in dirid
+ * @param[in] bitmap    the parameters to set
+ * @param[in] e         their values
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
+static int set_params(struct afp_volume * volume, uint8_t command,
+                      unsigned int dirid, const char *pathname,
+                      unsigned short bitmap, const struct afp_dirent *e)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_setparams_request(volume, command, dirid, pathname, bitmap,
+                                    e, frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, command, NULL);
 }
 
 /*!
@@ -181,16 +209,17 @@ int afp_setdirparms(struct afp_volume * volume, unsigned int dirid,
 }
 
 /*!
- * @brief Delete a file or an empty directory with FPDelete
+ * @brief Write an FPDelete request into a caller's frame
  *
- * @param[in] volume    volume of the object
- * @param[in] dirid     its directory
- * @param[in] pathname  AFP name of the object in dirid
- * @returns the server's AFP result, -ENAMETOOLONG for a frame past
- *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ * @param[in]  volume    volume of the object
+ * @param[in]  dirid     its directory
+ * @param[in]  pathname  AFP name of the object in dirid
+ * @param[out] frame     receives the request, DSI header first
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
  */
-int afp_delete(struct afp_volume * volume,
-               unsigned int dirid, char *pathname)
+int afp_delete_request(struct afp_volume *volume, unsigned int dirid,
+                       const char *pathname, char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -202,10 +231,9 @@ int afp_delete(struct afp_volume * volume,
     struct afp_server * server = volume->server;
     unsigned int len = sizeof(*request_packet) + sizeof_path_header(
                            volume) + strlen(pathname);
-    char frame[AFP_FRAME_MAX];
     char *pathptr;
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -220,26 +248,47 @@ int afp_delete(struct afp_volume * volume,
     request_packet->dirid = htonl(dirid);
     copy_path(volume, pathptr, pathname, strlen(pathname));
     unixpath_to_afppath(volume, pathptr);
-    return afpc_dsi_send(server, frame, len, afpDelete, NULL);
+    return (int) len;
 }
 
 /*!
- * @brief Copy a file on the server with FPCopyFile
+ * @brief Delete a file or an empty directory with FPDelete
  *
- * The server copies the file with its resource fork and extended attributes
- * to a new file of the same volume. Its reply follows the copy, however long.
- *
- * @param[in] volume   volume of both files
- * @param[in] srcdid   directory of the source
- * @param[in] srcname  AFP name of the source in srcdid
- * @param[in] dstdid   directory of the copy
- * @param[in] dstname  AFP name of the copy in dstdid, which must not exist
+ * @param[in] volume    volume of the object
+ * @param[in] dirid     its directory
+ * @param[in] pathname  AFP name of the object in dirid
  * @returns the server's AFP result, -ENAMETOOLONG for a frame past
  *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
-int afp_copyfile(struct afp_volume * volume,
-                 unsigned int srcdid, char *srcname,
-                 unsigned int dstdid, char *dstname)
+int afp_delete(struct afp_volume * volume,
+               unsigned int dirid, const char *pathname)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_delete_request(volume, dirid, pathname, frame,
+                                 sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpDelete, NULL);
+}
+
+/*!
+ * @brief Write an FPCopyFile request into a caller's frame
+ *
+ * @param[in]  volume   volume of both files
+ * @param[in]  srcdid   directory of the source
+ * @param[in]  srcname  AFP name of the source in srcdid
+ * @param[in]  dstdid   directory of the copy
+ * @param[in]  dstname  AFP name of the copy in dstdid
+ * @param[out] frame    receives the request, DSI header first
+ * @param[in]  size     bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
+ */
+int afp_copyfile_request(struct afp_volume *volume, unsigned int srcdid,
+                         const char *srcname, unsigned int dstdid,
+                         const char *dstname, char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -254,10 +303,9 @@ int afp_copyfile(struct afp_volume * volume,
     unsigned int header_len = sizeof_path_header(volume);
     size_t len = sizeof(*request_packet) + 3 * header_len
                  + strlen(srcname) + strlen(dstname);
-    char frame[AFP_FRAME_MAX];
     char *pathptr;
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -281,7 +329,36 @@ int afp_copyfile(struct afp_volume * volume,
     pathptr += header_len;
     copy_path(volume, pathptr, dstname, strlen(dstname));
     unixpath_to_afppath(volume, pathptr);
-    return afpc_dsi_send(server, frame, (int) len, afpCopyFile, NULL);
+    return (int) len;
+}
+
+/*!
+ * @brief Copy a file on the server with FPCopyFile
+ *
+ * The server copies the file with its resource fork and extended attributes
+ * to a new file of the same volume. Its reply follows the copy, however long.
+ *
+ * @param[in] volume   volume of both files
+ * @param[in] srcdid   directory of the source
+ * @param[in] srcname  AFP name of the source in srcdid
+ * @param[in] dstdid   directory of the copy
+ * @param[in] dstname  AFP name of the copy in dstdid, which must not exist
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
+int afp_copyfile(struct afp_volume * volume,
+                 unsigned int srcdid, const char *srcname,
+                 unsigned int dstdid, const char *dstname)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_copyfile_request(volume, srcdid, srcname, dstdid, dstname,
+                                   frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpCopyFile, NULL);
 }
 
 
@@ -593,18 +670,19 @@ int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
 }
 
 /*!
- * @brief Create a file with FPCreateFile
+ * @brief Write an FPCreateFile request into a caller's frame
  *
- * @param[in] volume    volume of the file
- * @param[in] flag      kFPSoftCreate, or kFPHardCreate to replace a file there
- * @param[in] did       its directory
- * @param[in] pathname  AFP name of the file in did
- * @returns the server's AFP result, -ENAMETOOLONG for a frame past
- *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ * @param[in]  volume    volume of the file
+ * @param[in]  flag      kFPSoftCreate, or kFPHardCreate to replace a file there
+ * @param[in]  did       its directory
+ * @param[in]  pathname  AFP name of the file in did
+ * @param[out] frame     receives the request, DSI header first
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
  */
-int afp_createfile(struct afp_volume * volume, unsigned char flag,
-                   unsigned int did,
-                   char *pathname)
+int afp_createfile_request(struct afp_volume *volume, unsigned char flag,
+                           unsigned int did, const char *pathname,
+                           char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -613,13 +691,12 @@ int afp_createfile(struct afp_volume * volume, unsigned char flag,
         uint16_t volid;
         uint32_t did;
     }  __attribute__((__packed__)) * request_packet;
-    char frame[AFP_FRAME_MAX];
     char *path;
     struct afp_server * server = volume->server;
     unsigned int len = sizeof(*request_packet) +
                        sizeof_path_header(volume) + strlen(pathname);
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -634,7 +711,32 @@ int afp_createfile(struct afp_volume * volume, unsigned char flag,
     request_packet->did = htonl(did);
     copy_path(volume, path, pathname, strlen(pathname));
     unixpath_to_afppath(volume, path);
-    return afpc_dsi_send(server, frame, len, afpCreateFile, NULL);
+    return (int) len;
+}
+
+/*!
+ * @brief Create a file with FPCreateFile
+ *
+ * @param[in] volume    volume of the file
+ * @param[in] flag      kFPSoftCreate, or kFPHardCreate to replace a file there
+ * @param[in] did       its directory
+ * @param[in] pathname  AFP name of the file in did
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
+int afp_createfile(struct afp_volume * volume, unsigned char flag,
+                   unsigned int did,
+                   const char *pathname)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_createfile_request(volume, flag, did, pathname, frame,
+                                     sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpCreateFile, NULL);
 }
 
 /*!

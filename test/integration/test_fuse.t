@@ -756,6 +756,38 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_create_flight: a create sends one FPCreateFile, one FPOpenFork and one
+# FPSetFileDirParms, and the read with the mode answers libfuse's stat, so the
+# one fetch a file is the Linux kernel's lookup of the name.
+# -----------------------------------------------------------------------
+{
+    my $before = settled_counts();
+    my $cached = cache_counts();
+
+    for my $n (1 .. 4) {
+        sysopen(my $fh, "$mnt_dir/flight.$n", O_WRONLY | O_CREAT | O_EXCL, 0640)
+          or BAIL_OUT("Cannot create $mnt_dir/flight.$n: $!");
+        close $fh;
+    }
+
+    my $after = counts_after_release($before, 4);
+    is(request_delta($before, $after, 'afpCreateFile'), 4,
+       'fuse_create_flight: one FPCreateFile a file');
+    is(request_delta($before, $after, 'afpOpenFork'), 4,
+       'fuse_create_flight: one FPOpenFork a file');
+    is(request_delta($before, $after, 'afpSetFileDirParms'), 4,
+       'fuse_create_flight: one FPSetFileDirParms a file');
+
+  SKIP: {
+        skip 'this count follows the Linux kernel caches', 1 unless $^O eq 'linux';
+        is(cache_delta($cached, cache_counts(), 'fetches'), 4,
+           "fuse_create_flight: one fetch a file, the kernel's lookup; libfuse's stats fetch nothing");
+    }
+
+    unlink map {"$mnt_dir/flight.$_"} 1 .. 4;
+}
+
+# -----------------------------------------------------------------------
 # fuse_listing: 800 entries take four FPEnumerateExt2 and one FPGetFileDirParms.
 # -----------------------------------------------------------------------
 {
@@ -2508,10 +2540,10 @@ mount_or_bail(
 unmount_or_bail('fuse_rename_exchange: unmount succeeds');
 
 # -----------------------------------------------------------------------
-# fuse_unlink_probe: the lookup after a create carried each file's record,
-# so no unlink(2) asks the server about the type; an rmdir(2) does, as
-# FPDelete would remove a file put where a cached folder stood. The long
-# timeouts keep the kernel's own lookups and stats out of the count.
+# fuse_unlink_probe: each create left the file's record, so no unlink(2)
+# asks the server about the type; an rmdir(2) does, as FPDelete would
+# remove a file put where a cached folder stood. The long timeouts keep
+# the kernel's own lookups and stats out of the count.
 # -----------------------------------------------------------------------
 mount_or_bail(
               'fuse_unlink_probe: a mount with 30 s entry and attribute timeouts succeeds',

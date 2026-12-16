@@ -13,7 +13,7 @@
  *
  * Part of the protocol layer (afp_*): pipelined operations.
  * Lanes: data, metadata, directory.
- * Northbound: the low level and the benchmark.
+ * Northbound: the low and mid levels and the benchmark.
  * Southbound: the DSI layer's call interface.
  */
 
@@ -274,6 +274,197 @@ void afp_getfiledirparms_all(struct afp_volume *volume,
     for (unsigned int i = 0; i < sent; i++) {
         results[i] = afp_call_wait(&calls[i]);
     }
+}
+
+/*!
+ * @brief Send two requests in order and wait for both, the last first
+ *
+ * Neither request names a fork, whose tie would go to the first send; the
+ * second goes only behind a first that left, and starts no reconnect.
+ *
+ * @param[in]     server   the server
+ * @param[in,out] out      the two requests, in their order; each receives its
+ *                         length and wait, the second its no-reconnect flag
+ * @param[in]     len      the two frames' lengths, or a builder's negative
+ *                         errno, which sends neither
+ * @param[out]    results  receives each result: its wait's for one sent, else
+ *                         its ask's or the first's, or the builder's errno
+ */
+static void ask_pair(struct afp_server *server, struct dsi_outgoing out[2],
+                     const int len[2], int results[2])
+{
+    struct afp_call calls[2];
+    unsigned int sent = 0;
+
+    if (len[0] < 0 || len[1] < 0) {
+        results[0] = results[1] = len[0] < 0 ? len[0] : len[1];
+        return;
+    }
+
+    out[0].head_len = (size_t) len[0];
+    out[1].head_len = (size_t) len[1];
+    results[0] = ask(server, &calls[0], &out[0]);
+    results[1] = results[0];
+
+    if (results[0] == 0) {
+        afpc_point(AFPC_POINT_PAIR_SECOND, server);
+        out[1].flags |= DSI_SEND_NO_RECONNECT;
+        results[1] = ask(server, &calls[1], &out[1]);
+        sent = results[1] == 0 ? 2 : 1;
+    }
+
+    /* The first is answered before the last, so the thread sleeps once. */
+    while (sent > 0) {
+        sent--;
+        results[sent] = afp_call_wait(&calls[sent]);
+    }
+}
+
+/*!
+ * @brief Create a file with a soft FPCreateFile and open a fork of it behind
+ *        the create with FPOpenFork
+ *
+ * For a server that runs a session's requests in order: the open finds the
+ * file the create made or left.
+ *
+ * @param[in]     volume      volume of the file
+ * @param[in]     did         its directory
+ * @param[in]     basename    its AFP name in did
+ * @param[in]     forktype    1 for the resource fork, 0 for the data fork
+ * @param[in]     accessmode  the open's AFP_OPENFORK_* bits
+ * @param[in]     bitmap      file parameters the open reads into fp
+ * @param[in,out] fp          receives the fork number and those parameters
+ * @param[out]    results     receives the create's result, then the open's,
+ *                            as ask_pair() gives them
+ */
+void afp_createfile_open(struct afp_volume *volume, unsigned int did,
+                         const char *basename, unsigned char forktype,
+                         unsigned short accessmode, unsigned short bitmap,
+                         struct afp_file_info *fp, int results[2])
+{
+    char create_frame[AFP_FRAME_MAX];
+    char open_frame[AFP_FRAME_MAX];
+    struct dsi_outgoing out[2] = {
+        { .head = create_frame, .command = afpCreateFile },
+        { .head = open_frame, .command = afpOpenFork, .other = fp },
+    };
+    int len[2];
+    len[0] = afp_createfile_request(volume, kFPSoftCreate, did, basename,
+                                    create_frame, sizeof(create_frame));
+    len[1] = afp_openfork_request(volume, forktype, did, accessmode, bitmap,
+                                  basename, open_frame, sizeof(open_frame));
+    ask_pair(volume->server, out, len, results);
+}
+
+/*!
+ * @brief Set an object's parameters with FPSetFileDirParms and read the
+ *        object behind the set with FPGetFileDirParms
+ *
+ * For a server that runs a session's requests in order: the read shows what
+ * the set left.
+ *
+ * @param[in]  volume      volume of the object
+ * @param[in]  did         its directory
+ * @param[in]  pathname    its AFP name in did
+ * @param[in]  bitmap      the parameters to set
+ * @param[in]  set         their values
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[out] e           receives the parameters read
+ * @param[out] results     receives the set's result, then the read's, as
+ *                         ask_pair() gives them
+ */
+void afp_setfiledirparms_read(struct afp_volume *volume, unsigned int did,
+                              const char *pathname, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              struct afp_dirent *e, int results[2])
+{
+    char set_frame[AFP_FRAME_MAX];
+    char read_frame[AFP_FRAME_MAX];
+    struct dsi_outgoing out[2] = {
+        { .head = set_frame, .command = afpSetFileDirParms },
+        { .head = read_frame, .command = afpGetFileDirParms, .other = e },
+    };
+    int len[2];
+    len[0] = afp_setparams_request(volume, afpSetFileDirParms, did, pathname,
+                                   bitmap, set, set_frame, sizeof(set_frame));
+    len[1] = afp_getfiledirparms_request(volume, did, filebitmap, dirbitmap,
+                                         pathname, read_frame,
+                                         sizeof(read_frame));
+    ask_pair(volume->server, out, len, results);
+}
+
+/*!
+ * @brief Delete a file with FPDelete and copy another onto its name behind
+ *        the delete with FPCopyFile
+ *
+ * For a server that runs a session's requests in order: the copy finds the
+ * name the delete freed.
+ *
+ * @param[in]  volume   volume of both files
+ * @param[in]  srcdid   directory of the source
+ * @param[in]  srcname  AFP name of the source in srcdid
+ * @param[in]  dstdid   directory of the file deleted and of the copy
+ * @param[in]  dstname  AFP name of both in dstdid
+ * @param[out] results  receives the delete's result, then the copy's, as
+ *                      ask_pair() gives them
+ */
+void afp_delete_copy(struct afp_volume *volume, unsigned int srcdid,
+                     const char *srcname, unsigned int dstdid,
+                     const char *dstname, int results[2])
+{
+    char delete_frame[AFP_FRAME_MAX];
+    char copy_frame[AFP_FRAME_MAX];
+    struct dsi_outgoing out[2] = {
+        { .head = delete_frame, .command = afpDelete },
+        { .head = copy_frame, .command = afpCopyFile },
+    };
+    int len[2];
+    len[0] = afp_delete_request(volume, dstdid, dstname, delete_frame,
+                                sizeof(delete_frame));
+    len[1] = afp_copyfile_request(volume, srcdid, srcname, dstdid, dstname,
+                                  copy_frame, sizeof(copy_frame));
+    ask_pair(volume->server, out, len, results);
+}
+
+/*!
+ * @brief Set a file's parameters with FPSetFileDirParms and open its data
+ *        fork behind the set with FPOpenFork
+ *
+ * For a server that runs a session's requests in order: the open finds the
+ * file as the set left it.
+ *
+ * @param[in]     volume      volume of the file
+ * @param[in]     did         its directory
+ * @param[in]     basename    its AFP name in did
+ * @param[in]     bitmap      the parameters to set
+ * @param[in]     set         their values
+ * @param[in]     accessmode  the open's AFP_OPENFORK_* bits
+ * @param[in]     openbitmap  file parameters the open reads into fp
+ * @param[in,out] fp          receives the fork number and those parameters
+ * @param[out]    results     receives the set's result, then the open's, as
+ *                            ask_pair() gives them
+ */
+void afp_setfiledirparms_open(struct afp_volume *volume, unsigned int did,
+                              const char *basename, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned short accessmode,
+                              unsigned short openbitmap,
+                              struct afp_file_info *fp, int results[2])
+{
+    char set_frame[AFP_FRAME_MAX];
+    char open_frame[AFP_FRAME_MAX];
+    struct dsi_outgoing out[2] = {
+        { .head = set_frame, .command = afpSetFileDirParms },
+        { .head = open_frame, .command = afpOpenFork, .other = fp },
+    };
+    int len[2];
+    len[0] = afp_setparams_request(volume, afpSetFileDirParms, did, basename,
+                                   bitmap, set, set_frame, sizeof(set_frame));
+    len[1] = afp_openfork_request(volume, 0, did, accessmode, openbitmap,
+                                  basename, open_frame, sizeof(open_frame));
+    ask_pair(volume->server, out, len, results);
 }
 
 /*!

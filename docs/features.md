@@ -344,12 +344,11 @@ together must hold at most 1 GiB.
 
 Such a copy carries the source's resource fork, extended attributes, Finder
 information, and creation date. The new file keeps its mode and takes the
-time of the copy as its modification time. Netatalk 2 creates the copy with
-the source's mode, which can refuse the client's reopen of it for writing.
-The client then removes that copy, and the copy goes through the client into
-a new file. On an Apple server's volume with Unix privileges, a source that
-its owner cannot both read and write goes through the client. That server's
-copy may keep the source's mode.
+time of the copy as its modification time. A copy whose mode refuses the
+client's reopen for writing is removed, and the copy goes through the client
+into a new file. On an Apple server's volume with Unix privileges, a source
+that its owner cannot both read and write goes through the client. That
+server's copy may keep the source's mode.
 
 Before 4.5, afpd drops a session whose command runs past
 its idle limit, 2 minutes by default, so the 1 GiB holds on a server that
