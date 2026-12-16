@@ -24,6 +24,8 @@
 #define AFP_FAKE_SERVER_MAX_CONNECTIONS 32
 /* The node ID of the directory FPEnumerateExt2 lists. */
 #define AFP_FAKE_SERVER_LISTED_DID 77U
+/* The entries of refusals[], each refusing one answer */
+#define AFP_FAKE_SERVER_REFUSALS 4
 /* Busy as afpd at its cap: the session's connection refused unasked, */
 #define AFP_FAKE_SERVER_BUSY_AT_ACCEPT 1
 /* or the first DSIOpenSession refused in its answer, */
@@ -46,6 +48,13 @@ struct afp_fake_server {
     /*! whether a refused FPSetForkParms cuts the data fork first */
     uint8_t refuse_cuts;
     int32_t refusal;        /*!< their answer, kFPAccessDenied when 0 */
+    /*! command's request nth, from 0, refused with code; command 0 for none */
+    struct {
+        uint8_t command;
+        uint8_t nth;
+        int32_t code;
+        unsigned int seen;  /*!< its requests so far */
+    } refusals[AFP_FAKE_SERVER_REFUSALS];
     uint8_t inspect;        /*!< command whose request copies listed, or 0 */
     uint8_t hold;           /*!< command held until released, or 0 */
     uint8_t hold_skip;      /*!< its requests answered before the one held */
@@ -87,6 +96,9 @@ struct afp_fake_server {
     uint32_t params_mode;   /*!< its mode, or 0 for 0644 and 0755 */
     uint32_t params_access; /*!< the user's rights, or 0 for ownership alone */
     uint32_t params_date;   /*!< its modification date, in network order */
+    /*! the FPOpenFork granted, from 1, whose node ID is 100 higher, or 0 */
+    unsigned int open_moved;
+    unsigned int open_answers; /*!< FPOpenFork granted so far */
     uint8_t open_no_date;   /*!< whether FPOpenFork leaves the date out */
     uint8_t open_no_length; /*!< and whether it leaves the length out */
     /*! the answer, from 1, from which the date is a second later, or 0 */

@@ -42,7 +42,7 @@
 #include "tap.h"
 
 /* The least length the client has the server copy */
-#define COPIED (1024U * 1024U)
+#define COPIED (8U * 1024U * 1024U)
 /* The copies a case makes: ThreadSanitizer keeps four accesses a word, and
  * can lose one copy's race among them */
 #define REOPENS 16U
@@ -67,7 +67,7 @@ static pthread_t stopper;         /* the thread of the last stop */
 static char warning[MAX_ERROR_LEN]; /* the last warning logged */
 static char logged[4096];         /* the case's log lines, each ended by '\n' */
 /* The arrivals at each point a write case watches */
-static unsigned int counts[AFPC_POINT_MANAGER_RELEASE + 1];
+static unsigned int counts[AFPC_POINT_PAIR_SECOND + 1];
 static int hold_point = -1;       /* the point a thread is held at, or -1 */
 static const void *hold_object;   /* its object there, or NULL for any */
 static int hold_open;             /* the hold has been let go */

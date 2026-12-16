@@ -15,7 +15,7 @@
  *
  * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lanes: data, metadata.
- * Northbound: the low and mid levels.
+ * Northbound: the low and mid levels, and the layer's pipelined operations.
  * Southbound: the DSI layer.
  */
 
@@ -93,6 +93,34 @@ int afp_setforkparms(struct afp_volume * volume,
 }
 
 /*!
+ * @brief Write a fork command whose only parameter is the fork into a
+ *        caller's frame
+ *
+ * @param[in]  server   server of the fork's session
+ * @param[in]  command  FPCloseFork, FPFlushFork, or FPSyncFork
+ * @param[in]  forkid   the open fork
+ * @param[out] frame    receives the request, AFP_FRAME_MAX long
+ * @returns the request's length
+ */
+int afp_fork_request(struct afp_server *server, unsigned char command,
+                     unsigned short forkid, char *frame)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t pad;
+        uint16_t forkid;
+    }  __attribute__((__packed__)) *request_packet = (void *) frame;
+    struct dsi_header hdr;
+    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
+    request_packet->command = command;
+    request_packet->pad = 0;
+    request_packet->forkid = htons(forkid);
+    return (int) sizeof(*request_packet);
+}
+
+/*!
  * @brief Send a fork command whose only parameter is the fork
  *
  * @param[in] server   server of the fork's session
@@ -104,27 +132,16 @@ int afp_setforkparms(struct afp_volume * volume,
 static int afp_fork_command(struct afp_server *server, unsigned char command,
                             unsigned short forkid, unsigned char flags)
 {
-    struct {
-        struct dsi_header dsi_header __attribute__((__packed__));
-        uint8_t command;
-        uint8_t pad;
-        uint16_t forkid;
-    }  __attribute__((__packed__)) request_packet;
-    struct dsi_header hdr;
+    char frame[AFP_FRAME_MAX];
     struct dsi_call call;
-    const struct dsi_outgoing out = {
-        .head = (char *) &request_packet,
-        .head_len = sizeof(request_packet),
+    struct dsi_outgoing out = {
+        .head = frame,
         .command = command,
         .wait = afpc_dsi_command_wait(command),
         .flags = flags,
     };
     int rc;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-    memcpy(&request_packet.dsi_header, &hdr, sizeof(struct dsi_header));
-    request_packet.command = command;
-    request_packet.pad = 0;
-    request_packet.forkid = htons(forkid);
+    out.head_len = (size_t) afp_fork_request(server, command, forkid, frame);
     rc = afpc_dsi_call_send(server, &call, &out);
     return rc != 0 ? rc : afpc_dsi_call_wait(server, &call);
 }
@@ -245,6 +262,59 @@ int afp_openfork_reply(struct afp_server *server,
 }
 
 /*!
+ * @brief Write an FPOpenFork request into a caller's frame
+ *
+ * @param[in]  volume      volume of the file
+ * @param[in]  forktype    1 for the resource fork, 0 for the data fork
+ * @param[in]  dirid       directory of the file
+ * @param[in]  accessmode  the AFP_OPENFORK_* bits
+ * @param[in]  bitmap      file parameters the reply carries
+ * @param[in]  filename    AFP name of the file in dirid
+ * @param[out] frame       receives the request, DSI header first
+ * @param[in]  size        bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
+ */
+int afp_openfork_request(struct afp_volume *volume, unsigned char forktype,
+                         unsigned int dirid, unsigned short accessmode,
+                         unsigned short bitmap, const char *filename,
+                         char *frame, size_t size)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t forktype;
+        uint16_t volid;
+        uint32_t dirid;
+        uint16_t bitmap;
+        uint16_t accessmode;
+    }  __attribute__((__packed__)) * request_packet;
+    char *pathptr;
+    struct afp_server * server = volume->server;
+    unsigned int len = sizeof(*request_packet) +
+                       sizeof_path_header(volume) + strlen(filename);
+
+    if (len > size) {
+        return -ENAMETOOLONG;
+    }
+
+    pathptr = frame + sizeof(*request_packet);
+    request_packet = (void *) frame;
+    struct dsi_header hdr;
+    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
+    request_packet->command = afpOpenFork;
+    request_packet->forktype = forktype ? AFP_FORKTYPE_RESOURCE :
+                               AFP_FORKTYPE_DATA;
+    request_packet->bitmap = htons(bitmap);
+    request_packet->volid = htons(volume->volid);
+    request_packet->dirid = htonl(dirid);
+    request_packet->accessmode = htons(accessmode);
+    copy_path(volume, pathptr, filename, strlen(filename));
+    unixpath_to_afppath(volume, pathptr);
+    return (int) len;
+}
+
+/*!
  * @brief Open a data or resource fork with FPOpenFork
  *
  * @param[in]     volume      volume of the file
@@ -264,43 +334,18 @@ int afp_openfork(struct afp_volume * volume,
                  unsigned int dirid,
                  unsigned short accessmode,
                  unsigned short bitmap,
-                 char *filename,
+                 const char *filename,
                  struct afp_file_info * fp)
 {
-    struct {
-        struct dsi_header dsi_header __attribute__((__packed__));
-        uint8_t command;
-        uint8_t forktype;
-        uint16_t volid;
-        uint32_t dirid;
-        uint16_t bitmap;
-        uint16_t accessmode;
-    }  __attribute__((__packed__)) * afp_openfork_request;
     char frame[AFP_FRAME_MAX];
-    char *pathptr;
-    struct afp_server * server = volume->server;
-    unsigned int len = sizeof(*afp_openfork_request) +
-                       sizeof_path_header(volume) + strlen(filename);
+    int len = afp_openfork_request(volume, forktype, dirid, accessmode,
+                                   bitmap, filename, frame, sizeof(frame));
 
-    if (len > sizeof(frame)) {
-        return -ENAMETOOLONG;
+    if (len < 0) {
+        return len;
     }
 
-    pathptr = frame + sizeof(*afp_openfork_request);
-    afp_openfork_request = (void *) frame;
-    struct dsi_header hdr;
-    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-    memcpy(&afp_openfork_request->dsi_header, &hdr, sizeof(struct dsi_header));
-    afp_openfork_request->command = afpOpenFork;
-    afp_openfork_request->forktype = forktype ? AFP_FORKTYPE_RESOURCE :
-                                     AFP_FORKTYPE_DATA;
-    afp_openfork_request->bitmap = htons(bitmap);
-    afp_openfork_request->volid = htons(volume->volid);
-    afp_openfork_request->dirid = htonl(dirid);
-    afp_openfork_request->accessmode = htons(accessmode);
-    copy_path(volume, pathptr, filename, strlen(filename));
-    unixpath_to_afppath(volume, pathptr);
-    return afpc_dsi_send(server, frame, len, afpOpenFork, (void *) fp);
+    return afpc_dsi_send(volume->server, frame, len, afpOpenFork, (void *) fp);
 }
 
 /*!

@@ -336,7 +336,9 @@ jobs:
             'writes on a volume with a window' \
             'reads on a volume with a window' \
             "the FUSE manager's exit and its forwards" \
-            'reconnect into the session'
+            'reconnect into the session' \
+            'create, truncate and metadata requests' \
+            'copy limit'
       - name: Upload meson logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

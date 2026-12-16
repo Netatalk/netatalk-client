@@ -474,6 +474,7 @@ static int answer(struct afp_fake_server *fake, int fd,
     uint16_t access = 0;
     uint16_t bitmap = 0;
     int refused = 0;
+    int32_t listed_refusal = kFPNoErr;
     int cut = 0;
     int counts;
     unsigned int nth = payload[0] == afpReadExt ? fake->reads_seen++ : 0;
@@ -539,6 +540,13 @@ static int answer(struct afp_fake_server *fake, int fd,
         fake->refuse_seen++;
     }
 
+    for (unsigned int i = 0; i < AFP_FAKE_SERVER_REFUSALS; i++) {
+        if (fake->refusals[i].command == payload[0]
+                && fake->refusals[i].seen++ == fake->refusals[i].nth) {
+            listed_refusal = fake->refusals[i].code;
+        }
+    }
+
     pthread_mutex_unlock(&fake->lock);
 
     if (refused && fake->refuse_cuts && payload[0] == afpSetForkParms
@@ -553,6 +561,8 @@ static int answer(struct afp_fake_server *fake, int fd,
                 || ntohs(value) != AFP_FAKE_SERVER_FORK)) {
         /* afpd refuses a fork it never opened, or has closed. */
         result = kFPParamErr;
+    } else if (listed_refusal != kFPNoErr) {
+        result = listed_refusal;
     } else if (refused
                || (fake->refuse_privs && payload[0] == afpSetFileDirParms
                    && (bitmap & kFPUnixPrivsBit))) {
@@ -911,10 +921,14 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (asked & kFPNodeIDBit) {
-            const uint32_t cnid = htonl(named_cnid(fake, payload, length));
+            const uint32_t cnid = htonl(named_cnid(fake, payload, length)
+                                        + (fake->open_answers + 1U
+                                           == fake->open_moved ? 100U : 0U));
             memcpy(data + body_len, &cnid, sizeof(cnid));
             body_len += sizeof(cnid);
         }
+
+        fake->open_answers++;
 
         if (asked & kFPExtDataForkLenBit) {
             const uint64_t fork_len = hton64(fake->answered_length
