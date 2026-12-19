@@ -79,9 +79,16 @@ int afpc_transport_get_server_parameters(struct afpc_transport *transport);
 
 /* Sends one AFP payload through an established DSI session. The payload begins
  * with the AFP command byte; libafpclient owns DSI framing and request IDs.
+ * dsi_command is AFPC_DSI_COMMAND or AFPC_DSI_WRITE; any other is -EINVAL.
  * A received AFP result, including a negative AFP error, is returned through
  * afp_result while the function itself returns zero. Transport failures return
- * a negative errno-style value. Reply data excludes the DSI header. */
+ * a negative errno-style value. Reply data excludes the DSI header.
+ *
+ * timeout is the seconds the command may lead the session with no reply or
+ * write: 0 for 120 s, below 0 for none, 65535 at most. Past it the connection
+ * ends and every waiting command fails. A session logged in with no password
+ * tries to connect again on a later command; where it cannot, and on other
+ * sessions, commands fail with -EIO until closed and reconnected. */
 int afpc_transport_raw_command(struct afpc_transport *transport,
                                const void *payload, size_t payload_len,
                                unsigned char dsi_command,

@@ -20,6 +20,8 @@
 #define AFP_FAKE_SERVER_TOKEN "TOKEN123"
 /* The most connections a listening server serves. */
 #define AFP_FAKE_SERVER_MAX_CONNECTIONS 32
+/* The node ID of the directory FPEnumerateExt2 lists. */
+#define AFP_FAKE_SERVER_LISTED_DID 77U
 /* Busy as afpd at its cap: the second connection refused unasked, */
 #define AFP_FAKE_SERVER_BUSY_AT_ACCEPT 1
 /* or the first DSIOpenSession refused in its answer, */
@@ -43,11 +45,13 @@ struct afp_fake_server {
     uint8_t inspect;        /*!< command whose request copies listed, or 0 */
     uint8_t hold;           /*!< command held until released, or 0 */
     uint8_t hold_skip;      /*!< its requests answered before the one held */
-    int held;               /*!< whether that request has arrived */
-    int released;           /*!< whether the test let its answer go */
+    uint8_t hold_close;     /*!< whether a session's end is held too */
+    int held;               /*!< whether the held request or end has arrived */
+    int released;           /*!< whether the test let it go */
     pthread_mutex_t hold_mutex;
     pthread_cond_t hold_cond;
     uint8_t read_only;      /*!< whether to answer as a read-only filesystem */
+    uint8_t second_volume;  /*!< whether FPGetSrvrParms lists vol2 after vol */
     uint8_t name_taken;     /*!< whether a soft create finds the name taken */
     uint8_t file_params;    /*!< whether FPGetFileDirParms answers an object */
     uint8_t params_dir;     /*!< whether it is a directory, not a file */
@@ -57,9 +61,40 @@ struct afp_fake_server {
     uint16_t params_empty;
     unsigned int params_answers; /*!< FPGetFileDirParms answered so far */
     uint32_t params_cnid;   /*!< its node ID, or 0 for none in the answer */
+    /*! whether a node ID below the root is its directory's plus one */
+    uint8_t params_chain;
+    /*! the answer, from 1, whose node ID is 100 higher, or 0 */
+    unsigned int params_moved;
+    /*! the answer, from 1, that carries no node ID, or 0 */
+    unsigned int params_no_id;
     uint32_t params_mode;   /*!< its mode, or 0 for 0644 and 0755 */
     uint32_t params_access; /*!< the user's rights, or 0 for ownership alone */
     uint32_t params_date;   /*!< its modification date, in network order */
+    /*! the answer, from 1, from which the date is a second later, or 0 */
+    unsigned int params_later;
+    uint32_t listing_entries; /*!< the files FPEnumerateExt2 lists, or 0 */
+    /*! the most of them with a short name one of its replies holds */
+    uint16_t listing_page;
+    /*! the first of them with a name of 100 bytes, or 0 for none */
+    uint32_t listing_long;
+    /*! the place among the files of a name no reply lists, or 0 for none */
+    uint32_t listing_unlisted;
+    /*! the first names that a read of the directory after its first lacks */
+    uint32_t listing_gone;
+    /*! the place of a file that carries the first file's node ID, or 0 */
+    uint32_t listing_twin;
+    /*! the place of a file that carries the first file's name, or 0 */
+    uint32_t listing_same;
+    /*! the place of a file whose entry takes 1,200 bytes, or 0 */
+    uint32_t listing_fat;
+    /*! the entries a reply holds past those its request asks for */
+    uint16_t listing_over;
+    /*! the listed directory's offspring count, 0 for kFPObjectNotFound */
+    uint16_t listing_counted;
+    uint32_t listing_next;  /*!< the index a request goes on from, or 0 */
+    uint32_t listing_at;    /*!< the name such a request starts at */
+    uint32_t listing_first; /*!< the first name the directory's read found */
+    unsigned int listing_reads; /*!< the times the directory was read */
     uint32_t data_length;   /*!< that file's data fork length */
     uint32_t resource_length; /*!< and its resource fork length */
     /*! the bitmap of the last FPSetFileDirParms or FPSetDirParms */
@@ -77,10 +112,11 @@ struct afp_fake_server {
     const char *xattr_value; /*!< FPGetExtAttr's value, or NULL */
     int inspected;          /*!< whether listed holds a copy */
     struct afp_file_info listed;
-    uint8_t commands[32];   /*!< the first 32 commands received, in order */
-    uint32_t lengths[32];   /*!< the length of each of those requests */
-    unsigned char requests[32][64]; /*!< the first 64 bytes of each */
+    uint8_t commands[64];   /*!< the first 64 commands received, in order */
+    uint32_t lengths[64];   /*!< the length of each of those requests */
+    unsigned char requests[64][64]; /*!< the first 64 bytes of each */
     unsigned int ncommands;
+    unsigned int tickles;     /*!< the DSITickle requests received */
     unsigned int forks_open;  /*!< forks granted and not closed */
     uint16_t status_flags;  /*!< the flags of the status reply */
     const char *machine_type; /*!< the type reported, or Netatalk4.2.3 */
@@ -97,9 +133,13 @@ struct afp_fake_server {
     pthread_mutex_t lock;   /*!< guards the commands and the connections */
     int stopping;           /*!< whether the listener stops accepting */
     int connections[AFP_FAKE_SERVER_MAX_CONNECTIONS];
+    /*! whether each connection asked for the status and opened no session */
+    uint8_t status_only[AFP_FAKE_SERVER_MAX_CONNECTIONS];
     pthread_t connection_threads[AFP_FAKE_SERVER_MAX_CONNECTIONS];
     unsigned int accepted;  /*!< the connections accepted */
-    uint8_t replay_cache;   /*!< whether sessions announce afpd's replay cache */
+    uint8_t replay_cache;   /*!< whether sessions announce a replay cache */
+    /*! the size they announce, afpd's 128 when 0 */
+    uint16_t replay_cache_size;
     unsigned int repeated_ids; /*!< requests whose ID came again on one
                                     connection, or in the session with a
                                     replay cache */
@@ -117,6 +157,9 @@ void afp_fake_server_drop(struct afp_fake_server *fake);
 void afp_fake_server_stop_listening(struct afp_fake_server *fake);
 unsigned int afp_fake_server_count(struct afp_fake_server *fake,
                                    uint8_t command);
+unsigned int afp_fake_server_received(const struct afp_fake_server *fake,
+                                      uint8_t command);
+void afp_fake_server_listed_name(char name[101], uint32_t file, uint16_t len);
 void afp_fake_server_dirty_stack(void);
 
 #endif

@@ -37,7 +37,6 @@
 
 #include "afp_internal.h"
 #include "compat.h"
-#include "dsi.h"
 #include "uam_registry.h"
 #include "uams.h"
 #include "utils.h"

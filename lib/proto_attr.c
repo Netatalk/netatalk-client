@@ -13,7 +13,7 @@
  * @file
  * @brief FPListExtAttrs, FPGetExtAttr, FPSetExtAttr and FPRemoveExtAttr
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: metadata.
  * Northbound: the mid level.
  * Southbound: the DSI layer.
@@ -21,10 +21,10 @@
 
 #include <errno.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
+#include "afp_replies.h"
 #include "compat.h"
 #include "dsi.h"
 #include "dsi_protocol.h"
@@ -33,6 +33,18 @@
 /* RJVB 20140707: someone forgot one ought to check for volume before doing volume->server ...
  * and every time! */
 
+/*!
+ * @brief List an object's extended attributes with FPListExtAttrs
+ *
+ * @param[in]     volume    the object's volume, or NULL
+ * @param[in]     dirid     the directory the path starts from
+ * @param[in]     bitmap    kXAttrNoFollow, or 0
+ * @param[in]     pathname  the object's path
+ * @param[in,out] info      the reply's room, maxsize bytes, which receives
+ *                          the names
+ * @returns the server's AFP result, -1 without a volume, -ENAMETOOLONG for a
+ *          frame past AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_listextattr(struct afp_volume * volume,
                     unsigned int dirid, unsigned short bitmap,
                     char *pathname, struct afp_extattr_info * info)
@@ -54,20 +66,16 @@ int afp_listextattr(struct afp_volume * volume,
         struct afp_server * server = volume->server;
         unsigned int len = sizeof(*request_packet) + sizeof_path_header(
                                volume) + strlen(pathname);
+        char frame[AFP_FRAME_MAX];
         char *pathptr;
-        char *msg = malloc(len);
 
-        if (!msg) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING, "Out of memory in afp_listextattr");
-            return -1;
-        };
+        if (len > sizeof(frame)) {
+            return -ENAMETOOLONG;
+        }
 
-        pathptr = msg + (sizeof(*request_packet));
-
-        request_packet = (void *) msg;
-
+        pathptr = frame + (sizeof(*request_packet));
+        request_packet = (void *) frame;
         struct dsi_header hdr;
-
         afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
         memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
         request_packet->command = afpListExtAttrs;
@@ -80,9 +88,8 @@ int afp_listextattr(struct afp_volume * volume,
         request_packet->maxreplysize = htonl(info->maxsize);
         copy_path(volume, pathptr, pathname, strlen(pathname));
         unixpath_to_afppath(volume, pathptr);
-        ret = afpc_dsi_send(server, (char *) request_packet, len, DSI_DEFAULT_TIMEOUT,
-                            afpListExtAttrs, (void *) info);
-        free(msg);
+        ret = afpc_dsi_send(server, frame, len, afpListExtAttrs,
+                            (void *) info);
     }
 
     return ret;
@@ -207,6 +214,21 @@ int afp_getextattr_reply(struct afp_server *server _U_,
 }
 
 
+/*!
+ * @brief Read an extended attribute's value with FPGetExtAttr
+ *
+ * @param[in]     volume     the object's volume, or NULL
+ * @param[in]     dirid      the directory the path starts from
+ * @param[in]     bitmap     kXAttrNoFollow, or 0
+ * @param[in]     replysize  the most bytes of value the reply may carry
+ * @param[in]     pathname   the object's path
+ * @param[in]     namelen    bytes of name
+ * @param[in]     name       the attribute's name
+ * @param[in,out] i          the reply's room, maxsize bytes, which receives
+ *                           the value
+ * @returns the server's AFP result, -1 without a volume, -ENAMETOOLONG for a
+ *          frame past AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
                    unsigned short bitmap, unsigned int replysize,
                    const char *pathname, unsigned short namelen, const char *name,
@@ -231,20 +253,17 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
         unsigned int path_offset = sizeof(*request_packet);
         unsigned int padding = (path_offset + pathlen) & 1;
         unsigned int len = sizeof(*request_packet) + pathlen + padding + 2 + namelen;
+        uint16_t wire_namelen = htons(namelen);
+        char frame[AFP_FRAME_MAX];
         char *p, *p2;
-        char *msg = malloc(len);
 
-        if (!msg) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING, "Out of memory in afp_getextattr");
-            return -1;
-        };
+        if (len > sizeof(frame)) {
+            return -ENAMETOOLONG;
+        }
 
-        p = msg + sizeof(*request_packet);
-
-        request_packet = (void *) msg;
-
+        p = frame + sizeof(*request_packet);
+        request_packet = (void *) frame;
         struct dsi_header hdr;
-
         afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
         memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
         request_packet->command = afpGetExtAttr;
@@ -267,11 +286,9 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
         }
 
         /* EA name: length-prefixed (2 bytes length + name) */
-        *((uint16_t *)p2) = htons(namelen);
+        memcpy(p2, &wire_namelen, sizeof(wire_namelen));
         memcpy(p2 + 2, name, namelen);
-        ret = afpc_dsi_send(server, (char *) request_packet, len, DSI_DEFAULT_TIMEOUT,
-                            afpGetExtAttr, (void *) i);
-        free(msg);
+        ret = afpc_dsi_send(server, frame, len, afpGetExtAttr, (void *) i);
     }
 
     return ret;
@@ -279,8 +296,6 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
 
 /*!
  * @brief Set an extended attribute's value with FPSetExtAttr
- *
- * The reply's wait grows with the value, at AFP_DATA_BYTES_PER_SECOND.
  *
  * @param[in] volume         the object's volume, or NULL
  * @param[in] dirid          the directory the path starts from
@@ -292,10 +307,8 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
  * @param[in] name           the attribute's name
  * @param[in] attribdatalen  bytes of the value
  * @param[in] attribdata     the value, or NULL with a length of 0
- * @returns the server's AFP result, -1 without a volume, for a NULL value
- *          with a length or when the request cannot be built, -E2BIG for a
- *          request longer than the server's quantum, or afpc_dsi_send_data()'s
- *          error when it fails
+ * @returns the AFP result, -1 for no volume or a NULL value with a length,
+ *          -E2BIG past the server's quantum, -ENAMETOOLONG or the send's error
  */
 int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
                    unsigned short bitmap, uint64_t offset, const char *pathname,
@@ -326,10 +339,9 @@ int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
         unsigned int len = sizeof(*request_packet) + pathlen + padding
                            + 2 + namelen + 4;
         uint32_t value_size = htonl(attribdatalen);
-        int wait = afpc_dsi_transfer_wait(server, attribdatalen,
-                                          AFP_DATA_BYTES_PER_SECOND);
+        uint16_t wire_namelen = htons(namelen);
+        char frame[AFP_FRAME_MAX];
         char *p, *p2;
-        char *msg;
 
         /* afpd drops the connection of a command longer than its
          * quantum. */
@@ -338,19 +350,13 @@ int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
             return -E2BIG;
         }
 
-        msg = malloc(len);
+        if (len > sizeof(frame)) {
+            return -ENAMETOOLONG;
+        }
 
-        if (!msg) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING, "Out of memory in afp_setextattr");
-            return -1;
-        };
-
-        p = msg + sizeof(*request_packet);
-
-        request_packet = (void *) msg;
-
+        p = frame + sizeof(*request_packet);
+        request_packet = (void *) frame;
         struct dsi_header hdr;
-
         afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
         memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
         request_packet->command = afpSetExtAttr;
@@ -370,20 +376,30 @@ int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
         }
 
         /* EA name: length-prefixed (2 bytes length + name) */
-        *((uint16_t *)p2) = htons(namelen);
+        memcpy(p2, &wire_namelen, sizeof(wire_namelen));
         memcpy(p2 + 2, name, namelen);
         p2 += 2 + namelen;
         /* EA data size (4 bytes), at whatever offset the name leaves */
         memcpy(p2, &value_size, sizeof(value_size));
-        ret = afpc_dsi_send_data(server, (char *) request_packet, len,
-                                 attribdata, attribdatalen, wait,
-                                 afpSetExtAttr, NULL);
-        free(msg);
+        ret = afpc_dsi_send_data(server, frame, len, attribdata,
+                                 attribdatalen, afpSetExtAttr, NULL);
     }
 
     return ret;
 }
 
+/*!
+ * @brief Remove an extended attribute with FPRemoveExtAttr
+ *
+ * @param[in] volume    the object's volume, or NULL
+ * @param[in] dirid     the directory the path starts from
+ * @param[in] bitmap    kXAttrNoFollow, or 0
+ * @param[in] pathname  the object's path
+ * @param[in] namelen   bytes of name
+ * @param[in] name      the attribute's name
+ * @returns the server's AFP result, -1 without a volume, -ENAMETOOLONG for a
+ *          frame past AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_removeextattr(struct afp_volume * volume, unsigned int dirid,
                       unsigned short bitmap, const char *pathname,
                       unsigned short namelen, const char *name)
@@ -404,16 +420,16 @@ int afp_removeextattr(struct afp_volume * volume, unsigned int dirid,
         unsigned int path_offset = sizeof(*request_packet);
         unsigned int padding = (path_offset + pathlen) & 1;
         unsigned int len = sizeof(*request_packet) + pathlen + padding + 2 + namelen;
+        uint16_t wire_namelen = htons(namelen);
+        char frame[AFP_FRAME_MAX];
         char *p, *p2;
-        char *msg = malloc(len);
 
-        if (!msg) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING, "Out of memory in afp_removeextattr");
-            return -1;
+        if (len > sizeof(frame)) {
+            return -ENAMETOOLONG;
         }
 
-        p = msg + sizeof(*request_packet);
-        request_packet = (void *) msg;
+        p = frame + sizeof(*request_packet);
+        request_packet = (void *) frame;
         struct dsi_header hdr;
         afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
         memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
@@ -433,11 +449,9 @@ int afp_removeextattr(struct afp_volume * volume, unsigned int dirid,
         }
 
         /* EA name: length-prefixed (2 bytes length + name) */
-        *((uint16_t *)p2) = htons(namelen);
+        memcpy(p2, &wire_namelen, sizeof(wire_namelen));
         memcpy(p2 + 2, name, namelen);
-        ret = afpc_dsi_send(server, (char *) request_packet, len, DSI_DEFAULT_TIMEOUT,
-                            afpRemoveExtAttr, NULL);
-        free(msg);
+        ret = afpc_dsi_send(server, frame, len, afpRemoveExtAttr, NULL);
     }
 
     return ret;
