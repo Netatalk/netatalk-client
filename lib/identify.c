@@ -297,6 +297,21 @@ int afp_server_keeps_unset_ids(const struct afp_server *s)
 }
 
 /*!
+ * @brief Test whether the server carries a session's requests out one at a
+ *        time, in the order sent
+ *
+ * A request may then go before the reply of one whose effect it needs, so an
+ * afpd that runs two of a session's requests at once must keep that order.
+ *
+ * @param[in] s  identified server
+ * @returns 1 for Netatalk, 0 otherwise
+ */
+int afp_server_runs_requests_in_order(const struct afp_server *s)
+{
+    return s->server_type == AFPC_SERVER_TYPE_NETATALK;
+}
+
+/*!
  * @brief Test whether the server may keep a directory's mode, answering success
  *
  * Netatalk 2 drops chmod(2)'s EPERM for a directory, and from 2.3 sets no

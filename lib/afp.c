@@ -16,7 +16,7 @@
  *
  * The main file of the session layer, libafpclient's control side.
  * Lane: session.
- * Northbound: the front ends and the mid level.
+ * Northbound: the front ends and the mid and low levels.
  * Southbound: the protocol layer, the DSI layer and the rings.
  */
 

@@ -383,28 +383,6 @@ int ml_start_deferred_sender(struct afp_volume *volume, unsigned int readahead,
 }
 
 /*!
- * @brief Wait out another thread's reconnect of a volume's server, before a
- *        call by path builds a frame
- *
- * The frame then names the volume and directory IDs of the session the
- * reconnect leaves.
- *
- * @param[in] volume  the volume
- * @returns 0, or -EIO where that reconnect failed
- */
-static int wait_out_reconnect(struct afp_volume *volume)
-{
-    struct afp_server *server = volume->server;
-
-    if (!afp_server_reconnects_elsewhere(server)) {
-        return 0;
-    }
-
-    return afp_server_await_reconnect(server, AFP_AWAIT_BESIDE_RECONNECT)
-           == AFP_OUTCOME_FAILED ? -EIO : 0;
-}
-
-/*!
  * @brief Resolve a path to its parent's directory ID and its last component
  *
  * The last component comes in the cache's spelling and in the wire form.
@@ -412,13 +390,13 @@ static int wait_out_reconnect(struct afp_volume *volume)
  * @param[in]  volume  volume of the path
  * @param[in]  path    UTF-8 path
  * @param[out] t       receives the parent's ID and the component
- * @returns 0, wait_out_reconnect()'s -EIO, or dir_cache_resolve()'s or
+ * @returns 0, ll_wait_out_reconnect()'s -EIO, or dir_cache_resolve()'s or
  *          ll_wire_name()'s negative errno
  */
 int ml_resolve(struct afp_volume *volume, const char *path,
                struct ml_target *t)
 {
-    int ret = wait_out_reconnect(volume);
+    int ret = ll_wait_out_reconnect(volume);
 
     if (ret == 0) {
         ret = dir_cache_resolve(volume, path, &t->did, t->name);
@@ -647,7 +625,7 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
 
     if (ret == -ENOENT) {
         refused_did = t.did;
-        ret = wait_out_reconnect(volume);
+        ret = ll_wait_out_reconnect(volume);
 
         if (ret == 0) {
             ret = dir_cache_resolve_fresh(volume, path, &t.did, t.name);
@@ -753,35 +731,35 @@ static int open_reading_truncated(struct afp_volume *volume, const char *path,
 }
 
 /*!
- * @brief Open a file's data fork, or an AppleDouble pseudo-file, at path
+ * @brief Open a file's data fork, or an AppleDouble pseudo-file, at path, in a
+ *        new record
  *
- * An open of a fork for reading with O_TRUNC truncates the file through a
- * second fork, as open_reading_truncated() says.
+ * O_TRUNC on an open for reading truncates through a second fork. A file its
+ * create made takes the mode asked for, also where it stays without its open.
  *
  * @param[in]  volume  volume of the file
  * @param[in]  path    UTF-8 path of the file
  * @param[in]  flags   open(2) flags
+ * @param[in]  mode    the mode a file the open creates takes, or NULL for the
+ *                     server's
  * @param[out] newfp   receives the open record of an open that succeeds,
  *                     which the caller releases after ml_close()
- * @returns 0, or a negative errno: -EROFS for a write open of a read-only
- *          volume, the lookup's errno, or the open's, which for an open for
- *          reading with O_TRUNC is open_reading_truncated()'s
+ * @returns 0, or a negative errno: the lookup's, or the open's, which for an
+ *          open for reading with O_TRUNC is open_reading_truncated()'s
  */
-int ml_open(struct afp_volume * volume, const char *path, int flags,
-            struct afp_file_info **newfp)
+static int open_record(struct afp_volume *volume, const char *path,
+                       int flags, const mode_t *mode,
+                       struct afp_file_info **newfp)
 {
     struct afp_file_info * fp;
     int ret;
-
-    if (volume_is_readonly(volume) &&
-            (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND | O_CREAT))) {
-        return -EROFS;
-    }
 
     if ((fp = fork_record_new()) == NULL) {
         return -ENOMEM;
     }
 
+    /* FUSE's create, the one with a mode, follows the kernel's lookup. */
+    fp->looked_up = mode != NULL;
     ret = appledouble_open(volume, path, flags, fp);
 
     if (ret == 0) {
@@ -798,6 +776,11 @@ int ml_open(struct afp_volume * volume, const char *path, int flags,
               : ll_open(volume, path, flags, fp);
     }
 
+    /* After the open: an open fork writes whatever mode the file then takes. */
+    if (mode && fp->created) {
+        ml_set_created_mode(volume, path, *mode, 1);
+    }
+
     if (ret < 0) {
         fork_record_put(fp);
         return ret;
@@ -805,6 +788,62 @@ int ml_open(struct afp_volume * volume, const char *path, int flags,
 
     *newfp = fp;
     return 0;
+}
+
+/*!
+ * @brief Open a file's data fork, or an AppleDouble pseudo-file, at path
+ *
+ * @param[in]  volume  volume of the file
+ * @param[in]  path    UTF-8 path of the file
+ * @param[in]  flags   open(2) flags
+ * @param[out] newfp   receives the open record of an open that succeeds,
+ *                     which the caller releases after ml_close()
+ * @returns 0, or a negative errno: -EROFS for a write open of a read-only
+ *          volume, or open_record()'s
+ */
+int ml_open(struct afp_volume * volume, const char *path, int flags,
+            struct afp_file_info **newfp)
+{
+    if (volume_is_readonly(volume) &&
+            (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND | O_CREAT))) {
+        return -EROFS;
+    }
+
+    return open_record(volume, path, flags, NULL, newfp);
+}
+
+/*!
+ * @brief Create and open a file at path for open(2) with O_CREAT
+ *
+ * A pseudo-file comes with its file, so its open creates nothing.
+ *
+ * @param[in]  volume  volume of the file
+ * @param[in]  path    UTF-8 path of the file
+ * @param[in]  flags   open(2) flags
+ * @param[in]  mode    the mode a file the create makes takes
+ * @param[out] newfp   receives the open record of an open that succeeds,
+ *                     which the caller releases after ml_close()
+ * @returns 0, or a negative errno: -EROFS on a read-only volume,
+ *          appledouble_creat()'s, or open_record()'s
+ */
+int ml_create_open(struct afp_volume *volume, const char *path, int flags,
+                   mode_t mode, struct afp_file_info **newfp)
+{
+    int ret;
+
+    if (volume_is_readonly(volume)) {
+        return -EROFS;
+    }
+
+    ret = appledouble_creat(volume, path, mode);
+
+    if (ret < 0) {
+        return ret;
+    }
+
+    return ret ? open_record(volume, path, flags & ~(O_CREAT | O_EXCL), NULL,
+                             newfp)
+           : open_record(volume, path, flags | O_CREAT, &mode, newfp);
 }
 
 /*!
@@ -843,7 +882,6 @@ int ml_free_steps(struct afp_file_info *fp, int drains, int *gated)
  * @param[in]  volume   volume of the path
  * @param[in]  path     UTF-8 path of the new file
  * @param[in]  mode     unused; the caller gives it with ml_set_created_mode()
- *                      after the open, so a read-only mode still writes
  * @param[out] created  set to 1 when this call made the file, or NULL
  * @returns 0, -EEXIST for a file or a directory at the path, or another
  *          negative errno
@@ -870,18 +908,10 @@ int ml_creat(struct afp_volume * volume, const char *path, mode_t mode,
         return ret;
     }
 
-    ret = ll_createfile(volume, t.did, t.afp_name);
+    ret = ll_createfile(volume, t.did, t.name, t.afp_name);
 
     if (ret == 0 && created) {
         *created = 1;
-    }
-
-    /* A taken name only ends a cached absence, as nothing changed; any
-     * other answer may have put a new object there. */
-    if (ret == -EEXIST) {
-        dir_cache_invalidate(volume, t.did, t.name, 0);
-    } else {
-        dir_cache_remove(volume, t.did, t.name);
     }
 
     return ret;
@@ -901,17 +931,24 @@ static int takes_created_mode(const struct afp_volume * volume)
 /*!
  * @brief Give a file or a directory this client created the mode asked for
  *
- * Netatalk keeps ids of -1, so the mode goes without reading them first; a
- * mode the server cannot set stays the server's.
+ * Netatalk keeps ids of -1, so the mode goes without reading them first. A
+ * read behind the set that answers with a node ID becomes the name's record.
  *
- * @param[in] volume  volume of the object
- * @param[in] t       its resolved path
- * @param[in] mode    the mode asked for
+ * @param[in] volume     volume of the object
+ * @param[in] t          its resolved path
+ * @param[in] mode       the mode asked for
+ * @param[in] read_back  1 to read the object behind the set on a server that
+ *                       runs a session's requests in order, 0 for no read
  */
 static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
-                             mode_t mode)
+                             mode_t mode, int read_back)
 {
     struct afp_dirent fp;
+    struct afp_dirent record;
+    unsigned int filebitmap, dirbitmap;
+    uint64_t sent = 0;
+    int results[2];
+    int stored = 0;
     int ret;
 
     if (!takes_created_mode(volume)) {
@@ -926,8 +963,21 @@ static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
 
     if (ret == 0) {
         fp.unixprivs.permissions = mode & ~S_IFMT;
-        ret = set_parameters(volume, t->did, t->afp_name, kFPUnixPrivsBit,
-                             &fp);
+
+        if (read_back && afp_server_runs_requests_in_order(volume->server)) {
+            ll_entry_bitmaps(volume, &filebitmap, &dirbitmap);
+            memset(&record, 0, sizeof(record));
+            sent = dir_cache_changes(volume);
+            afp_setfiledirparms_read(volume, t->did, t->afp_name,
+                                     kFPUnixPrivsBit, &fp, filebitmap,
+                                     dirbitmap, &record, results);
+            ret = results[0];
+            stored = results[1] == kFPNoErr
+                     && (record.valid & kFPNodeIDBit);
+        } else {
+            ret = set_parameters(volume, t->did, t->afp_name,
+                                 kFPUnixPrivsBit, &fp);
+        }
     }
 
     if (ret != 0) {
@@ -935,23 +985,28 @@ static void set_created_mode(struct afp_volume * volume, struct ml_target *t,
                        "%s keeps the server's mode", t->name);
     }
 
-    dir_cache_invalidate(volume, t->did, t->name, 0);
+    if (stored) {
+        dir_cache_upsert(volume, t->did, t->name, &record, sent);
+    } else {
+        dir_cache_invalidate(volume, t->did, t->name, 0);
+    }
 }
 
 /*!
  * @brief Give a file this client created the mode asked for
  *
- * @param[in] volume  volume of the file
- * @param[in] path    UTF-8 path of the file
- * @param[in] mode    the mode asked for, as set_created_mode() gives it
+ * @param[in] volume     volume of the file
+ * @param[in] path       UTF-8 path of the file
+ * @param[in] mode       the mode asked for, as set_created_mode() gives it
+ * @param[in] read_back  as set_created_mode() takes it
  */
 void ml_set_created_mode(struct afp_volume * volume, const char *path,
-                         mode_t mode)
+                         mode_t mode, int read_back)
 {
     struct ml_target t;
 
     if (takes_created_mode(volume) && ml_resolve(volume, path, &t) == 0) {
-        set_created_mode(volume, &t, mode);
+        set_created_mode(volume, &t, mode, read_back);
         /* afpd dates the folder of a file whose privileges a set changes. */
         dir_cache_forget_dir(volume, t.did);
     }
@@ -1425,7 +1480,7 @@ int ml_mkdir(struct afp_volume * vol, const char *path, mode_t mode)
     }
 
     if (ret == 0) {
-        set_created_mode(vol, &t, mode);
+        set_created_mode(vol, &t, mode, 0);
     }
 
     return -ret;
@@ -1645,7 +1700,7 @@ int ml_dirent_to_stat(struct afp_volume *volume, const struct ml_target *t,
  *                         other than 0
  * @param[in,out] copy     the copy, taken here where drained is 0
  * @param[out]    e        receives the object's record
- * @returns read_entry()'s answer, or wait_out_reconnect()'s -EIO
+ * @returns read_entry()'s answer, or ll_wait_out_reconnect()'s -EIO
  */
 static int fetch_raised(struct afp_volume *volume, const struct ml_target *t,
                         int how, int drained, struct afp_behind_copy *copy,
@@ -1657,7 +1712,7 @@ static int fetch_raised(struct afp_volume *volume, const struct ml_target *t,
     if (drained == 0) {
         behind_copy(volume->server, copy);
     } else {
-        ret = wait_out_reconnect(volume);
+        ret = ll_wait_out_reconnect(volume);
     }
 
     if (ret == 0) {
@@ -1872,12 +1927,8 @@ int ml_write(struct afp_volume * volume,
     return ret < 0 ? ret : (int) totalwritten;
 }
 
-/* The offload sends seven requests where a copy through the client sends
- * two. Below about 2.5 times a link's bandwidth-delay product, the five
- * extra round trips cost more than the data's two crossings: 1 MiB at
- * 100 Mbit/s with 34 ms round trips. On loopback, where a round trip is
- * mostly the server's turnaround, a server copy is slower than one through
- * the client at 512 KiB and faster at 1 MiB. */
+/* At 1 MiB and 100 Mbit/s, the offload's extra round trips, two on Netatalk
+ * and four elsewhere, at 84 or 42 ms each, cost the data's two crossings. */
 #define AFP_COPY_OFFLOAD_MIN_BYTES (1024U * 1024U)
 /* The cap counts both forks and applies where a long command drops the
  * session. On a server that copies faster than about 9 MB/s, 1 GiB stays
@@ -1890,30 +1941,68 @@ int ml_write(struct afp_volume * volume,
  * writing, a rename, or a delete of it. */
 #define AFP_COPY_INHIBIT_ATTRIBUTES \
     (kFPWriteInhibitBit | kFPRenameInhibitBit | kFPDeleteInhibitBit)
+/* A reopen at the destination's name reports the node ID of the file there. */
+#define AFP_COPY_REOPEN_BITMAP (kFPNodeIDBit | kFPExtDataForkLenBit)
 
 /*!
- * @brief Read the file at a fork's name and test whether it is the fork's
+ * @brief Read two forks' names together, testing each holds its fork's file
  *
- * FPCopyFile and FPDelete go by name, so the file there must have the node
- * ID the fork's open reported; the copy's requests use the names read here.
+ * FPCopyFile and FPDelete go by name: each name must hold the node ID its
+ * fork's open reported. The copy's requests use the names read here.
  *
- * @param[in]  volume  volume of the fork
- * @param[in]  fp      the open fork
+ * @param[in]  volume  volume of the forks
+ * @param[in]  fps     the two open forks
  * @param[in]  bitmap  file parameters to read, with the node ID added
- * @param[out] params  the parameters of the file at the name
- * @param[out] t       the fork's directory and names
- * @returns 1 when the name holds the file fp opened, 0 otherwise
+ * @param[out] params  the parameters of the file at each fork's name
+ * @param[out] t       each fork's directory and names
+ * @returns 1 when each name holds the file its fork opened, 0 otherwise
  */
-static int fork_still_named(struct afp_volume *volume,
-                            const struct afp_file_info *fp,
-                            unsigned int bitmap, struct afp_dirent *params,
-                            struct ml_target *t)
+static int forks_still_named(struct afp_volume *volume,
+                             struct afp_file_info *const fps[2],
+                             unsigned int bitmap, struct afp_dirent params[2],
+                             struct ml_target t[2])
 {
-    unsigned int cnid = fork_names(volume, fp, t);
-    return cnid != 0
-           && afp_getfiledirparms(volume, t->did, bitmap | kFPNodeIDBit, 0,
-                                  t->afp_name, params) == kFPNoErr
-           && params->cnid == cnid;
+    unsigned int cnids[2];
+    unsigned int dids[2];
+    const char *names[2];
+    int results[2];
+
+    for (unsigned int i = 0; i < 2; i++) {
+        cnids[i] = fork_names(volume, fps[i], &t[i]);
+        dids[i] = t[i].did;
+        names[i] = t[i].afp_name;
+
+        if (cnids[i] == 0) {
+            return 0;
+        }
+    }
+
+    afp_getfiledirparms_all(volume, dids, bitmap | kFPNodeIDBit, 0, names, 2,
+                            params, results);
+    return results[0] == kFPNoErr && params[0].cnid == cnids[0]
+           && results[1] == kFPNoErr && params[1].cnid == cnids[1];
+}
+
+/*!
+ * @brief The parameters a new file at a copy's destination takes
+ *
+ * The destination's mode, and for a copy made the time of the copy, as a
+ * newly written file would.
+ *
+ * @param[in,out] dst   the destination's parameters, which receive the time
+ * @param[in]     made  whether the server made the copy
+ * @returns the bitmap of the parameters to set, or 0 for none
+ */
+static unsigned short copy_params(struct afp_dirent *dst, int made)
+{
+    unsigned short bitmap = dst->unixprivs.permissions ? kFPUnixPrivsBit : 0;
+
+    if (made) {
+        bitmap |= kFPModDateBit;
+        dst->mod_ns = afp_ns_from_sec(time(NULL));
+    }
+
+    return bitmap;
 }
 
 /*!
@@ -1938,8 +2027,8 @@ static ssize_t copy_lost_fork(struct afp_volume *volume,
 /*!
  * @brief Replace the empty destination with FPCopyFile's copy and reopen it
  *
- * When the server makes no copy, the handle ends up open on an empty file at
- * the name, its own or a new one, for the copy through the client.
+ * Only the two pairs, and so the late copy behind a failed delete, differ on
+ * Netatalk; with no copy made, the handle keeps the empty file to copy into.
  *
  * @param[in]     volume  volume of both forks
  * @param[in,out] fp_out  the destination's open data fork, reopened here
@@ -1958,10 +2047,14 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
                                      const struct afp_dirent *src,
                                      struct afp_dirent *dst)
 {
+    int in_order = afp_server_runs_requests_in_order(volume->server);
     unsigned short bitmap;
+    int results[2];
     int deleted;
     int exists = 0;
     int opened;
+    /* 1 after the paired set succeeded, -1 after a set that failed, else 0 */
+    int set = 0;
     int rc;
     afpc_point(AFPC_POINT_COPY_CLOSE, volume);
 
@@ -1970,12 +2063,22 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
     }
 
     __atomic_store_n(&fp_out->forkid, 0, __ATOMIC_RELAXED);
-    rc = afp_delete(volume, out->did, out->afp_name);
-    deleted = rc == kFPNoErr;
 
-    if (deleted) {
-        rc = afp_copyfile(volume, in->did, in->afp_name, out->did,
-                          out->afp_name);
+    /* afpd's copy makes its file exclusively, so a copy made had the name
+     * free, whatever the delete answered. */
+    if (in_order) {
+        afp_delete_copy(volume, in->did, in->afp_name, out->did,
+                        out->afp_name, results);
+        deleted = results[0] == kFPNoErr;
+        rc = results[1];
+    } else {
+        rc = afp_delete(volume, out->did, out->afp_name);
+        deleted = rc == kFPNoErr;
+
+        if (deleted) {
+            rc = afp_copyfile(volume, in->did, in->afp_name, out->did,
+                              out->afp_name);
+        }
     }
 
     /* The name holds a file, never truncated. It is a copy whose reply timed
@@ -1998,23 +2101,32 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
 
     /* A reply without the node ID leaves 0, never the deleted file's. */
     __atomic_store_n(&fp_out->cnid, 0, __ATOMIC_RELAXED);
-    /* The fork opens as the handle's did, read-write and with its deny
-     * mode. A copy whose mode refuses that open, as Netatalk 2's of a
-     * read-only source does with a lock error, goes, and a new empty file
-     * takes its name for a copy through the client. */
-    opened = afp_openfork(volume, 0, out->did, fp_out->fork_access,
-                          kFPNodeIDBit | kFPExtDataForkLenBit, out->afp_name,
-                          fp_out);
 
+    /* On Netatalk the set goes first and, with UNIX privileges, gives the copy
+     * the destination's mode, checked readable and writable by the user. */
+    if (in_order && rc == kFPNoErr) {
+        bitmap = copy_params(dst, 1);
+        afp_setfiledirparms_open(volume, out->did, out->afp_name, bitmap, dst,
+                                 fp_out->fork_access, AFP_COPY_REOPEN_BITMAP,
+                                 fp_out, results);
+        set = results[0] == kFPNoErr ? 1 : -1;
+        opened = results[1];
+    } else {
+        opened = afp_openfork(volume, 0, out->did, fp_out->fork_access,
+                              AFP_COPY_REOPEN_BITMAP, out->afp_name, fp_out);
+    }
+
+    /* A copy whose mode refuses the reopen, as Netatalk 2's of a read-only
+     * source does with a lock error, gives way to a file the client fills. */
     if ((opened == kFPAccessDenied || opened == kFPLockErr)
-            && deleted && rc == kFPNoErr
+            && rc == kFPNoErr
             && afp_delete(volume, out->did, out->afp_name) == kFPNoErr
             && afp_createfile(volume, kFPSoftCreate, out->did,
                               out->afp_name) == kFPNoErr) {
         rc = opened;
+        set = 0;
         opened = afp_openfork(volume, 0, out->did, fp_out->fork_access,
-                              kFPNodeIDBit | kFPExtDataForkLenBit,
-                              out->afp_name, fp_out);
+                              AFP_COPY_REOPEN_BITMAP, out->afp_name, fp_out);
     }
 
     if (opened != kFPNoErr) {
@@ -2028,37 +2140,36 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
         return copy_lost_fork(volume, fp_out);
     }
 
-    /* After the delete, a file found is a late copy or another client's.
-     * Without the delete, the name must still hold this handle's file. */
+    /* At a copy's ETIMEDOUT a new node of the source's length is the copy; any
+     * other loses the fork but the handle's own, where the delete failed. */
     if (exists) {
-        if (deleted && rc == ETIMEDOUT
+        int new_node = __atomic_load_n(&fp_out->cnid, __ATOMIC_RELAXED)
+                       != dst->cnid;
+
+        if (new_node && (in_order || deleted) && rc == ETIMEDOUT
                 && __atomic_load_n(&fp_out->size, __ATOMIC_RELAXED)
                 == src->size) {
             rc = kFPNoErr;
-        } else if (deleted
-                   || __atomic_load_n(&fp_out->cnid, __ATOMIC_RELAXED)
-                   != dst->cnid) {
+        } else if (new_node || deleted) {
             close_fork(volume, fp_out, 0);
             return copy_lost_fork(volume, fp_out);
         }
     }
 
-    /* A new file at the name keeps the destination's mode and takes the time
-     * of the copy, as a newly written file would. */
-    if (deleted || !exists) {
-        bitmap = dst->unixprivs.permissions ? kFPUnixPrivsBit : 0;
-
-        if (rc == kFPNoErr) {
-            bitmap |= kFPModDateBit;
-            dst->mod_ns = afp_ns_from_sec(time(NULL));
-        }
+    /* The name holds a new file: an empty one, or a copy. */
+    if (set == 0 && (!exists || rc == kFPNoErr)) {
+        bitmap = copy_params(dst, rc == kFPNoErr);
 
         if (bitmap && afp_setfiledirparms(volume, out->did, out->afp_name,
                                           bitmap, dst) != kFPNoErr) {
-            log_for_client(NULL, AFPFSD, LOG_WARNING,
-                           "copy to %s kept the server's mode or date",
-                           out->afp_name);
+            set = -1;
         }
+    }
+
+    if (set < 0) {
+        log_for_client(NULL, AFPFSD, LOG_WARNING,
+                       "copy to %s kept the server's mode or date",
+                       out->afp_name);
     }
 
     /* The name holds a new file, or the destination as it was. */
@@ -2075,8 +2186,8 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
 /*!
  * @brief Copy a whole data fork on the server with FPCopyFile
  *
- * Both files' held bytes land first; open_lock is held for writing from the
- * check of the names until the destination's fork is reopened or lost.
+ * open_lock is held for writing from the check of the names until the
+ * destination's fork is reopened or lost and its name's record forgotten.
  *
  * @param[in]     volume   volume of both forks
  * @param[in]     fp_in    the source's open fork
@@ -2100,10 +2211,11 @@ static ssize_t copy_range_on_server(struct afp_volume *volume,
     int source_mode = unix_privs && afp_server_is_apple(volume->server);
     uint64_t cap = afp_server_drops_long_commands(volume->server)
                    ? AFP_COPY_OFFLOAD_MAX_BYTES : UINT64_MAX;
-    struct afp_dirent src;
-    struct afp_dirent dst;
-    struct ml_target in;
-    struct ml_target out;
+    struct afp_file_info *const fps[2] = { fp_in, fp_out };
+    struct afp_dirent found[2];
+    struct ml_target at[2];
+    const struct afp_dirent *src = &found[0];
+    struct afp_dirent *dst = &found[1];
     ssize_t copied;
 
     if (fp_in->resource != AFP_META_NONE || fp_out->resource != AFP_META_NONE
@@ -2128,26 +2240,23 @@ static ssize_t copy_range_on_server(struct afp_volume *volume,
     /* A source not len long (another file, a changed fork), and a source or
      * destination whose mode refuses the copy, go through the client. */
     if (other_fork_open(volume, fp_out)
-            || !fork_still_named(volume, fp_in,
-                                 kFPAttributeBit | kFPExtDataForkLenBit
-                                 | kFPExtRsrcForkLenBit
-                                 | (source_mode ? kFPUnixPrivsBit : 0),
-                                 &src, &in)
-            || src.size != len
-            || src.resourcesize > cap - src.size
-            || (src.attributes & AFP_COPY_INHIBIT_ATTRIBUTES)
-            || (source_mode && (~src.unixprivs.permissions
+            || !forks_still_named(volume, fps,
+                                  kFPAttributeBit | kFPExtDataForkLenBit
+                                  | kFPExtRsrcForkLenBit
+                                  | (unix_privs ? kFPUnixPrivsBit : 0),
+                                  found, at)
+            || src->size != len
+            || src->resourcesize > cap - src->size
+            || (src->attributes & AFP_COPY_INHIBIT_ATTRIBUTES)
+            || (source_mode && (~src->unixprivs.permissions
                                 & (S_IRUSR | S_IWUSR)))
-            || !fork_still_named(volume, fp_out,
-                                 kFPExtDataForkLenBit | kFPExtRsrcForkLenBit
-                                 | (unix_privs ? kFPUnixPrivsBit : 0),
-                                 &dst, &out)
-            || dst.size != 0 || dst.resourcesize != 0
-            || (unix_privs && (~dst.unixprivs.ua_permissions
+            || dst->size != 0 || dst->resourcesize != 0
+            || (unix_privs && (~dst->unixprivs.ua_permissions
                                & (kUserCanRead | kUserCanWrite)))) {
         copied = 0;
     } else {
-        copied = copy_into_destination(volume, fp_out, &in, &out, &src, &dst);
+        copied = copy_into_destination(volume, fp_out, &at[0], &at[1], src,
+                                       dst);
     }
 
     pthread_rwlock_unlock(&volume->open_lock);
@@ -2693,7 +2802,7 @@ int ml_symlink(struct afp_volume *vol, const char *path1, const char *path2)
         return ret;
     }
 
-    ret = -ll_createfile(vol, t.did, t.afp_name);
+    ret = -ll_createfile(vol, t.did, t.name, t.afp_name);
 
     if (ret) {
         goto error;
@@ -3200,7 +3309,7 @@ int ml_statfs(struct afp_volume * vol, const char *path _U_,
     int ret;
     memset(stat, 0, sizeof(*stat));
 
-    if (wait_out_reconnect(vol) != 0) {
+    if (ll_wait_out_reconnect(vol) != 0) {
         return -EIO;
     }
 
