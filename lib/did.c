@@ -15,7 +15,7 @@
  * The directory cache, outside libafpclient's layers.
  * Lane: shared.
  * Northbound: the mid and low levels, and the session layer.
- * Southbound: the low level.
+ * Southbound: the low level, the open-fork list's lock and the rings.
  */
 
 #include <errno.h>
@@ -29,6 +29,7 @@
 #include "did.h"
 #include "lowlevel.h"
 #include "resource.h"
+#include "rings.h"
 
 /* An object, or its absence, at a name in a listing's spelling; a name
  * beyond U+FFFF keeps each spelling, as its conversion copies it as is. */
@@ -659,18 +660,22 @@ static void drop_children(struct dir_cache *c, unsigned int did,
 /*!
  * @brief Look a name up in its directory at a time of the cache's clock
  *
- * @param[in]  volume      volume of the directory
- * @param[in]  parent_did  the directory's ID
- * @param[in]  name        the name, as dir_cache_resolve() gives it
- * @param[out] e           receives the record when its identity holds
- * @param[in]  now         the cache's clock
+ * @param[in]     volume      volume of the directory
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name, as dir_cache_resolve() gives it
+ * @param[out]    e           receives the record when its identity holds
+ * @param[in]     now         the cache's clock
+ * @param[in,out] tally       counts the lookup in place of the cache's
+ *                            counters, or NULL
  * @returns dir_cache_lookup()'s answer
  */
 static unsigned int lookup_at(struct afp_volume *volume,
                               unsigned int parent_did, const char *name,
-                              struct afp_dirent *e, time_t now)
+                              struct afp_dirent *e, time_t now,
+                              struct dir_cache_counts *tally)
 {
     struct dir_cache *c = &volume->cache;
+    struct dir_cache_counts *k = tally ? tally : &c->stats;
     size_t len = strlen(name);
     uint32_t hash = hash_name(parent_did, name, len);
     struct dir_cache_entry *entry;
@@ -698,12 +703,11 @@ static unsigned int lookup_at(struct afp_volume *volume,
     }
 
     pthread_rwlock_unlock(&c->lock);
-    __atomic_add_fetch(found & DIR_CACHE_NEGATIVE ? &c->stats.negative_hits
-                       : found ? &c->stats.hits : &c->stats.misses,
-                       1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(found & DIR_CACHE_NEGATIVE ? &k->negative_hits
+                       : found ? &k->hits : &k->misses, 1, __ATOMIC_RELAXED);
 
     if (found & DIR_CACHE_STAT) {
-        __atomic_add_fetch(&c->stats.stat_hits, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&k->stat_hits, 1, __ATOMIC_RELAXED);
     }
 
     return found;
@@ -725,7 +729,74 @@ unsigned int dir_cache_lookup(struct afp_volume *volume,
                               unsigned int parent_did, const char *name,
                               struct afp_dirent *e)
 {
-    return lookup_at(volume, parent_did, name, e, volume->cache.clock());
+    return lookup_at(volume, parent_did, name, e, volume->cache.clock(),
+                     NULL);
+}
+
+/*!
+ * @brief The node ID the cache's record of a name holds
+ *
+ * @param[in] volume      volume of the directory
+ * @param[in] parent_did  the directory's ID
+ * @param[in] name        the name, as dir_cache_resolve() gives it
+ * @returns the node ID, or 0 where the cache holds no record of the name
+ */
+unsigned int dir_cache_node_id(struct afp_volume *volume,
+                               unsigned int parent_did, const char *name)
+{
+    struct afp_dirent e;
+    return (dir_cache_lookup(volume, parent_did, name, &e) & DIR_CACHE_DID)
+           ? e.cnid : 0;
+}
+
+/*!
+ * @brief Look a name up in its directory as dir_cache_lookup() does,
+ *        counting the lookup in a tally
+ *
+ * @param[in]     volume      volume of the directory
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name, as dir_cache_resolve() gives it
+ * @param[out]    e           receives the record when its identity holds
+ * @param[in,out] tally       counts the lookup in place of the cache's
+ *                            counters, or NULL
+ * @returns dir_cache_lookup()'s answer
+ */
+unsigned int dir_cache_lookup_tallied(struct afp_volume *volume,
+                                      unsigned int parent_did,
+                                      const char *name, struct afp_dirent *e,
+                                      struct dir_cache_counts *tally)
+{
+    return lookup_at(volume, parent_did, name, e, volume->cache.clock(),
+                     tally);
+}
+
+/*!
+ * @brief Add a tally of lookups to the cache's counters, one add a counter
+ *
+ * @param[in,out] volume  the volume
+ * @param[in]     tally   the tallied lookups
+ */
+void dir_cache_add_tally(struct afp_volume *volume,
+                         const struct dir_cache_counts *tally)
+{
+    struct dir_cache_counts *k = &volume->cache.stats;
+
+    if (tally->hits) {
+        __atomic_add_fetch(&k->hits, tally->hits, __ATOMIC_RELAXED);
+    }
+
+    if (tally->misses) {
+        __atomic_add_fetch(&k->misses, tally->misses, __ATOMIC_RELAXED);
+    }
+
+    if (tally->negative_hits) {
+        __atomic_add_fetch(&k->negative_hits, tally->negative_hits,
+                           __ATOMIC_RELAXED);
+    }
+
+    if (tally->stat_hits) {
+        __atomic_add_fetch(&k->stat_hits, tally->stat_hits, __ATOMIC_RELAXED);
+    }
 }
 
 /*!
@@ -757,6 +828,46 @@ static int contradicts(const struct dir_cache_entry *entry,
     /* A reply gives a directory's type as 0x80, the cache's own record 1. */
     return entry->negative || entry->e.cnid != e->cnid
            || !entry->e.isdir != !e->isdir;
+}
+
+/*!
+ * @brief A file record's date and length, which a window's stamp holds
+ *
+ * @param[in]  e       the record
+ * @param[out] values  receives them
+ * @returns 1 for a file's record with a node ID, a date and a data fork's
+ *          length, 0 otherwise
+ */
+static int file_stamp(const struct afp_dirent *e, struct afp_stamp *values)
+{
+    if (e->isdir || e->cnid == 0
+            || (e->valid & (kFPNodeIDBit | kFPModDateBit))
+            != (kFPNodeIDBit | kFPModDateBit)
+            || !(e->valid & (kFPExtDataForkLenBit | kFPDataForkLenBit))) {
+        return 0;
+    }
+
+    values->mod_ns = e->mod_ns;
+    values->size = e->size;
+    return 1;
+}
+
+/*!
+ * @brief Close the windows of a reply's file whose stamp differs from it,
+ *        under the write lock, whatever the store does with the reply
+ *
+ * @param[in]     volume  volume of the file
+ * @param[in]     e       the reply's record
+ * @param[in,out] closed  gains the windows closed
+ */
+static void close_differing(struct afp_volume *volume,
+                            const struct afp_dirent *e, uint64_t *closed)
+{
+    struct afp_stamp values;
+
+    if (file_stamp(e, &values)) {
+        rings_close_file(volume->server, e->cnid, &values, 0, closed);
+    }
 }
 
 /*!
@@ -807,10 +918,13 @@ void dir_cache_upsert(struct afp_volume *volume, unsigned int parent_did,
     struct dir_cache *c = &volume->cache;
     time_t now = c->clock();
     time_t wall = c->wall();
+    uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
     pthread_rwlock_wrlock(&c->lock);
+    close_differing(volume, e, closed);
     upsert_locked(c, parent_did, name, e, sent, now, wall,
                   removed_since(c, parent_did, e->cnid, sent));
     pthread_rwlock_unlock(&c->lock);
+    rings_queue_closed(volume->server, closed);
 }
 
 /*!
@@ -897,6 +1011,7 @@ static void store_walked(struct afp_volume *volume, const unsigned int *dids,
     time_t wall = c->wall();
     int removed[AFP_LOOKUPS_TOGETHER];
     int later[AFP_LOOKUPS_TOGETHER];
+    uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
     pthread_rwlock_wrlock(&c->lock);
 
     for (unsigned int i = 0; i < count; i++) {
@@ -908,6 +1023,10 @@ static void store_walked(struct afp_volume *volume, const unsigned int *dids,
     }
 
     for (unsigned int i = 0; i < count; i++) {
+        if (results[i] == 0) {
+            close_differing(volume, &entries[i], closed);
+        }
+
         if (later[i]) {
             continue;
         }
@@ -921,6 +1040,7 @@ static void store_walked(struct afp_volume *volume, const unsigned int *dids,
     }
 
     pthread_rwlock_unlock(&c->lock);
+    rings_queue_closed(volume->server, closed);
 }
 
 /*!
@@ -1018,18 +1138,29 @@ void dir_cache_insert_listing(struct afp_volume *volume,
     struct dir_cache *c = &volume->cache;
     time_t now = c->clock();
     time_t wall = c->wall();
+    struct afp_ring_key windows[AFP_RING_ENTRIES];
+    uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
+    unsigned int open;
     pthread_rwlock_wrlock(&c->lock);
+    /* One copy closes the page's windows: no take runs under the lock. */
+    open = rings_copy_windows(volume->server, windows);
 
     for (uint32_t i = first; i < l->count; i++) {
         const struct afp_dirent *e = &l->entries[i];
         const char *name = afp_dirent_name(l, e);
         struct dir_cache_entry *entry;
+        struct afp_stamp values;
         int kept_out;
 
         if (e->kind != AFP_META_NONE || name[0] == '\0'
                 || (e->valid & (kFPNodeIDBit | kFPParentDirIDBit))
                 != (kFPNodeIDBit | kFPParentDirIDBit)) {
             continue;
+        }
+
+        if (open > 0 && file_stamp(e, &values)) {
+            rings_close_copied(volume->server, windows, open, e->cnid,
+                               &values, closed);
         }
 
         kept_out = removed_since(c, e->parent_did, e->cnid, sent);
@@ -1067,6 +1198,7 @@ void dir_cache_insert_listing(struct afp_volume *volume,
     }
 
     pthread_rwlock_unlock(&c->lock);
+    rings_queue_closed(volume->server, closed);
 }
 
 /*!
@@ -1375,6 +1507,109 @@ int dir_cache_check_open(struct afp_volume *volume, unsigned int parent_did,
     }
 
     return stale;
+}
+
+/*!
+ * @brief Choose a window's stamp: the record whose parameters hold, else the
+ *        largest length known under the fork's date, else a lapsed record's
+ *
+ * The caller holds the cache's lock.
+ *
+ * @param[in]  c           the cache
+ * @param[in]  cnid        the fork's node ID
+ * @param[in]  fork_stamp  the fork's own stamp, or NULL
+ * @param[in]  fork_size   the fork's recorded length
+ * @param[out] stamp       receives the stamp
+ * @returns 1 with a stamp, 0 where no record and no fork's stamp gives one
+ */
+static int choose_stamp(const struct dir_cache *c, unsigned int cnid,
+                        const struct afp_stamp *fork_stamp,
+                        uint64_t fork_size, struct afp_stamp *stamp)
+{
+    const struct dir_cache_entry *held = NULL;
+    const struct dir_cache_entry *lapsed = NULL;
+    const struct dir_cache_entry *p = c->by_cnid
+                                      ? c->by_cnid[cnid & (c->buckets - 1)]
+                                      : NULL;
+    time_t now = c->clock();
+    struct afp_stamp values;
+
+    for (; p; p = p->next_cnid) {
+        const struct dir_cache_entry **best = now < p->stat_expires
+                                                  ? &held : &lapsed;
+
+        if (p->e.cnid == cnid && file_stamp(&p->e, &values)
+                && (!*best || p->stored > (*best)->stored)) {
+            *best = p;
+        }
+    }
+
+    if (held) {
+        stamp->mod_ns = held->e.mod_ns;
+        stamp->size = held->e.size;
+        return 1;
+    }
+
+    if (!fork_stamp && !lapsed) {
+        return 0;
+    }
+
+    stamp->mod_ns = fork_stamp ? fork_stamp->mod_ns : lapsed->e.mod_ns;
+    stamp->size = fork_size;
+
+    if (fork_stamp && fork_stamp->size > stamp->size) {
+        stamp->size = fork_stamp->size;
+    }
+
+    if (lapsed && lapsed->e.size > stamp->size) {
+        stamp->size = lapsed->e.size;
+    }
+
+    return 1;
+}
+
+/*!
+ * @brief Open a window for a fork's read where the read-ahead policy's rule
+ *        opens one on the stamp chosen, in one hold of the cache's lock
+ *
+ * Inside the open-fork list's lock too, so no store, exchange or open for
+ * writing passes the opening by.
+ *
+ * @param[in]  volume      volume of the fork
+ * @param[in]  fp          the fork, whose read-ahead lock the caller holds
+ * @param[in]  fork_stamp  the fork's own stamp, or NULL
+ * @param[in]  fork_size   the fork's recorded length
+ * @param[in]  rule        the policy's rule
+ * @param[in]  read        the rule's view of the read
+ * @param[out] stamp       receives the window's stamp
+ * @returns the window taken, open, or NULL where none opens
+ */
+struct afp_window *dir_cache_open_window(struct afp_volume *volume,
+                                         struct afp_file_info *fp,
+                                         const struct afp_stamp *fork_stamp,
+                                         uint64_t fork_size,
+                                         dir_cache_window_rule rule,
+                                         const void *read,
+                                         struct afp_stamp *stamp)
+{
+    struct dir_cache *c = &volume->cache;
+    struct afp_window *w = NULL;
+    unsigned int cnid;
+    pthread_rwlock_rdlock(&c->lock);
+    pthread_mutex_lock(&volume->open_forks_mutex);
+    cnid = __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
+
+    if (choose_stamp(c, cnid, fork_stamp, fork_size, stamp)
+            && rule(cnid, __atomic_load_n(&fp->writer_gate, __ATOMIC_ACQUIRE),
+                    stamp, read)) {
+        w = rings_window_take(volume->server, cnid, stamp,
+                              __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED),
+                              __atomic_load_n(&fp->session, __ATOMIC_RELAXED));
+    }
+
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    pthread_rwlock_unlock(&c->lock);
+    return w;
 }
 
 /*!
@@ -1769,6 +2004,12 @@ static int fetch_directories(struct afp_volume *volume, unsigned int *did,
     return ret;
 }
 
+/* resolve_path()'s walks: the cache's answers first, the server's alone, or
+ * the cache's alone */
+#define WALK_CACHED 0
+#define WALK_FRESH 1
+#define WALK_CACHE_ONLY 2
+
 /*!
  * @brief Walk a path to its parent's directory ID and its last component
  *
@@ -1776,19 +2017,22 @@ static int fetch_directories(struct afp_volume *volume, unsigned int *did,
  * @param[in]     path        UTF-8 path, from the root
  * @param[out]    parent_did  receives the parent's directory ID
  * @param[out]    name        receives the last component
- * @param[in]     fresh       1 to read every component from the server,
- *                            0 to take the ones the cache answers for
- * @returns 0, or a negative errno, as dir_cache_resolve() gives them
+ * @param[in]     walk        WALK_CACHED, WALK_FRESH or WALK_CACHE_ONLY
+ * @param[in,out] tally       counts the lookups in place of the cache's
+ *                            counters, or NULL
+ * @returns 0, or a negative errno, as dir_cache_resolve() gives them; 1 where
+ *          WALK_CACHE_ONLY would ask the server
  */
 static int resolve_path(struct afp_volume *volume, const char *path,
-                        unsigned int *parent_did, char *name, int fresh)
+                        unsigned int *parent_did, char *name, int walk,
+                        struct dir_cache_counts *tally)
 {
     struct afp_dirent e;
     const char *p = path;
     unsigned int did = AFP_ROOT_DID;
     time_t now = volume->cache.clock();
     int cached = 0;
-    int restarted = fresh;
+    int restarted = walk == WALK_FRESH;
     int ret;
 
     /* An empty path, macFUSE's "/(null)" cut to nothing, names nothing. */
@@ -1802,7 +2046,7 @@ static int resolve_path(struct afp_volume *volume, const char *path,
 
     while ((ret = next_component(volume, &p, name)) == 1) {
         unsigned int found = restarted ? 0
-                             : lookup_at(volume, did, name, &e, now)
+                             : lookup_at(volume, did, name, &e, now, tally)
                              & (DIR_CACHE_DID | DIR_CACHE_NEGATIVE);
 
         /* An absence under a cached ID may be a moved folder's. */
@@ -1813,6 +2057,8 @@ static int resolve_path(struct afp_volume *volume, const char *path,
         /* A file on the way may be another session's old object. */
         if (found == DIR_CACHE_DID && e.isdir) {
             cached = 1;
+        } else if (walk == WALK_CACHE_ONLY) {
+            return 1;
         } else {
             ret = fetch_directories(volume, &did, name, &p, &e, restarted);
             now = volume->cache.clock();
@@ -1871,7 +2117,29 @@ static int resolve_path(struct afp_volume *volume, const char *path,
 int dir_cache_resolve(struct afp_volume *volume, const char *path,
                       unsigned int *parent_did, char *name)
 {
-    return resolve_path(volume, path, parent_did, name, 0);
+    return resolve_path(volume, path, parent_did, name, WALK_CACHED, NULL);
+}
+
+/*!
+ * @brief Resolve a path from the cache's records alone, asking the server
+ *        nothing
+ *
+ * @param[in,out] volume      volume of the path
+ * @param[in]     path        UTF-8 path, from the root
+ * @param[out]    parent_did  receives the parent's directory ID
+ * @param[out]    name        receives the last component, as
+ *                            dir_cache_resolve() gives it
+ * @param[in,out] tally       counts the lookups in place of the cache's
+ *                            counters
+ * @returns 0, or a negative errno, as dir_cache_resolve() gives them, or 1
+ *          where a component's record does not hold
+ */
+int dir_cache_resolve_cached(struct afp_volume *volume, const char *path,
+                             unsigned int *parent_did, char *name,
+                             struct dir_cache_counts *tally)
+{
+    return resolve_path(volume, path, parent_did, name, WALK_CACHE_ONLY,
+                        tally);
 }
 
 /*!
@@ -1891,7 +2159,7 @@ int dir_cache_resolve(struct afp_volume *volume, const char *path,
 int dir_cache_resolve_fresh(struct afp_volume *volume, const char *path,
                             unsigned int *parent_did, char *name)
 {
-    return resolve_path(volume, path, parent_did, name, 1);
+    return resolve_path(volume, path, parent_did, name, WALK_FRESH, NULL);
 }
 
 /*!

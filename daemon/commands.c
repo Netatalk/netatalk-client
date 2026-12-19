@@ -18,7 +18,7 @@
  * Part of afpsld, the daemon of the stateless front end: the command handlers.
  * Lanes: data, metadata, directory, control.
  * Northbound: libafpsl, through the connections of daemon_client.c.
- * Southbound: libafpclient's session layer and mid level.
+ * Southbound: libafpclient's session layer, mid level and fork list.
  */
 
 #include <errno.h>
@@ -409,7 +409,7 @@ static void release_volume_handles(struct afp_volume *volume)
 
         if (handle->fp && handle->volume == volume) {
             if (handle_owns_record(volume, handle->fp)) {
-                free(handle->fp);
+                fork_record_put(handle->fp);
             }
 
             handle->fp = NULL;
@@ -1234,7 +1234,7 @@ static unsigned char process_open(struct daemon_client * c)
 
     if (handle == 0) {
         ml_close(v, fp);
-        free(fp);
+        fork_record_put(fp);
         result = AFPSL_IPC_RESULT_ERROR;
         goto done;
     }
@@ -2238,7 +2238,7 @@ static unsigned char process_close(struct daemon_client * c)
     }
 
     ret = ml_close(v, fp);
-    free(fp);
+    fork_record_put(fp);
 done:
     response.header.len = sizeof(struct afpsl_ipc_close_response);
     response.header.result = ret;
@@ -4010,7 +4010,7 @@ static void *process_command_thread(void *other)
 
     if (server && req->command == AFPSL_IPC_COMMAND_DISCONNECT
             && __atomic_load_n(&server->daemon_session, __ATOMIC_ACQUIRE)) {
-        afp_server_prepare_end(server);
+        afp_server_prepare_end(server, 0);
     }
 
     if (gate) {

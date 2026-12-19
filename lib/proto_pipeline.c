@@ -12,7 +12,7 @@
  * @brief The pipelined operations: AFP command sequences sent ahead of replies
  *
  * Part of the protocol layer (afp_*): pipelined operations.
- * Lanes: metadata, directory.
+ * Lanes: data, metadata, directory.
  * Northbound: the low level and the benchmark.
  * Southbound: the DSI layer's call interface.
  */
@@ -52,29 +52,143 @@ void afp_call_give_up(struct afp_call *call)
 }
 
 /*!
+ * @brief Why a call's ask was refused
+ *
+ * @param[in] call  the call, whose ask returned other than 0
+ * @returns DSI_REFUSED_RECONNECT_FAILED where a reconnect it began or met
+ *          failed, else DSI_REFUSED_NONE
+ */
+int afp_call_refusal(const struct afp_call *call)
+{
+    return call->dsi.refusal;
+}
+
+/*!
+ * @brief Arm a post on a call, or queue it for a call that is done
+ *
+ * @param[in,out] post  the post
+ * @param[in,out] call  the call, whose ask returned 0
+ */
+void afp_post_arm(struct dsi_post *post, struct afp_call *call)
+{
+    afpc_dsi_post_arm(call->server, post, &call->dsi);
+}
+
+/*!
+ * @brief Disarm an entry's post and take the results of its calls that are
+ *        done
+ *
+ * @param[in,out] post     the entry's post
+ * @param[in,out] calls    the entry's calls on their way, each asked of one
+ *                         server
+ * @param[in]     count    calls in calls, 1 to 64
+ * @param[out]    results  receives results[i], afp_call_wait()'s answer for
+ *                         calls[i], where done
+ * @returns bit i set where calls[i] is done
+ */
+uint64_t afp_calls_done(struct dsi_post *post, struct afp_call *const *calls,
+                        unsigned int count, int *results)
+{
+    struct dsi_call *records[64];
+
+    for (unsigned int i = 0; i < count; i++) {
+        records[i] = &calls[i]->dsi;
+    }
+
+    return afpc_dsi_calls_done(calls[0]->server, post, records, count,
+                               results);
+}
+
+/*!
  * @brief Send a request as a call, waiting for a place in the ring
  *
- * @param[in]     server   the server
- * @param[in,out] call     the call, which receives its server and is the
- *                         caller's to wait, test or give up once sent
- * @param[in,out] frame    the request, DSI header first
- * @param[in]     len      bytes of frame
- * @param[in]     command  the AFP command
- * @param[in,out] other    where the command's own parser puts the reply
+ * @param[in]     server  the server
+ * @param[in,out] call    the call, which receives its server and is the
+ *                        caller's to wait, test or give up once sent
+ * @param[in,out] out     the request, which receives its command's wait
  * @returns 0 once sent, AFP_NEVER_LEFT, or -EINVAL
  */
-static int ask(struct afp_server *server, struct afp_call *call, char *frame,
-               int len, unsigned char command, void *other)
+static int ask(struct afp_server *server, struct afp_call *call,
+               struct dsi_outgoing *out)
 {
+    out->wait = afpc_dsi_command_wait(out->command);
+    call->server = server;
+    return afpc_dsi_call_send(server, &call->dsi, out);
+}
+
+/*!
+ * @brief Ask a window's place of a fork's bytes with FPReadExt
+ *
+ * The reply's bytes go into rx, whose hook gives its buffer at the reply's
+ * first pass; the slot refuses the ask once the window's gate is closed.
+ *
+ * @param[in]     server   the fork's server
+ * @param[in]     forkid   the fork's number
+ * @param[in]     session  the session that gave it
+ * @param[in]     offset   the place's first byte
+ * @param[in]     count    the bytes it asks, at most rx's maxsize
+ * @param[in]     gate     the window's gate
+ * @param[in]     flags    DSI_SEND_NO_RECONNECT, with DSI_SEND_ASK_AHEAD for
+ *                         an ask ahead
+ * @param[out]    call     the call, the caller's to wait, test or give up
+ *                         once sent
+ * @param[in,out] rx       the place's stream buffer, with no data
+ * @returns 0 once sent, AFP_NEVER_LEFT, or -EINVAL
+ */
+int afp_readext_ask(struct afp_server *server, unsigned short forkid,
+                    unsigned int session, uint64_t offset, uint64_t count,
+                    const unsigned char *gate, unsigned char flags,
+                    struct afp_call *call, struct afp_rx_buffer *rx)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_readext_request(server, afpc_dsi_fork(server, session,
+                                                        forkid),
+                                  offset, count, frame);
     struct dsi_outgoing out = {
         .head = frame,
         .head_len = (size_t) len,
-        .command = command,
-        .wait = afpc_dsi_command_wait(command),
-        .other = other,
+        .command = afpReadExt,
+        .other = rx,
+        .stream_buffer = rx,
+        .flags = flags,
+        .gate = gate,
     };
-    call->server = server;
-    return afpc_dsi_call_send(server, &call->dsi, &out);
+    return ask(server, call, &out);
+}
+
+/*!
+ * @brief Write a fork's bytes behind with FPWriteExt, from the caller's bytes
+ *
+ * The frame is written before the call returns, so the bytes are the
+ * caller's again; the reply's offset goes to reply.
+ *
+ * @param[in]  server   the fork's server
+ * @param[in]  forkid   the fork's number
+ * @param[in]  session  the session that gave it
+ * @param[in]  offset   where the bytes go
+ * @param[in]  count    how many
+ * @param[in]  data     the bytes
+ * @param[out] call     the call, the caller's to wait or test once sent
+ * @param[out] reply    receives the fork offset past the last byte written
+ * @returns 0 once sent, AFP_NEVER_LEFT, or -EINVAL
+ */
+int afp_writeext_ask(struct afp_server *server, unsigned short forkid,
+                     unsigned int session, uint64_t offset, uint64_t count,
+                     const char *data, struct afp_call *call, uint64_t *reply)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_writeext_request(server, afpc_dsi_fork(server, session,
+                                                         forkid),
+                                   0, offset, count, frame);
+    struct dsi_outgoing out = {
+        .head = frame,
+        .head_len = (size_t) len,
+        .data = data,
+        .data_len = (size_t) count,
+        .command = afpWriteExt,
+        .other = reply,
+    };
+    return ask(server, call, &out);
 }
 
 /*!
@@ -101,12 +215,18 @@ int afp_getfiledirparms_ask(struct afp_volume *volume, unsigned int did,
     char frame[AFP_FRAME_MAX];
     int len = afp_getfiledirparms_request(volume, did, filebitmap, dirbitmap,
                                           pathname, frame, sizeof(frame));
+    struct dsi_outgoing out = {
+        .head = frame,
+        .head_len = (size_t) len,
+        .command = afpGetFileDirParms,
+        .other = e,
+    };
 
     if (len < 0) {
         return len;
     }
 
-    return ask(volume->server, call, frame, len, afpGetFileDirParms, e);
+    return ask(volume->server, call, &out);
 }
 
 /*!
@@ -183,6 +303,12 @@ int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
     int len = afp_enumerateext2_request(volume, dirid, filebitmap, dirbitmap,
                                         INT16_MAX, 1, pathname, frame,
                                         sizeof(frame));
+    struct dsi_outgoing out = {
+        .head = frame,
+        .head_len = (size_t) len,
+        .command = afpEnumerateExt2,
+        .other = l,
+    };
     int asked;
     int rc;
     *entries = 0;
@@ -191,7 +317,7 @@ int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
         return len;
     }
 
-    rc = ask(volume->server, &page, frame, len, afpEnumerateExt2, l);
+    rc = ask(volume->server, &page, &out);
 
     if (rc != 0) {
         return rc;
@@ -278,6 +404,11 @@ int afp_enumerateext2_ask(struct afp_listing_queue *q)
 {
     unsigned int slot = (unsigned int)(q->asked % AFP_LISTING_PAGES);
     char frame[AFP_FRAME_MAX];
+    struct dsi_outgoing out = {
+        .head = frame,
+        .command = afpEnumerateExt2,
+        .other = &q->pages[slot],
+    };
     int len;
     int rc;
 
@@ -294,9 +425,9 @@ int afp_enumerateext2_ask(struct afp_listing_queue *q)
         return len;
     }
 
+    out.head_len = (size_t) len;
     memset(&q->pages[slot], 0, sizeof(q->pages[slot]));
-    rc = ask(q->volume->server, &q->calls[slot], frame, len,
-             afpEnumerateExt2, &q->pages[slot]);
+    rc = ask(q->volume->server, &q->calls[slot], &out);
     q->asked += rc == 0;
     return rc;
 }
