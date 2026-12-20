@@ -485,48 +485,6 @@ void rings_close_every(struct afp_server *server, uint64_t *set)
 }
 
 /*!
- * @brief Close and rekey both files' windows at an exchange
- *
- * A node ID the exchange did not learn closes every window.
- *
- * @param[in,out] server  the files' server
- * @param[in]     a       one file's node ID, or 0
- * @param[in]     b       the other's, or 0
- * @param[in]     swap    1 where a moved fork takes the other's node ID, 0
- *                        where it takes none
- * @param[in,out] set     gains the windows closed
- */
-void rings_exchange_windows(struct afp_server *server, uint32_t a, uint32_t b,
-                            int swap, uint64_t *set)
-{
-    struct afp_ahead_ring *ring = &server->ahead_ring;
-    unsigned int seen = 0;
-
-    if (rings_windows_taken(server) == 0) {
-        return;
-    }
-
-    afpc_point(AFPC_POINT_RING_LOCK, ring);
-    pthread_mutex_lock(&ring->lock);
-
-    for (unsigned int i = 0;
-            next_taken(ring->keys, ring->made, ring->taken, &i, &seen); i++) {
-        uint32_t key = ring->keys[i];
-
-        if ((a != 0 && key == a) || (b != 0 && key == b)) {
-            __atomic_store_n(&ring->keys[i],
-                             swap ? key_of(key == a ? b : a) : 1,
-                             __ATOMIC_RELEASE);
-            close_into(ring->entries[i], NULL, 0, set);
-        } else if (a == 0 || b == 0) {
-            close_into(ring->entries[i], NULL, 0, set);
-        }
-    }
-
-    pthread_mutex_unlock(&ring->lock);
-}
-
-/*!
  * @brief Order two copied entries by key
  *
  * @param[in] x  one copy's record

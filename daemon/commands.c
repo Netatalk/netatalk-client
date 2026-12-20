@@ -2255,10 +2255,6 @@ done:
 /*!
  * @brief Whether two handles name one fork of one file
  *
- * The file's node ID tells where both records carry one. A session reports
- * it below AFP 3.0, and for a data fork on a server that announces
- * FPCopyFile. Elsewhere the records' directory and name tell.
- *
  * @param[in] a  a handle
  * @param[in] b  another
  * @returns 1 when they do, or 0

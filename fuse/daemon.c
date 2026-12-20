@@ -30,7 +30,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <fuse.h>
 
 #include "lib/afp_internal.h"
 #include "lib/utils.h"
@@ -38,6 +37,7 @@
 
 #include "commands.h"
 #include "daemon.h"
+#include "fuse_fs.h"
 #include "fuse_ipc.h"
 #include "manager.h"
 
@@ -107,7 +107,7 @@ void fuse_forced_ending_hook(void)
                 == SERVER_STATE_CONNECTED) {
             for (int i = 0; i < s->num_volumes; i++) {
                 volume = &s->volumes[i];
-#if defined(__APPLE__) || FUSE_USE_VERSION < 30
+#ifdef __APPLE__
                 int running;
                 pthread_mutex_lock(&volume->startup_mutex);
                 running = volume->priv != NULL;
@@ -155,7 +155,7 @@ void fuse_forced_ending_hook(void)
  * @brief Stop a volume's FUSE mount, for the library's unmount of it
  *
  * The handle stays valid while startup_mutex is held: afp_destroy(), which
- * libfuse calls before it frees the handle, clears it under the lock.
+ * the front end calls before it frees the handle, clears it under the lock.
  *
  * @param[in,out] volume  the volume, which is unmounting
  * @returns 0, or -1 for no volume or mount point, or for a FUSE mount that
@@ -164,7 +164,7 @@ void fuse_forced_ending_hook(void)
 int fuse_unmount_volume(struct afp_volume * volume)
 {
     char safe_mountpoint[PATH_MAX * 4];
-    struct fuse *fuse;
+    void *handle;
     int destroyed;
 
     if (!volume || !volume->mountpoint[0]) {
@@ -174,9 +174,9 @@ int fuse_unmount_volume(struct afp_volume * volume)
     sanitize_text(volume->mountpoint, safe_mountpoint,
                   sizeof(safe_mountpoint));
     pthread_mutex_lock(&volume->startup_mutex);
-    fuse = volume->priv;
+    handle = volume->priv;
 
-    if (fuse == NULL) {
+    if (handle == NULL) {
         destroyed = volume->destroyed_while_unmounting;
         pthread_mutex_unlock(&volume->startup_mutex);
         log_for_client(NULL, AFPFSD, LOG_DEBUG,
@@ -191,17 +191,15 @@ int fuse_unmount_volume(struct afp_volume * volume)
         return 0;
     }
 
-#if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
+#ifndef __APPLE__
     pthread_t self = pthread_self();
     pthread_t vol_thread = volume->thread;
     int is_same_thread = pthread_equal(self, vol_thread);
     int wake_rc = 0;
-    fuse_exit(fuse);
+    afp_fuse_stop(handle);
 
-    /* fuse_exit() only marks the session as exiting.  Wake the FUSE thread
-     * with SIGPIPE, matching libfuse's documented wake path, while main()
-     * ensures SIGPIPE cannot terminate the daemon if libfuse has not installed
-     * its handler yet.  The FUSE thread owns fuse_main() cleanup. */
+    /* SIGPIPE, libfuse's wake path, wakes the FUSE thread to clean up; main()
+     * keeps it from ending the daemon before libfuse installs its handler. */
     if (!is_same_thread && vol_thread) {
         wake_rc = pthread_kill(vol_thread, SIGPIPE);
     }

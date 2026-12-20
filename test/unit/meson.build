@@ -526,6 +526,50 @@ if with_fuse
         timeout: 120,
         verbose: true,
     )
+
+    fuse_read_test = executable(
+        'test_fuse_read',
+        sources: files(
+            '../../fuse/fuse_error.c',
+            '../../fuse/fuse_fs.c',
+            'afp_fake_server.c',
+            'test_fuse_read.c',
+        ),
+        include_directories: incdir,
+        link_with: libafpclient,
+        dependencies: [root_dependencies, pthread_dep, fuse_dep],
+        c_args: cflags,
+    )
+
+    test(
+        'the FUSE read member\'s buffer',
+        fuse_read_test,
+        args: ['--tap'],
+        protocol: 'tap',
+        verbose: true,
+    )
+
+    fuse_session_test = executable(
+        'test_fuse_session',
+        sources: files(
+            '../../fuse/fuse_error.c',
+            '../../fuse/fuse_fs.c',
+            'afp_fake_server.c',
+            'test_fuse_session.c',
+        ),
+        include_directories: incdir,
+        link_with: libafpclient,
+        dependencies: [root_dependencies, pthread_dep, fuse_dep],
+        c_args: cflags,
+    )
+
+    test(
+        'the FUSE front end\'s answers over a session',
+        fuse_session_test,
+        args: ['--tap'],
+        protocol: 'tap',
+        verbose: true,
+    )
 endif
 
 test(
@@ -722,6 +766,67 @@ test(
     args: ['--tap'],
     # Bound at load: lazy binding would run on the stack a case dirties.
     env: ['LD_BIND_NOW=1', 'DYLD_BIND_AT_LAUNCH=1'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+changes_test = executable(
+    'test_changes',
+    sources: files(
+        'afp_fake_server.c',
+        'test_changes.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: root_dependencies,
+    c_args: cflags,
+)
+
+test(
+    'changes that move node IDs',
+    changes_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+finish_test = executable(
+    'test_finish',
+    sources: files(
+        'afp_fake_server.c',
+        'ring_helpers.c',
+        'test_finish.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'a call\'s finish',
+    finish_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+asks_test = executable(
+    'test_asks',
+    sources: files(
+        'afp_fake_server.c',
+        'test_asks.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'the mid level\'s asks',
+    asks_test,
+    args: ['--tap'],
     protocol: 'tap',
     verbose: true,
 )

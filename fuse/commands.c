@@ -34,7 +34,6 @@
 #include <getopt.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <fuse.h>
 
 #include "lib/afp_internal.h"
 #include "lib/client.h"
@@ -298,25 +297,6 @@ static int end_fuse_thread(struct start_fuse_thread_arg *arg, int result,
     return abandoned;
 }
 
-/*
- * Remove commas from fsname, as it confuses the fuse option parser.
- */
-static void fsname_remove_commas(char *fsname)
-{
-    if (strchr(fsname, ',') != NULL) {
-        char *s = fsname;
-        char *d = s;
-
-        for (; *s; s++) {
-            if (*s != ',') {
-                *d++ = *s;
-            }
-        }
-
-        *d = *s;
-    }
-}
-
 static char *fsname_escape_commas(char *fsnameold)
 {
     char *fsname = malloc(strlen(fsnameold) * 2 + 1);
@@ -339,7 +319,7 @@ static char *fsname_escape_commas(char *fsnameold)
 /*!
  * @brief Run a volume's FUSE mount until it ends
  *
- * afp_init() ends the start once the mount runs. The thread holds the server,
+ * fs_init() ends the start once the mount runs. The thread holds the server,
  * which an external unmount removes, while it still uses the volume.
  *
  * @param[in,out] other  the thread's argument, which the thread lets go of
@@ -363,7 +343,6 @@ static void *start_fuse_thread(void *other)
     char *fsname;
     int fuse_result;
     int abandoned;
-    int libver = fuse_version();
     /* Initialize the entire array to NULL to prevent FUSE 3 from reading garbage */
     memset(fuseargv, 0, sizeof(fuseargv));
     /* Check to see if we have permissions to access the mountpoint */
@@ -397,19 +376,8 @@ static void *start_fuse_thread(void *other)
         return NULL;
     }
 
-    if (libver >= 27) {
-        if (libver >= 28) {
-            fsname = fsname_escape_commas(fsname);
-        } else {
-            fsname_remove_commas(fsname);
-        }
-
-        snprintf(fsoption_buf, fsoption_buf_len, "-osubtype=afpfs,fsname=%s", fsname);
-    } else {
-        fsname_remove_commas(fsname);
-        snprintf(fsoption_buf, fsoption_buf_len, "-ofsname=afpfs#%s", fsname);
-    }
-
+    fsname = fsname_escape_commas(fsname);
+    snprintf(fsoption_buf, fsoption_buf_len, "-osubtype=afpfs,fsname=%s", fsname);
     fuseargv[fuseargc] = fsoption_buf;
     fuseargc++;
 #ifdef __APPLE__
@@ -431,8 +399,8 @@ static void *start_fuse_thread(void *other)
     fuseargv[fuseargc] = "-s";
     fuseargc++;
 #else
-    /* On Linux with FUSE 3, cap idle worker threads to avoid libfuse warning about invalid values */
-#if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
+    /* On Linux, cap idle worker threads, or libfuse warns of invalid values */
+#ifndef __APPLE__
     fuseargv[fuseargc] = "-o";
     fuseargc++;
     fuseargv[fuseargc] = "max_idle_threads=10";
@@ -620,7 +588,7 @@ static unsigned char process_unmount(struct afpfsd_client * c)
     }
 
     s = v->server;
-#if !defined(__APPLE__) && FUSE_USE_VERSION >= 30
+#ifndef __APPLE__
     char mountpoint[AFP_MOUNTPOINT_LEN];
     int starting;
     int ret;

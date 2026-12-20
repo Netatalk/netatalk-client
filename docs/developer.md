@@ -172,11 +172,11 @@ Netatalk's afpd runs a session's requests one at a time, in the order sent (`afp
 To such a server, a pipelined operation may send a command that needs an earlier command's effect, but not its
 reply, before that reply. Every other server gets each request after the reply before it.
 
-In the low level, `afp_createfile_open()` sends a create with the open of the file it makes. In the mid level,
-`afp_setfiledirparms_read()` sends a created file's mode with the read that shows it. For a server copy,
-`afp_close_delete_copy()` sends the destination's close with its delete and the copy, and
-`afp_setfiledirparms_open()` the copy's mode with its reopen. Each sends its requests in order and waits for all
-of them.
+In the low level, `afp_createfile_open_ask()` sends a create with the open of the file it makes, and
+`afp_calls_wait()` waits for both. In the mid level, `afp_setfiledirparms_read()` sends a created file's mode with
+the read that shows it. For a server copy, `afp_close_delete_copy()` sends the destination's close with its delete
+and the copy, and `afp_setfiledirparms_open()` the copy's mode with its reopen. The other three each send their
+requests in order and wait for all of them.
 
 The primitives are implemented in the lib/proto_*.c files, and both kinds are declared in
 lib/afp_internal.h. Besides the protocol layer, only the session layer (lib/afp.c and its accessors in

@@ -47,52 +47,72 @@
  */
 int afp_listextattr(struct afp_volume * volume,
                     unsigned int dirid, unsigned short bitmap,
-                    char *pathname, struct afp_extattr_info * info)
+                    const char *pathname, struct afp_extattr_info * info)
 {
-    int ret = -1;
+    char frame[AFP_FRAME_MAX];
+    int len;
 
-    if (volume) {
-        struct {
-            struct dsi_header dsi_header __attribute__((__packed__));
-            uint8_t command;
-            uint8_t pad;
-            uint16_t volid;
-            uint32_t dirid;
-            uint16_t bitmap;
-            uint16_t reqcount;
-            uint32_t startindex;
-            uint32_t maxreplysize;
-        } __attribute__((__packed__)) *request_packet;
-        struct afp_server * server = volume->server;
-        unsigned int len = sizeof(*request_packet) + sizeof_path_header(
-                               volume) + strlen(pathname);
-        char frame[AFP_FRAME_MAX];
-        char *pathptr;
-
-        if (len > sizeof(frame)) {
-            return -ENAMETOOLONG;
-        }
-
-        pathptr = frame + (sizeof(*request_packet));
-        request_packet = (void *) frame;
-        struct dsi_header hdr;
-        afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-        memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
-        request_packet->command = afpListExtAttrs;
-        request_packet->pad = 0;
-        request_packet->volid = htons(volume->volid);
-        request_packet->dirid = htonl(dirid);
-        request_packet->reqcount = 0;
-        request_packet->startindex = 0;
-        request_packet->bitmap = htons(bitmap);
-        request_packet->maxreplysize = htonl(info->maxsize);
-        copy_path(volume, pathptr, pathname, strlen(pathname));
-        unixpath_to_afppath(volume, pathptr);
-        ret = afpc_dsi_send(server, frame, len, afpListExtAttrs,
-                            (void *) info);
+    if (!volume) {
+        return -1;
     }
 
-    return ret;
+    len = afp_listextattr_request(volume, dirid, bitmap, pathname,
+                                  info->maxsize, frame, sizeof(frame));
+    return len < 0 ? len : afpc_dsi_send(volume->server, frame, len,
+                                         afpListExtAttrs, (void *) info);
+}
+
+/*!
+ * @brief Build an FPListExtAttrs request in a caller's frame
+ *
+ * @param[in]  volume    the object's volume
+ * @param[in]  dirid     the directory the path starts from
+ * @param[in]  bitmap    kXAttrNoFollow, or 0
+ * @param[in]  pathname  the object's path
+ * @param[in]  maxsize   the reply's room
+ * @param[out] frame     receives the request
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG for a frame too small
+ */
+int afp_listextattr_request(struct afp_volume *volume, unsigned int dirid,
+                            unsigned short bitmap, const char *pathname,
+                            unsigned int maxsize, char *frame, size_t size)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t pad;
+        uint16_t volid;
+        uint32_t dirid;
+        uint16_t bitmap;
+        uint16_t reqcount;
+        uint32_t startindex;
+        uint32_t maxreplysize;
+    } __attribute__((__packed__)) *request_packet;
+    size_t len = sizeof(*request_packet) + sizeof_path_header(volume)
+                 + strlen(pathname);
+    struct dsi_header hdr;
+    char *pathptr;
+
+    if (len > size) {
+        return -ENAMETOOLONG;
+    }
+
+    pathptr = frame + (sizeof(*request_packet));
+    request_packet = (void *) frame;
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
+    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
+    request_packet->command = afpListExtAttrs;
+    request_packet->pad = 0;
+    request_packet->volid = htons(volume->volid);
+    request_packet->dirid = htonl(dirid);
+    request_packet->reqcount = 0;
+    request_packet->startindex = 0;
+    request_packet->bitmap = htons(bitmap);
+    request_packet->maxreplysize = htonl(maxsize);
+    copy_path(volume, pathptr, pathname, strlen(pathname));
+    unixpath_to_afppath(volume, pathptr);
+    return (int) len;
 }
 
 int afp_listextattrs_reply(struct afp_server *server _U_,
@@ -234,64 +254,88 @@ int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
                    const char *pathname, unsigned short namelen, const char *name,
                    struct afp_extattr_info * i)
 {
-    int ret = -1;
+    char frame[AFP_FRAME_MAX];
+    int len;
 
-    if (volume) {
-        struct {
-            struct dsi_header dsi_header __attribute__((__packed__));
-            uint8_t command;
-            uint8_t pad;
-            uint16_t volid;
-            uint32_t dirid;
-            uint16_t bitmap;
-            uint64_t offset;
-            uint64_t reqcount;
-            uint32_t maxreplysize;
-        } __attribute__((__packed__)) *request_packet;
-        struct afp_server * server = volume->server;
-        unsigned int pathlen = sizeof_path_header(volume) + strlen(pathname);
-        unsigned int path_offset = sizeof(*request_packet);
-        unsigned int padding = (path_offset + pathlen) & 1;
-        unsigned int len = sizeof(*request_packet) + pathlen + padding + 2 + namelen;
-        uint16_t wire_namelen = htons(namelen);
-        char frame[AFP_FRAME_MAX];
-        char *p, *p2;
-
-        if (len > sizeof(frame)) {
-            return -ENAMETOOLONG;
-        }
-
-        p = frame + sizeof(*request_packet);
-        request_packet = (void *) frame;
-        struct dsi_header hdr;
-        afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
-        memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
-        request_packet->command = afpGetExtAttr;
-        request_packet->pad = 0;
-        request_packet->volid = htons(volume->volid);
-        request_packet->dirid = htonl(dirid);
-        request_packet->bitmap = htons(bitmap);
-        request_packet->offset = hton64(0);
-        /* Reserved by the AFP specification; clients must send -1. */
-        request_packet->reqcount = UINT64_MAX;
-        request_packet->maxreplysize = htonl(replysize);
-        /* Copy path */
-        copy_path(volume, p, pathname, strlen(pathname));
-        unixpath_to_afppath(volume, p);
-        p2 = p + pathlen;
-
-        /* Pad the following EA name field to an even packet offset. */
-        if (padding) {
-            *p2++ = 0;
-        }
-
-        /* EA name: length-prefixed (2 bytes length + name) */
-        memcpy(p2, &wire_namelen, sizeof(wire_namelen));
-        memcpy(p2 + 2, name, namelen);
-        ret = afpc_dsi_send(server, frame, len, afpGetExtAttr, (void *) i);
+    if (!volume) {
+        return -1;
     }
 
-    return ret;
+    len = afp_getextattr_request(volume, dirid, bitmap, replysize, pathname,
+                                 namelen, name, frame, sizeof(frame));
+    return len < 0 ? len : afpc_dsi_send(volume->server, frame, len,
+                                         afpGetExtAttr, (void *) i);
+}
+
+/*!
+ * @brief Build an FPGetExtAttr request in a caller's frame
+ *
+ * @param[in]  volume     the object's volume
+ * @param[in]  dirid      the directory the path starts from
+ * @param[in]  bitmap     kXAttrNoFollow, or 0
+ * @param[in]  replysize  the reply's room, 0 to ask the value's length
+ * @param[in]  pathname   the object's path
+ * @param[in]  namelen    bytes of name
+ * @param[in]  name       the attribute's name
+ * @param[out] frame      receives the request
+ * @param[in]  size       bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG for a frame too small
+ */
+int afp_getextattr_request(struct afp_volume *volume, unsigned int dirid,
+                           unsigned short bitmap, unsigned int replysize,
+                           const char *pathname, unsigned short namelen,
+                           const char *name, char *frame, size_t size)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t pad;
+        uint16_t volid;
+        uint32_t dirid;
+        uint16_t bitmap;
+        uint64_t offset;
+        uint64_t reqcount;
+        uint32_t maxreplysize;
+    } __attribute__((__packed__)) *request_packet;
+    unsigned int pathlen = sizeof_path_header(volume) + strlen(pathname);
+    unsigned int path_offset = sizeof(*request_packet);
+    unsigned int padding = (path_offset + pathlen) & 1;
+    unsigned int len = sizeof(*request_packet) + pathlen + padding + 2
+                       + namelen;
+    uint16_t wire_namelen = htons(namelen);
+    struct dsi_header hdr;
+    char *p, *p2;
+
+    if (len > size) {
+        return -ENAMETOOLONG;
+    }
+
+    p = frame + sizeof(*request_packet);
+    request_packet = (void *) frame;
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
+    memcpy(&request_packet->dsi_header, &hdr, sizeof(struct dsi_header));
+    request_packet->command = afpGetExtAttr;
+    request_packet->pad = 0;
+    request_packet->volid = htons(volume->volid);
+    request_packet->dirid = htonl(dirid);
+    request_packet->bitmap = htons(bitmap);
+    request_packet->offset = hton64(0);
+    /* Reserved by the AFP specification; clients must send -1. */
+    request_packet->reqcount = UINT64_MAX;
+    request_packet->maxreplysize = htonl(replysize);
+    copy_path(volume, p, pathname, strlen(pathname));
+    unixpath_to_afppath(volume, p);
+    p2 = p + pathlen;
+
+    /* Pad the following EA name field to an even packet offset. */
+    if (padding) {
+        *p2++ = 0;
+    }
+
+    /* EA name: length-prefixed (2 bytes length + name) */
+    memcpy(p2, &wire_namelen, sizeof(wire_namelen));
+    memcpy(p2 + 2, name, namelen);
+    return (int) len;
 }
 
 /*!

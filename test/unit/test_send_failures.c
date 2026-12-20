@@ -27,6 +27,7 @@
 #include "lib/dsi.h"
 #include "lib/lowlevel.h"
 #include "lib/midlevel.h"
+#include "path_forms.h"
 #include "tap.h"
 
 /*!
@@ -255,7 +256,7 @@ static int utest_readlink_fails_with_the_transport(void)
         return 1;
     }
 
-    rc = ml_readlink(&volume, "/link", target, sizeof(target));
+    rc = readlink_path(&volume, "/link", target, sizeof(target));
     suspended_volume_close(&volume, server);
     return rc == -EIO ? 0 : 2;
 }

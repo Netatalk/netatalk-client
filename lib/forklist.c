@@ -16,7 +16,7 @@
  * The list of a volume's open forks, outside libafpclient's layers.
  * Lane: shared.
  * Northbound: the mid and low levels, session layer, rings and front ends.
- * Southbound: the protocol and DSI layers, send turn and rings.
+ * Southbound: the protocol and DSI layers, send turn, rings, directory cache.
  */
 
 #include <stdio.h>
@@ -26,8 +26,10 @@
 
 #include "afp_internal.h"
 #include "behind.h"
+#include "did.h"
 #include "forklist.h"
 #include "midlevel.h"
+#include "resource.h"
 #include "rings.h"
 #include "utils.h"
 
@@ -52,7 +54,7 @@ static int names_file(const struct afp_file_info *p, unsigned int did,
 }
 
 /*!
- * @brief Test whether an open fork is a file a rename or an exchange names
+ * @brief Test whether an open fork is a file a rename or a swap names
  *
  * A node ID matches under any spelling of the name.
  *
@@ -67,6 +69,22 @@ static int is_file(const struct afp_file_info *p, unsigned int cnid,
     unsigned int own = __atomic_load_n(&p->cnid, __ATOMIC_RELAXED);
     return own != 0 && cnid != 0 ? own == cnid
            : names_file(p, t->did, t->afp_name);
+}
+
+/*!
+ * @brief Copy an open fork's directory, names and node ID
+ *
+ * @param[in]  fp  the open fork's record, under the list's lock
+ * @param[out] t   receives its directory and names
+ * @returns its node ID, or 0
+ */
+static unsigned int fork_file(const struct afp_file_info *fp,
+                              struct ml_target *t)
+{
+    t->did = fp->did;
+    snprintf(t->name, sizeof(t->name), "%s", fp->name);
+    snprintf(t->afp_name, sizeof(t->afp_name), "%s", fp->basename);
+    return __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
 }
 
 /*!
@@ -147,10 +165,24 @@ static int walks_gates(const struct afp_volume *volume,
 }
 
 /*!
+ * @brief Whether a record holds a fork: its open answered, its close not begun
+ *
+ * @param[in] p  the record, under the list's lock
+ * @returns 1 for a fork number, 0 for fork 0
+ */
+static int holds_fork(const struct afp_file_info *p)
+{
+    return __atomic_load_n(&p->forkid, __ATOMIC_RELAXED) != 0;
+}
+
+/*!
  * @brief Set the writer gates a fork's listing makes
  *
+ * A record with fork 0 sets no gate and takes none: it may name its file by
+ * folder alone.
+ *
  * @param[in,out] volume  volume of the fork, under the list's lock
- * @param[in,out] fp      the fork, not yet listed
+ * @param[in,out] fp      the fork, listed or not
  */
 static void set_gates(struct afp_volume *volume, struct afp_file_info *fp)
 {
@@ -158,7 +190,7 @@ static void set_gates(struct afp_volume *volume, struct afp_file_info *fp)
 
     for (struct afp_file_info *p = volume->open_forks; p;
             p = p->largelist_next) {
-        if (!same_file(p, fp)) {
+        if (p == fp || !holds_fork(p) || !same_file(p, fp)) {
             continue;
         }
 
@@ -192,12 +224,28 @@ static void clear_gates(struct afp_volume *volume, struct afp_file_info *fp)
 
         for (const struct afp_file_info *p = volume->open_forks;
                 p && !other; p = p->largelist_next) {
-            other = p != q && p->writable && same_file(p, q);
+            other = p != q && p->writable && holds_fork(p) && same_file(p, q);
         }
 
         if (!other) {
             __atomic_store_n(&q->writer_gate, 0, __ATOMIC_RELEASE);
         }
+    }
+}
+
+/*!
+ * @brief Put a record at the head of the volume's list, counting a writer
+ *
+ * @param[in,out] volume  volume of the fork, under the list's lock
+ * @param[in,out] fp      the record, not listed
+ */
+static void list_record(struct afp_volume *volume, struct afp_file_info *fp)
+{
+    fp->largelist_next = volume->open_forks;
+    volume->open_forks = fp;
+
+    if (fp->writable) {
+        __atomic_add_fetch(&volume->writable_forks, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -226,15 +274,83 @@ int add_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
         set_gates(volume, fp);
     }
 
-    fp->largelist_next = volume->open_forks;
-    volume->open_forks = fp;
+    list_record(volume, fp);
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    return 0;
+}
 
-    if (fp->writable) {
-        __atomic_add_fetch(&volume->writable_forks, 1, __ATOMIC_RELAXED);
+/*!
+ * @brief Put a fork's record on the volume's list before its open is sent
+ *
+ * Its open goes tied to the session; fork_answered() sets its gates.
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the fork's record, not listed
+ */
+void list_opening_fork(struct afp_volume *volume, struct afp_file_info *fp)
+{
+    pthread_mutex_lock(&volume->open_forks_mutex);
+    __atomic_store_n(&fp->forkid, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&fp->session,
+                     afp_server_session_generation(volume->server),
+                     __ATOMIC_RELAXED);
+    list_record(volume, fp);
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+}
+
+/*!
+ * @brief Take the answer of an open whose record was listed before its send
+ *
+ * The record keeps the reply's fork only while that session is still the
+ * server's, else holds fork 0, as forget_open_forks() leaves its records.
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the fork's record, listed
+ * @param[in]     rc      the open's answer, or the request's failure
+ * @returns rc, or kFPMiscErr for a fork of a session that has ended
+ */
+int fork_answered(struct afp_volume *volume, struct afp_file_info *fp, int rc)
+{
+    pthread_mutex_lock(&volume->open_forks_mutex);
+
+    if (rc == kFPNoErr && __atomic_load_n(&fp->session, __ATOMIC_RELAXED)
+            != afp_server_session_generation(volume->server)) {
+        rc = kFPMiscErr;
+    }
+
+    if (rc != kFPNoErr) {
+        __atomic_store_n(&fp->forkid, 0, __ATOMIC_RELAXED);
+    } else if (walks_gates(volume, fp)) {
+        set_gates(volume, fp);
     }
 
     pthread_mutex_unlock(&volume->open_forks_mutex);
-    return 0;
+    return rc;
+}
+
+/*!
+ * @brief Whether the volume lists a fork of a file, for a change's test
+ *
+ * An open not answered yet counts: its record is listed before its send.
+ *
+ * @param[in] volume  volume of the file
+ * @param[in] cnid    its node ID, or 0
+ * @param[in] t       its directory and names
+ * @returns 1 for a fork of the file, 0 for none
+ */
+int fork_of_file(struct afp_volume *volume, unsigned int cnid,
+                 const struct ml_target *t)
+{
+    int found = 0;
+    pthread_mutex_lock(&volume->open_forks_mutex);
+
+    for (const struct afp_file_info *p = volume->open_forks; p && !found;
+            p = p->largelist_next) {
+        found = is_file(p, cnid, t);
+    }
+
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    return found;
 }
 
 /*!
@@ -259,15 +375,13 @@ static int unlink_record(struct afp_file_info **list,
 }
 
 /*!
- * @brief Take an open fork off the volume's list and its writable count
+ * @brief Take a record off the volume's lists, under the list's lock
  *
  * @param[in,out] volume  volume of the fork
  * @param[in]     fp      the fork's record, if a list holds it
  */
-void remove_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
+static void unlist_fork(struct afp_volume *volume, struct afp_file_info *fp)
 {
-    pthread_mutex_lock(&volume->open_forks_mutex);
-
     if (unlink_record(&volume->open_forks, fp)) {
         if (fp->writable && walks_gates(volume, fp)) {
             clear_gates(volume, fp);
@@ -279,8 +393,174 @@ void remove_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
     } else {
         unlink_record(&volume->forgotten_forks, fp);
     }
+}
+
+/*!
+ * @brief Take an open fork off the volume's list and its writable count
+ *
+ * A closing fork leaves by fork_closed(), which ends its hidden file.
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in]     fp      the fork's record, if a list holds it
+ */
+void remove_opened_fork(struct afp_volume * volume, struct afp_file_info * fp)
+{
+    pthread_mutex_lock(&volume->open_forks_mutex);
+    unlist_fork(volume, fp);
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+}
+
+/*!
+ * @brief Give a fork's record a hidden file's mark, under the list's lock
+ *
+ * @param[in,out] volume  volume of the fork, which counts its marks
+ * @param[in,out] p       the record
+ * @param[in]     h       the hidden file's directory and names
+ * @param[in]     cnid    the hidden file's node ID, or 0 for the record's
+ */
+static void mark_hidden(struct afp_volume *volume, struct afp_file_info *p,
+                        const struct ml_target *h, unsigned int cnid)
+{
+    size_t len = strnlen(h->name, sizeof(p->hidden_name) - 1);
+    size_t afp_len = strnlen(h->afp_name, sizeof(p->hidden_afp_name) - 1);
+
+    if (p->hidden_did == 0) {
+        __atomic_add_fetch(&volume->hidden_forks, 1, __ATOMIC_RELAXED);
+    }
+
+    p->hidden_did = h->did;
+    p->hidden_cnid = cnid ? cnid : __atomic_load_n(&p->cnid, __ATOMIC_RELAXED);
+    memcpy(p->hidden_name, h->name, len);
+    p->hidden_name[len] = '\0';
+    memcpy(p->hidden_afp_name, h->afp_name, afp_len);
+    p->hidden_afp_name[afp_len] = '\0';
+}
+
+/*!
+ * @brief Delete a name and let go the caller's write hold of open_lock
+ *
+ * Sent before the hold goes, the delete reaches the server ahead of a later
+ * open; the hold waits for its answer where the server may reorder requests.
+ *
+ * @param[in,out] volume    the volume
+ * @param[in]     did       the name's directory
+ * @param[in]     afp_name  the name, in the wire form
+ * @returns the delete's answer
+ */
+int delete_under_hold(struct afp_volume *volume, unsigned int did,
+                      const char *afp_name)
+{
+    struct afp_call call;
+    int rc = afp_delete_ask(volume, did, afp_name, &call);
+
+    if (rc == 0 && !afp_server_runs_requests_in_order(volume->server)) {
+        rc = afp_call_wait(&call);
+        pthread_rwlock_unlock(&volume->open_lock);
+    } else if (rc == 0) {
+        pthread_rwlock_unlock(&volume->open_lock);
+        rc = afp_call_wait(&call);
+    } else {
+        pthread_rwlock_unlock(&volume->open_lock);
+    }
+
+    return rc;
+}
+
+/*!
+ * @brief Send a hidden file's FPDelete, for afp_send_again()
+ *
+ * @param[in] volume  volume of the file
+ * @param[in] arg     the hidden file's struct ml_target
+ * @returns afp_delete()'s result
+ */
+int send_delete(struct afp_volume *volume, void *arg)
+{
+    const struct ml_target *h = arg;
+    return afp_delete(volume, h->did, h->afp_name);
+}
+
+/*!
+ * @brief Take a hidden file's delete's answer
+ *
+ * kFPObjectNotFound logs nothing: another record of the file deleted it.
+ *
+ * @param[in,out] volume  volume of the file
+ * @param[in]     h       the hidden file's directory and names
+ * @param[in]     rc      the delete's answer, its request's failure, or
+ *                        AFP_NEVER_LEFT for one not sent, which goes here
+ */
+void fork_hidden_deleted(struct afp_volume *volume, const struct ml_target *h,
+                         int rc)
+{
+    if (afpc_dsi_unanswered(rc)) {
+        rc = afp_send_again(volume, send_delete, (void *) h); //NOSONAR c:S859: send_delete() only reads the target
+    }
+
+    dir_cache_remove(volume, h->did, h->name);
+
+    if (rc != kFPNoErr && rc != kFPObjectNotFound) {
+        log_for_client(NULL, AFPFSD, LOG_INFO,
+                       "Volume %s: hidden file %s in folder %u left on the "
+                       "server: its delete answered %d",
+                       volume->volume_name_printable, h->name, h->did, rc);
+    }
+}
+
+/*!
+ * @brief Take a fork's record off the list for good, and end its hidden file
+ *
+ * The file's other listed forks take its mark; with none, the file is deleted.
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the fork's record, its fork closed or never given
+ */
+void fork_closed(struct afp_volume *volume, struct afp_file_info *fp)
+{
+    struct ml_target hidden;
+    unsigned int cnid;
+    int others = 0;
+    pthread_mutex_lock(&volume->open_forks_mutex);
+    unlist_fork(volume, fp);
+
+    if (fp->hidden_did == 0) {
+        pthread_mutex_unlock(&volume->open_forks_mutex);
+        return;
+    }
+
+    __atomic_sub_fetch(&volume->hidden_forks, 1, __ATOMIC_RELAXED);
+    hidden.did = fp->hidden_did;
+    fp->hidden_did = 0;
+    snprintf(hidden.name, sizeof(hidden.name), "%s", fp->hidden_name);
+    snprintf(hidden.afp_name, sizeof(hidden.afp_name), "%s",
+             fp->hidden_afp_name);
+    /* The mark's file, which an open's reply of another file left. */
+    cnid = fp->hidden_cnid;
+    fp->hidden_cnid = 0;
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    /* The order is open_lock, then the list's lock: the walk takes both. */
+    pthread_rwlock_wrlock(&volume->open_lock);
+    pthread_mutex_lock(&volume->open_forks_mutex);
+
+    for (struct afp_file_info *p = volume->open_forks; p;
+            p = p->largelist_next) {
+        if (is_file(p, cnid, &hidden)) {
+            others = 1;
+
+            if (p->hidden_did == 0) {
+                mark_hidden(volume, p, &hidden, cnid);
+            }
+        }
+    }
 
     pthread_mutex_unlock(&volume->open_forks_mutex);
+
+    if (others) {
+        pthread_rwlock_unlock(&volume->open_lock);
+        return;
+    }
+
+    fork_hidden_deleted(volume, &hidden,
+                        delete_under_hold(volume, hidden.did, hidden.afp_name));
 }
 
 /*!
@@ -296,6 +576,8 @@ void flush_dirty_forks_for_file(struct afp_volume * volume,
                                 struct afp_file_info * fp)
 {
     struct dirty_fork_record *records = NULL;
+    struct ml_target t;
+    unsigned int cnid;
     size_t count = 0;
     size_t capacity = 0;
 
@@ -309,13 +591,14 @@ void flush_dirty_forks_for_file(struct afp_volume * volume,
     }
 
     pthread_mutex_lock(&volume->open_forks_mutex);
+    cnid = fork_file(fp, &t);
 
     for (struct afp_file_info *p = volume->open_forks; p; p = p->largelist_next) {
         struct dirty_fork_record *new_records;
         size_t new_capacity;
 
         if (p == fp || !p->writable || p->resource != fp->resource
-                || !names_file(p, fp->did, fp->basename)
+                || !is_file(p, cnid, &t)
                 || !__atomic_exchange_n(&p->dirty, 0, __ATOMIC_RELAXED)) {
             continue;
         }
@@ -382,23 +665,26 @@ void flush_dirty_forks_for_file(struct afp_volume * volume,
 }
 
 /*!
- * @brief Test whether another open fork of the client names fp's file
+ * @brief Test whether another open fork of the client is fp's file
  *
  * @param[in] volume  volume of the file
  * @param[in] fp      the open fork
  * @param[in] writer  1 to count only a fork of fp's kind open for writing
- * @returns 1 when another record on the volume's open-fork list names the
- *          file, 0 otherwise
+ * @returns 1 when another record on the volume's open-fork list is the
+ *          file's, 0 otherwise
  */
 static int fork_of_file_open(struct afp_volume * volume,
                              struct afp_file_info * fp, int writer)
 {
+    struct ml_target t;
+    unsigned int cnid;
     int found = 0;
     pthread_mutex_lock(&volume->open_forks_mutex);
+    cnid = fork_file(fp, &t);
 
     for (struct afp_file_info *p = volume->open_forks;
             p; p = p->largelist_next) {
-        if (p != fp && names_file(p, fp->did, fp->basename)
+        if (p != fp && is_file(p, cnid, &t)
                 && (!writer || (p->writable && p->resource == fp->resource))) {
             found = 1;
             break;
@@ -613,18 +899,23 @@ void close_fork_unsent(struct afp_server *server, unsigned int session,
  * an unanswered one may have closed it and freed its number, so is not kept.
  *
  * @param[in,out] volume  volume of the fork
- * @param[in]     fp      the fork's record
+ * @param[in,out] fp      the fork's record
  * @param[in]     flags   the close's DSI_SEND_* flags
  * @returns afp_closefork()'s result
  */
-int close_fork(struct afp_volume *volume, const struct afp_file_info *fp,
+int close_fork(struct afp_volume *volume, struct afp_file_info *fp,
                unsigned char flags)
 {
     struct afp_server *server = volume->server;
-    unsigned int session = __atomic_load_n(&fp->session, __ATOMIC_RELAXED);
-    unsigned short forkid = __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED);
-    int rc = afp_closefork(server, afpc_dsi_fork(server, session, forkid),
-                           flags);
+    unsigned int session;
+    unsigned short forkid;
+    int rc;
+    pthread_mutex_lock(&volume->open_forks_mutex);
+    session = __atomic_load_n(&fp->session, __ATOMIC_RELAXED);
+    forkid = __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED);
+    __atomic_store_n(&fp->forkid, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    rc = afp_closefork(server, afpc_dsi_fork(server, session, forkid), flags);
 
     if (rc == AFP_NEVER_LEFT) {
         close_fork_unsent(server, session, forkid);
@@ -649,7 +940,7 @@ void fork_now_named(struct afp_file_info *fp, const struct ml_target *t)
 /*!
  * @brief Copy an open fork's directory, names and node ID
  *
- * A rename or an exchange rewrites them under the list's lock, so every
+ * A rename or a swap rewrites them under the list's lock, so every
  * reader of a listed fork copies them here.
  *
  * @param[in]  volume  volume of the fork
@@ -662,12 +953,47 @@ unsigned int fork_names(struct afp_volume *volume,
 {
     unsigned int cnid;
     pthread_mutex_lock(&volume->open_forks_mutex);
-    t->did = fp->did;
-    snprintf(t->name, sizeof(t->name), "%s", fp->name);
-    snprintf(t->afp_name, sizeof(t->afp_name), "%s", fp->basename);
-    cnid = __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
+    cnid = fork_file(fp, t);
     pthread_mutex_unlock(&volume->open_forks_mutex);
     return cnid;
+}
+
+/*!
+ * @brief Copy an open data fork of a node ID that holds a fork number
+ *
+ * An unanswered open or a begun close holds fork 0. A close begun after the
+ * copy can still reach the server before the request that uses it.
+ *
+ * @param[in]  volume   the volume
+ * @param[in]  cnid     the node ID
+ * @param[out] forkid   receives the fork's number
+ * @param[out] session  receives the session generation that gave it
+ * @param[out] t        receives its directory and names
+ * @returns 1 for a fork copied, 0 where the list holds none
+ */
+int fork_of_node(struct afp_volume *volume, unsigned int cnid,
+                 unsigned short *forkid, unsigned int *session,
+                 struct ml_target *t)
+{
+    int found = 0;
+    pthread_mutex_lock(&volume->open_forks_mutex);
+
+    for (const struct afp_file_info *p = volume->open_forks; p;
+            p = p->largelist_next) {
+        unsigned short id = __atomic_load_n(&p->forkid, __ATOMIC_RELAXED);
+
+        if (id != 0 && __atomic_load_n(&p->cnid, __ATOMIC_RELAXED) == cnid
+                && p->resource != AFP_META_RESOURCE) {
+            *forkid = id;
+            *session = __atomic_load_n(&p->session, __ATOMIC_RELAXED);
+            fork_file(p, t);
+            found = 1;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&volume->open_forks_mutex);
+    return found;
 }
 
 /*!
@@ -723,72 +1049,67 @@ void afp_open_lock_init(pthread_rwlock_t *lock)
  * @param[in]     from    the directory and name the forks' records hold
  * @param[in]     to      the directory and name the file has
  * @param[in]     cnid    the file's node ID the cache held, or 0
+ * @param[in]     marks   1 where to is a hidden name, which each fork's
+ *                        record takes as its mark for the last close's delete
+ * @returns the records renamed
  */
-void rename_opened_forks(struct afp_volume *volume,
-                         const struct ml_target *from,
-                         const struct ml_target *to, unsigned int cnid)
+unsigned int rename_opened_forks(struct afp_volume *volume,
+                                 const struct ml_target *from,
+                                 const struct ml_target *to,
+                                 unsigned int cnid, int marks)
 {
     uint64_t hash = rings_name_hash(to->name);
+    unsigned int renamed = 0;
     pthread_mutex_lock(&volume->open_forks_mutex);
 
     for (struct afp_file_info *p = volume->open_forks; p;
             p = p->largelist_next) {
         if (is_file(p, cnid, from)) {
             fork_now_named(p, to);
+
+            if (marks) {
+                mark_hidden(volume, p, to, cnid);
+            }
+
             rings_behind_rewrite(volume->server, p, &hash);
+            renamed++;
         }
     }
 
     pthread_mutex_unlock(&volume->open_forks_mutex);
+    return renamed;
 }
 
 /*!
- * @brief Carry an exchange of two files into their forks, closing their windows
+ * @brief Whether any record, open or forgotten, marks a node ID's hidden file
  *
- * A done exchange swaps the forks' names, and on Netatalk a moved fork takes
- * its new name's node ID, elsewhere none. The caller write-locks open_lock.
- *
- * @param[in,out] volume  volume of the files
- * @param[in]     a       one file's directory and name
- * @param[in]     b       the other's
- * @param[in]     done    1 when the server answered that it swapped them
- * @param[in]     cnid_a  a's node ID, or 0
- * @param[in]     cnid_b  b's node ID, or 0
+ * @param[in] volume  the volume
+ * @param[in] cnid    the node ID
+ * @returns 1 where a change has hidden the file, 0 otherwise
  */
-void exchange_opened_forks(struct afp_volume *volume,
-                           const struct ml_target *a,
-                           const struct ml_target *b, int done,
-                           unsigned int cnid_a, unsigned int cnid_b)
+int fork_node_hidden(struct afp_volume *volume, unsigned int cnid)
 {
-    uint64_t hash_a = rings_name_hash(a->name);
-    uint64_t hash_b = rings_name_hash(b->name);
-    int swap = done
-               && volume->server->server_type == AFPC_SERVER_TYPE_NETATALK;
-    uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
+    const struct afp_file_info *lists[2];
+    int hidden = 0;
+
+    /* Nearly always: no record is marked, and every getattr asks. */
+    if (__atomic_load_n(&volume->hidden_forks, __ATOMIC_RELAXED) == 0) {
+        return 0;
+    }
+
     pthread_mutex_lock(&volume->open_forks_mutex);
+    lists[0] = volume->open_forks;
+    lists[1] = volume->forgotten_forks;
 
-    for (struct afp_file_info *p = volume->open_forks; p;
-            p = p->largelist_next) {
-        if (is_file(p, cnid_a, a)) {
-            if (done) {
-                fork_now_named(p, b);
-            }
-
-            __atomic_store_n(&p->cnid, swap ? cnid_b : 0, __ATOMIC_RELAXED);
-            rings_behind_rewrite(volume->server, p, done ? &hash_b : NULL);
-        } else if (is_file(p, cnid_b, b)) {
-            if (done) {
-                fork_now_named(p, a);
-            }
-
-            __atomic_store_n(&p->cnid, swap ? cnid_a : 0, __ATOMIC_RELAXED);
-            rings_behind_rewrite(volume->server, p, done ? &hash_a : NULL);
+    for (int i = 0; i < 2 && !hidden; i++) {
+        for (const struct afp_file_info *p = lists[i]; p && !hidden;
+                p = p->largelist_next) {
+            hidden = p->hidden_did != 0 && p->hidden_cnid == cnid;
         }
     }
 
-    rings_exchange_windows(volume->server, cnid_a, cnid_b, swap, closed);
     pthread_mutex_unlock(&volume->open_forks_mutex);
-    rings_queue_closed(volume->server, closed);
+    return hidden;
 }
 
 /*!
@@ -854,6 +1175,49 @@ int forklist_drain_volume(struct afp_volume *volume, const char *text,
 }
 
 /*!
+ * @brief Delete, once each, the hidden files a list's records mark
+ *
+ * @param[in,out] volume  the volume, its lists taken
+ * @param[in]     lists   the records' lists
+ * @param[in]     count   how many lists
+ */
+static void delete_marked(struct afp_volume *volume,
+                          struct afp_file_info *const *lists,
+                          unsigned int count)
+{
+    for (unsigned int i = 0; i < count; i++) {
+        for (const struct afp_file_info *p = lists[i]; p;
+                p = p->largelist_next) {
+            struct ml_target h;
+            int done = 0;
+
+            if (p->hidden_did == 0) {
+                continue;
+            }
+
+            /* A mark an earlier record carries was deleted with it. */
+            for (unsigned int j = 0; j <= i && !done; j++) {
+                for (const struct afp_file_info *q = lists[j];
+                        q && q != p && !done; q = q->largelist_next) {
+                    done = q->hidden_did == p->hidden_did
+                           && strcmp(q->hidden_name, p->hidden_name) == 0;
+                }
+            }
+
+            if (done) {
+                continue;
+            }
+
+            h.did = p->hidden_did;
+            snprintf(h.name, sizeof(h.name), "%s", p->hidden_name);
+            snprintf(h.afp_name, sizeof(h.afp_name), "%s", p->hidden_afp_name);
+            fork_hidden_deleted(volume, &h,
+                                afp_delete(volume, h.did, h.afp_name));
+        }
+    }
+}
+
+/*!
  * @brief Free every fork record of the volume at unmount, closing the open ones
  *
  * Taking the lists whole first frees every record even if a close reconnects;
@@ -864,31 +1228,38 @@ int forklist_drain_volume(struct afp_volume *volume, const char *text,
  */
 int remove_fork_list(struct afp_volume * volume)
 {
-    struct afp_file_info *p, *forgotten, *next;
+    struct afp_file_info *lists[2];
+    struct afp_file_info *next;
     int gated;
     int lost = 0;
     pthread_mutex_lock(&volume->open_forks_mutex);
-    p = volume->open_forks;
+    lists[0] = volume->open_forks;
     volume->open_forks = NULL;
-    forgotten = volume->forgotten_forks;
+    lists[1] = volume->forgotten_forks;
     volume->forgotten_forks = NULL;
     __atomic_store_n(&volume->writable_forks, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&volume->hidden_forks, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&volume->open_forks_mutex);
     close_unclosed_forks(volume->server);
 
     /* At unmount, the kernel drops the releases it has not sent. */
-    for (; p; p = next) {
-        next = p->largelist_next;
+    for (struct afp_file_info *p = lists[0]; p; p = p->largelist_next) {
         lost += ml_free_steps(p, 0, &gated) != 0;
         ml_close_flush(volume, p, 0);
         close_fork(volume, p, 0);
-        fork_record_put(p);
     }
 
-    for (; forgotten; forgotten = next) {
-        next = forgotten->largelist_next;
-        lost += ml_free_steps(forgotten, 0, &gated) != 0;
-        fork_record_put(forgotten);
+    for (struct afp_file_info *p = lists[1]; p; p = p->largelist_next) {
+        lost += ml_free_steps(p, 0, &gated) != 0;
+    }
+
+    delete_marked(volume, lists, 2);
+
+    for (int i = 0; i < 2; i++) {
+        for (struct afp_file_info *p = lists[i]; p; p = next) {
+            next = p->largelist_next;
+            fork_record_put(p);
+        }
     }
 
     return lost;

@@ -345,9 +345,8 @@ sub daemon_log_since {
     return $text // '';
 }
 
-# Return the timeouts libfuse parsed for the mount on $mnt_dir, from the
-# "fuse init" line logged after byte $offset, or undef where none is, as from
-# a FUSE 2 build. A stat(2) first waits out the mount's init.
+# Return the timeouts libfuse parsed for the mount on $mnt_dir from the "fuse
+# init" line logged after byte $offset, or undef; the stat waits out the init.
 sub fuse_init_timeouts {
     my ($offset) = @_;
     stat $mnt_dir;
@@ -1014,13 +1013,14 @@ SKIP: {
 # through the client.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip 'the copy operation is 64-bit Linux, tested on x86_64 and aarch64', 16
+    skip 'the copy operation is 64-bit Linux, tested on x86_64 and aarch64', 18
       unless $copy_file_range_nr;
     my $src = "$mnt_dir/copy_large.src";
     my $dst = "$mnt_dir/copy_large.dst";
     write_bytes($src, 16 << 20);
+    utime(978307200, 978307200, $src) or BAIL_OUT("Cannot set the times of $src: $!");
     my $before = request_counts();
-    is(system('cp', $src, $dst), 0, 'fuse_copy: cp of 16 MiB succeeds');
+    is(system('cp', '-p', $src, $dst), 0, 'fuse_copy: cp -p of 16 MiB succeeds');
     my $after = request_counts();
     is(request_delta($before, $after, 'afpCopyFile'), 1,
        'fuse_copy: a 16 MiB copy is one FPCopyFile');
@@ -1030,6 +1030,11 @@ SKIP: {
        'fuse_copy: a 16 MiB copy writes nothing through the client');
     is(system('cmp', '-s', $src, $dst), 0,
        'fuse_copy: the 16 MiB copy matches its source');
+    is((stat $dst)[9], 978307200, "fuse_copy: cp -p keeps the source's modification time");
+    my $ino = (stat $dst)[1];
+    # Past the kernel's entry timeout, the name is looked up again.
+    Time::HiRes::sleep(1.5);
+    is((stat $dst)[1], $ino, 'fuse_copy: the copy keeps its st_ino past the entry timeout');
     unlink $src, $dst;
 
     # The name is UTF-8 "copy_gate_é".
@@ -1233,7 +1238,7 @@ SKIP: {
 # destination and takes the time of the copy as its modification time.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip $SYSCALL_SKIP, 4 unless $copy_file_range_nr;
+    skip $SYSCALL_SKIP, 5 unless $copy_file_range_nr;
     my $src = "$mnt_dir/metadata.src";
     my $dst = "$mnt_dir/metadata.dst";
     write_bytes($src, 8 << 20);
@@ -1244,8 +1249,10 @@ SKIP: {
     chmod(0640, $dst)                                   or BAIL_OUT("Cannot chmod $dst: $!");
     my $start = time;
     my ($copied, $before, $after) = counted_copy($in, $out, 8 << 20, 0, 0);
+    my @fst = stat $out;
     close $out;
     close $in;
+    is($fst[7], 8 << 20, 'fuse_copy_metadata: fstat() of the destination after the copy shows its length');
     is($copied, 8 << 20, 'fuse_copy_metadata: the copy copies the whole source');
     is(request_delta($before, $after, 'afpCopyFile'), 1,
        'fuse_copy_metadata: the copy goes to the server');
@@ -1415,7 +1422,9 @@ SKIP: {
         close $out;
         close $in;
         my $after = request_counts();
-        my $asked = () = daemon_log_since($offset) =~ m{\*\*\* getxattr /xattr_names\.bin\S*:security\.capability}g;
+        # The log names an inode, the node ID each file's stat(2) shows.
+        my $inodes = join '|', map { (stat $_)[1] } $written, "$written.copy";
+        my $asked  = () = daemon_log_since($offset) =~ m{\*\*\* getxattr ino=(?:$inodes):security\.capability}g;
         unlink $written, "$written.copy";
         skip 'this kernel does not ask the filesystem for security.capability', 1 unless $asked;
         is(request_delta($before, $after, 'afpGetExtAttr'), 0,
@@ -1455,6 +1464,28 @@ SKIP: {
     is($parent[2], Errno::ENOENT(), 'fuse_xattr_parent: removexattr(2) under .AppleDouble fails with ENOENT');
     is(errno_of(syscall($listxattr_nr, $fork, 0, 0)), Errno::ENOENT(),
        'fuse_xattr_parent: listxattr(2) under .AppleDouble fails with ENOENT');
+    unlink $path;
+}
+
+# -----------------------------------------------------------------------
+# fuse_appledouble_setattr: a change to an .AppleDouble pseudo-file never
+# reaches its file.
+# -----------------------------------------------------------------------
+{
+    my $path = "$mnt_dir/appledouble_setattr.txt";
+    my $fork = "$mnt_dir/.AppleDouble/appledouble_setattr.txt";
+    write_bytes($path, 0);
+    my $before  = request_counts();
+    my $changed = chmod 0600, $fork;
+    my $denied  = $!{EPERM};
+  TODO: {
+        local $TODO = $SETATTR_TODO if $^O eq 'darwin';
+        ok(!$changed && $denied, 'fuse_appledouble_setattr: chmod(2) of a pseudo-file fails with EPERM');
+    }
+    ok(utime(1000000000, 1000000000, $fork), 'fuse_appledouble_setattr: utime(2) of a pseudo-file succeeds');
+    my $after = request_counts();
+    is(request_delta($before, $after, 'afpSetFileDirParms'), 0,
+       'fuse_appledouble_setattr: neither change reaches the file');
     unlink $path;
 }
 
@@ -2334,21 +2365,15 @@ unmount_or_bail('fuse_readdirplus: unmount succeeds');
        'fuse_listing_moved: a create beneath a folder replaced with an empty one succeeds');
     close $fh9 if $fh9;
 
-    # The listing's retry finds the parent's ID unchanged and fails with ENOENT.
+    # The listing comes at the open: the folder's ID names nothing, and the
+    # name's lookup again finds nothing.
     mkdir "$mnt_dir/moved10" or BAIL_OUT("Cannot create $mnt_dir/moved10: $!");
     ok(-d "$mnt_dir/moved10", 'fuse_listing_moved: the tenth folder is a directory');
     rmdir "$other/moved10" or BAIL_OUT("Cannot remove $other/moved10: $!");
-  SKIP: {
-        # On Linux the listing comes at the first readdir(3); glibc and musl
-        # end a stream at ENOENT with errno kept, where another error sets it.
-        skip 'the listing\'s ENOENT reads this way on Linux alone', 1 unless $^O eq 'linux';
-        opendir(my $gone, "$mnt_dir/moved10") or BAIL_OUT("Cannot open $mnt_dir/moved10: $!");
-        $! = 0;
-        my @left = readdir $gone;
-        ok(!@left && !$!, 'fuse_listing_moved: a folder another session removed fails to list with ENOENT')
-          or diag("listed: @left; errno: " . ($! + 0));
-        closedir $gone;
-    }
+    ok(
+       !opendir(my $gone, "$mnt_dir/moved10") && $!{ENOENT},
+       'fuse_listing_moved: a folder another session removed fails to open with ENOENT'
+    ) or diag('errno: ' . ($! + 0));
 
     remove_tree(map {"$mnt_dir/$_"} 'moved', 'moved2', 'moved3', 'moved4', 'moved5', 'moved6', 'moved7', 'moved8',
                 'moved9');
@@ -2407,10 +2432,8 @@ mount_or_bail(
 unmount_or_bail('fuse_rename_cache: unmount succeeds');
 
 # -----------------------------------------------------------------------
-# fuse_deep_path: the directory IDs of a path stay known for two minutes,
-# so a stat(2) of a deep file 11 s after the last asks the server about the
-# file alone. The long entry timeout keeps the kernel from looking the
-# directories up afresh, which would ask about each of them.
+# fuse_deep_path: with folders known for two minutes and a 30 s entry timeout,
+# a later stat(2) of a deep file asks the server about the file alone.
 # -----------------------------------------------------------------------
 mount_or_bail(
               'fuse_deep_path: a mount with a 30 s entry timeout succeeds',
@@ -2429,8 +2452,8 @@ mount_or_bail(
     my $after = request_counts();
     is(request_delta($before, $after, 'afpGetFileDirParms'), 1,
        'fuse_deep_path: a stat(2) 11 s after the last asks about the file alone');
-    cmp_ok(cache_delta($cached, cache_counts(), 'hits'), '>=', 4,
-           'fuse_deep_path: the four directories of the path came from the cache');
+    cmp_ok(cache_delta($cached, cache_counts(), 'hits'), '>=', 1,
+           'fuse_deep_path: the file\'s folder and name came from the cache');
     remove_tree("$mnt_dir/deep");
 }
 
@@ -2486,6 +2509,26 @@ mount_or_bail('fuse_rename_dir: authenticated mount succeeds', 'mount_afpfs', $A
     remove_tree($old, $new);
 }
 
+# fuse_rename_replace: rename(2) of a folder onto an empty folder replaces
+# it, as mv -T does, and onto a folder with entries fails with ENOTEMPTY.
+{
+    my $src = "$mnt_dir/replace_src";
+    my $dst = "$mnt_dir/replace_dst";
+    make_path($src, $dst);
+    write_bytes("$src/x", 16);
+    ok(rename($src, $dst), 'fuse_rename_replace: a folder renamed onto an empty folder replaces it');
+    ok(-e "$dst/x" && !-e "$dst/replace_src" && !-e $src,
+       'fuse_rename_replace: the folder holds the source\'s file at its new name');
+    make_path($src);
+    write_bytes("$src/y", 16);
+    my $replaced = rename($src, $dst);
+    my $errno    = $! + 0;
+    ok(!$replaced && $errno == Errno::ENOTEMPTY(),
+       'fuse_rename_replace: onto a folder with entries it fails with ENOTEMPTY');
+    ok(-e "$src/y" && -e "$dst/x", 'fuse_rename_replace: the refused rename moves nothing');
+    remove_tree($src, $dst);
+}
+
 SKIP: {
     skip $SYSCALL_SKIP, 2 unless $copy_file_range_nr;
     my $size = 8 << 20;
@@ -2507,10 +2550,8 @@ SKIP: {
 unmount_or_bail('fuse_rename_dir: unmount succeeds');
 
 # -----------------------------------------------------------------------
-# fuse_rename_exchange: a rename over a file exchanges the two, and the
-# open source's fork takes the destination's name, so a write through it
-# forgets the record the cache holds there. The zero timeouts send every
-# stat(2) to the client.
+# fuse_rename_exchange: a write through a source renamed over a file shows at
+# its new name at once; the zero timeouts send every stat(2) to the client.
 # -----------------------------------------------------------------------
 mount_or_bail(
               'fuse_rename_exchange: a mount with zero timeouts succeeds',
@@ -2570,10 +2611,8 @@ mount_or_bail(
 unmount_or_bail('fuse_unlink_probe: unmount succeeds');
 
 # -----------------------------------------------------------------------
-# fuse_rename_probe: a rename over a file a listing carried knows from the
-# listing whether its destination exists, and what it is. The long entry
-# timeout keeps the kernel's lookup of the source out of the count; Linux's
-# lookup of the destination at every rename takes the record the probe reads.
+# fuse_rename_probe: a rename over a file a listing carried asks nothing before
+# its moves; the 30 s entry timeout keeps the kernel's lookups out of the count.
 # -----------------------------------------------------------------------
 mount_or_bail(
               'fuse_rename_probe: a mount with a 30 s entry timeout succeeds',
@@ -2589,9 +2628,13 @@ mount_or_bail(
     my $before = settled_counts();
     rename("$dir/a", "$dir/b") or BAIL_OUT("Cannot rename $dir/a: $!");
     my $after = request_counts();
-    is(request_delta($before, $after, 'afpGetFileDirParms'), 0,
-       'fuse_rename_probe: a rename over a listed file asks the server nothing about the destination');
-    ok(!-e "$dir/a" && -e "$dir/b", 'fuse_rename_probe: the file moved');
+    is(request_delta($before, $after, 'afpGetFileDirParms'), 2,
+       'fuse_rename_probe: a rename over a listed file reads only the hidden name and the name, behind its moves');
+    is(request_delta($before, $after, 'afpMoveAndRename'), 2,
+       'fuse_rename_probe: the destination goes to a hidden name and the source onto its name');
+    is(request_delta($before, $after, 'afpDelete'), 1, 'fuse_rename_probe: the hidden file is deleted');
+    ok(!-e "$dir/a" && -e "$dir/b",                         'fuse_rename_probe: the file moved');
+    ok(!grep({/^\.fuse_hidden/} @{listing_of($dir) // []}), 'fuse_rename_probe: no hidden file is left');
     unlink "$dir/b";
     rmdir $dir;
 }
@@ -3442,6 +3485,61 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_unmount_stat_in_flight: an unmount while a stat waits on a stopped afpd
+# session keeps the mount until the stat is answered, then completes.
+# -----------------------------------------------------------------------
+SKIP: {
+    my $signals = $ENV{AFP_TEST_SIGNAL_FIFO};
+    skip 'stopping an afpd session needs the entrypoint\'s helper and the debug log', 10
+      unless defined $signals && -p $signals && $AFP_FUSE_DEBUG_LOG;
+    my $file = "$mnt_dir/stat_in_flight";
+    mount_or_bail('fuse_unmount_stat_in_flight: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    write_bytes($file, 16);
+    unmount_or_bail('fuse_unmount_stat_in_flight: the mount unmounts');
+    # A new mount's cache holds no record of the file: its stat's lookup asks
+    # afpd, and the stat takes the lookup's attributes.
+    my @before = afpd_pids_besides();
+    mount_or_bail('fuse_unmount_stat_in_flight: a second mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my ($session) = afpd_pids_besides(@before);
+    my $signal = sub {
+        open(my $fh, '>', $signals) or BAIL_OUT("Cannot open $signals: $!");
+        print {$fh} "$_[0] $session\n";
+        close $fh;
+    };
+    $signal->('STOP');
+    ok(within(5, sub { stopped($session) }), 'fuse_unmount_stat_in_flight: the session\'s afpd stops');
+    my $stat_pid = fork() // BAIL_OUT("Cannot fork: $!");
+    POSIX::_exit((((stat $file)[7] // -1) == 16) ? 0 : 1) if $stat_pid == 0;
+    ok(!within(1, sub { waitpid($stat_pid, WNOHANG) == $stat_pid }),
+       'fuse_unmount_stat_in_flight: the stat waits for the stopped session');
+    my $offset      = -s $AFP_FUSE_DEBUG_LOG;
+    my $unmount_pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+    if ($unmount_pid == 0) {
+        exec('afpc', 'fs', 'unmount', $mnt_dir) or POSIX::_exit(127);
+    }
+
+    ok(within(10, sub { daemon_log_since($offset) =~ /\*\*\* fuse loop returned/ }),
+       'fuse_unmount_stat_in_flight: the unmount returns the FUSE thread\'s loop');
+    ok(waitpid($stat_pid, WNOHANG) == 0 && fuse_mounted(),
+       'fuse_unmount_stat_in_flight: the mount stays while the stat is out');
+    $signal->('CONT');
+    ok(within(10, sub { waitpid($stat_pid, WNOHANG) == $stat_pid }) && $? == 0,
+       'fuse_unmount_stat_in_flight: the stat is answered');
+    ok(within(10, sub { waitpid($unmount_pid, WNOHANG) == $unmount_pid }) && $? == 0,
+       'fuse_unmount_stat_in_flight: the unmount completes');
+    ok(!fuse_mounted(), 'fuse_unmount_stat_in_flight: the mount is released');
+
+    for my $pid ($stat_pid, $unmount_pid) {
+        next unless waitpid($pid, WNOHANG) == 0;
+        kill 'KILL', $pid;
+        waitpid($pid, 0);
+    }
+
+    clear_mnt_dir();
+}
+
+# -----------------------------------------------------------------------
 # fuse_exit_logout: the manager's exit logs out a mount's session.
 # -----------------------------------------------------------------------
 SKIP: {
@@ -3895,18 +3993,260 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_rename_race: opens race renames over their name in a loop; each hidden
+# file a rename leaves goes at its last close.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 5 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    mount_or_bail('fuse_rename_race: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $dir = "$mnt_dir/race";
+    my $f   = "$dir/file";
+    mkdir $dir               or BAIL_OUT("Cannot create $dir: $!");
+    open(my $start, '>', $f) or BAIL_OUT("Cannot create $f: $!");
+    print $start "start\n";
+    close $start or BAIL_OUT("Cannot close $f: $!");
+    my $pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+    if ($pid == 0) {
+        for my $i (1 .. 300) {
+            open(my $fh, '>', "$f.$i") or POSIX::_exit(2);
+            print $fh "round $i\n";
+            close $fh           or POSIX::_exit(2);
+            rename("$f.$i", $f) or POSIX::_exit(3);
+        }
+
+        POSIX::_exit(0);
+    }
+
+    my ($opens, $failed, $short) = (0, 0, 0);
+
+    while (waitpid($pid, WNOHANG) == 0) {
+        if (open(my $fh, '<', $f)) {
+            my $line = <$fh>;
+            close $fh;
+            $opens++;
+            $short++ unless defined $line && $line =~ /\A(?:start|round \d+)\n\z/;
+        } else {
+            $failed++;
+        }
+    }
+
+    is($?,     0, 'fuse_rename_race: every rename succeeds');
+    is($short, 0, "fuse_rename_race: each of $opens opens reads a whole line");
+    note("fuse_rename_race: $failed opens failed");
+    my $hidden = sub {
+        opendir(my $dh, "$SHARE_DIR/race") or return ();
+        my @names = grep {/\A\.fuse_hidden/} readdir $dh;
+        closedir $dh;
+        return @names;
+    };
+    ok(within(3, sub { !$hidden->() }), 'fuse_rename_race: no hidden file is left on the server')
+      or diag('left: ' . join(' ', $hidden->()));
+    unlink $f;
+    rmdir $dir;
+    unmount_or_bail('fuse_rename_race: unmount succeeds');
+}
+
+# -----------------------------------------------------------------------
+# fuse_inode_rules: an inode's number is its node ID, and a descriptor keeps
+# its file across a rename over it, an unlink and a safe save.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 12 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    mount_or_bail('fuse_inode_rules: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $dir = "$mnt_dir/inodes";
+    mkdir $dir or BAIL_OUT("Cannot create $dir: $!");
+    my $put = sub {
+        my ($path, $text) = @_;
+        open(my $fh, '>', $path) or BAIL_OUT("Cannot create $path: $!");
+        print $fh $text;
+        close $fh or BAIL_OUT("Cannot close $path: $!");
+    };
+    $put->("$dir/a", "a\n");
+    my $ino = (stat "$dir/a")[1];
+    rename("$dir/a", "$dir/b") or BAIL_OUT("Cannot rename $dir/a: $!");
+    is((stat "$dir/b")[1], $ino, 'fuse_inode_rules: a rename to a free name keeps st_ino');
+    $put->("$dir/f", "old\n");
+    $put->("$dir/g", "new\n");
+    sysopen(my $old, "$dir/f", O_RDONLY) or BAIL_OUT("Cannot open $dir/f: $!");
+    rename("$dir/g", "$dir/f")           or BAIL_OUT("Cannot rename $dir/g: $!");
+    sysread($old, my $was, 64);
+    is($was, "old\n", 'fuse_inode_rules: a descriptor open across a rename over its file reads the old contents');
+    close $old;
+    sysopen(my $now, "$dir/f", O_RDONLY) or BAIL_OUT("Cannot open $dir/f: $!");
+    sysread($now, my $is, 64);
+    is($is, "new\n", 'fuse_inode_rules: the name reads the new contents');
+    close $now;
+    $put->("$dir/u", "keep\n");
+    sysopen(my $un, "$dir/u", O_RDWR) or BAIL_OUT("Cannot open $dir/u: $!");
+    unlink "$dir/u"                   or BAIL_OUT("Cannot unlink $dir/u: $!");
+    sysread($un, my $kept, 64);
+    is($kept, "keep\n", 'fuse_inode_rules: an unlinked open file reads through its descriptor');
+    sysseek($un, 0, POSIX::SEEK_END);
+    syswrite($un, "more\n");
+    sysseek($un, 0, POSIX::SEEK_SET);
+    sysread($un, my $all, 64);
+    is($all,          "keep\nmore\n", 'fuse_inode_rules: and writes through it');
+    is((stat $un)[3], 0,              'fuse_inode_rules: its fstat() shows no link');
+    ok(!-e "$dir/u", 'fuse_inode_rules: the unlinked file is gone from its name');
+    close $un;
+    my $hidden = sub {
+        opendir(my $dh, "$SHARE_DIR/inodes") or return ();
+        my @names = grep {/\A\.fuse_hidden/} readdir $dh;
+        closedir $dh;
+        return @names;
+    };
+    ok(within(3, sub { !$hidden->() }), 'fuse_inode_rules: the unlinked file goes from the server at its close')
+      or diag('left: ' . join(' ', $hidden->()));
+    $put->("$dir/doc", "v1\n");
+    sysopen(my $doc, "$dir/doc", O_RDONLY) or BAIL_OUT("Cannot open $dir/doc: $!");
+    $put->("$dir/doc.tmp", "version two\n");
+    rename("$dir/doc.tmp", "$dir/doc") or BAIL_OUT("Cannot rename $dir/doc.tmp: $!");
+    is((stat "$dir/doc")[7], 12, "fuse_inode_rules: a safe save's stat shows the new contents' size");
+    sysread($doc, my $first, 64);
+    is($first, "v1\n", 'fuse_inode_rules: the descriptor of the old contents reads them');
+    close $doc;
+    unlink "$dir/b", "$dir/f", "$dir/doc";
+    rmdir $dir;
+    unmount_or_bail('fuse_inode_rules: the mount unmounts');
+}
+
+# -----------------------------------------------------------------------
+# fuse_unlink_race: an open that races an unlink of its file through the
+# mount reads the whole file or meets no file, never anything else.
+# -----------------------------------------------------------------------
+{
+    mount_or_bail('fuse_unlink_race: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $dir = "$mnt_dir/unlinkrace";
+    mkdir $dir or BAIL_OUT("Cannot create $dir: $!");
+    my ($read, $absent, $bad, $kept) = (0, 0, 0, 0);
+
+    for my $i (1 .. 100) {
+        my $p    = "$dir/f$i";
+        my $want = "file $i of the race\n" x 200;
+        open(my $o, '>', $p) or BAIL_OUT("Cannot create $p: $!");
+        print $o $want;
+        close $o           or BAIL_OUT("Cannot close $p: $!");
+        pipe(my $r, my $w) or BAIL_OUT("Cannot make a pipe: $!");
+        my $pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+        if ($pid == 0) {
+            close $w;
+            sysread($r, my $go, 1);
+
+            if (open(my $h, '<', $p)) {
+                local $/;
+                my $got    = <$h>;
+                my $closed = close $h;
+                POSIX::_exit(defined $got && $got eq $want && $closed ? 0 : 2);
+            }
+
+            POSIX::_exit($!{ENOENT} ? 1 : 3);
+        }
+
+        close $r;
+        syswrite($w, 'g');
+        close $w;
+        $kept++ unless unlink $p;
+        waitpid($pid, 0);
+        my $st = $? & 127 ? 128 + ($? & 127) : $? >> 8;
+        $st == 0 ? $read++ : $st == 1 ? $absent++ : $bad++;
+    }
+
+    is($bad, 0, "fuse_unlink_race: $read opens read the whole file and $absent met no file, and none failed otherwise");
+    is($kept, 0, 'fuse_unlink_race: every unlink beside an open succeeds');
+    rmdir $dir;
+    unmount_or_bail('fuse_unlink_race: the mount unmounts');
+}
+
+# -----------------------------------------------------------------------
+# fuse_safe_save_fstat: fstat(2) in a loop on a descriptor beside a loop of
+# safe saves over its file through the same mount never fails.
+# -----------------------------------------------------------------------
+{
+    mount_or_bail('fuse_safe_save_fstat: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $f = "$mnt_dir/savefstat";
+    open(my $o, '>', $f) or BAIL_OUT("Cannot create $f: $!");
+    print $o "v0\n";
+    close $o                     or BAIL_OUT("Cannot close $f: $!");
+    sysopen(my $h, $f, O_RDONLY) or BAIL_OUT("Cannot open $f: $!");
+    my $pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+    if ($pid == 0) {
+        for my $i (1 .. 200) {
+            open(my $t, '>', "$f.tmp") or POSIX::_exit(2);
+            print $t "version $i\n";
+            close $t             or POSIX::_exit(2);
+            rename("$f.tmp", $f) or POSIX::_exit(3);
+        }
+
+        POSIX::_exit(0);
+    }
+
+    my ($stats, $failed) = (0, 0);
+
+    while (waitpid($pid, WNOHANG) == 0) {
+        stat($h) ? $stats++ : $failed++;
+    }
+
+    is($?,      0, 'fuse_safe_save_fstat: every safe save succeeds');
+    is($failed, 0, "fuse_safe_save_fstat: each of $stats fstat()s succeeds");
+    close $h;
+    unlink $f;
+    unmount_or_bail('fuse_safe_save_fstat: the mount unmounts');
+}
+
+# -----------------------------------------------------------------------
+# fuse_rename_over_another_folder: a rename over a cached file that another
+# client replaced with a folder answers EISDIR and keeps both.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 7 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    mount_or_bail('fuse_rename_over_another_folder: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my $dir = "$mnt_dir/overfolder";
+    my $srv = "$SHARE_DIR/overfolder";
+    mkdir $dir or BAIL_OUT("Cannot create $dir: $!");
+
+    for my $name (qw(src dst)) {
+        open(my $o, '>', "$dir/$name") or BAIL_OUT("Cannot create $dir/$name: $!");
+        print $o "$name\n";
+        close $o or BAIL_OUT("Cannot close $dir/$name: $!");
+    }
+
+    ok(-f "$dir/dst", 'fuse_rename_over_another_folder: the mount holds the destination as a file');
+    unlink "$srv/dst" or BAIL_OUT("Cannot remove $srv/dst: $!");
+    mkdir "$srv/dst", 0755 or BAIL_OUT("Cannot create $srv/dst: $!");
+    ok(!rename("$dir/src", "$dir/dst") && $!{EISDIR},
+       'fuse_rename_over_another_folder: the rename answers EISDIR');
+    ok(-d "$srv/dst", 'fuse_rename_over_another_folder: the folder is kept');
+    ok(-f "$srv/src", 'fuse_rename_over_another_folder: the source keeps its name');
+    opendir(my $dh, $srv) or BAIL_OUT("Cannot list $srv: $!");
+    my @hidden = grep {/\A\.fuse_hidden/} readdir $dh;
+    closedir $dh;
+    is(scalar @hidden, 0, 'fuse_rename_over_another_folder: no hidden file is left')
+      or diag("left: @hidden");
+    rmdir "$srv/dst";
+    unlink "$dir/src";
+    rmdir $dir;
+    unmount_or_bail('fuse_rename_over_another_folder: the mount unmounts');
+}
+
+# -----------------------------------------------------------------------
 # fuse_flush: close(2) of a handle that never writes behind sends no FLUSH,
 # and one that may does; a mount that writes nothing behind gets none.
 # -----------------------------------------------------------------------
 SKIP: {
-    skip $DEBUG_LOG_SKIP,                         7 unless $AFP_FUSE_DEBUG_LOG;
-    skip 'Linux honours FOPEN_NOFLUSH from 5.16', 7 unless $^O eq 'linux';
+    skip $DEBUG_LOG_SKIP,                         8 unless $AFP_FUSE_DEBUG_LOG;
+    skip 'Linux honours FOPEN_NOFLUSH from 5.16', 8 unless $^O eq 'linux';
+    # The log names the file's inode, its node ID, the same on each mount.
+    my $ino;
     my $flushes = sub {
         my ($offset) = @_;
-        return scalar(() = daemon_log_since($offset) =~ /\*\*\* flush "\/flush\.txt"/g);
+        return scalar(() = daemon_log_since($offset) =~ /\*\*\* flush ino=$ino\b/g);
     };
     mount_or_bail('fuse_flush: a mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
     write_bytes("$mnt_dir/flush.txt", 4096);
+    $ino = (stat "$mnt_dir/flush.txt")[1];
     my $offset = -s $AFP_FUSE_DEBUG_LOG;
     sysopen(my $fh, "$mnt_dir/flush.txt", O_RDONLY) or BAIL_OUT("Cannot open $mnt_dir/flush.txt: $!");
     close $fh;
@@ -3920,6 +4260,7 @@ SKIP: {
                   'fuse_flush: an AFP 2.2 mount succeeds',
                   'afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS, '-f', '2.2', "$AFP_HOST:$AFP_VOL", $mnt_dir
     );
+    is((stat "$mnt_dir/flush.txt")[1], $ino, 'fuse_flush: the file keeps its inode on the remount');
     $offset = -s $AFP_FUSE_DEBUG_LOG;
     sysopen($fh, "$mnt_dir/flush.txt", O_WRONLY) or BAIL_OUT("Cannot open $mnt_dir/flush.txt: $!");
     close $fh;

@@ -99,6 +99,8 @@ static void open_pair(struct afp_fake_server *fake, enum afpc_server_type type,
 {
     fake->file_params = 1;
     fake->params_cnid = 7;
+    /* The source and the target are two files, of two node IDs. */
+    fake->cnid_by_name = 1;
     fake->data_length = SOURCE_DATA;
     CHECK(afp_fake_server_start(fake) == 0);
     fake->server->server_type = type;
@@ -251,14 +253,16 @@ static void utest_copy_made_takes_its_own_node_id(void)
     struct afp_fake_server fake;
     struct afp_file_info *in;
     struct afp_file_info *out;
+    uint32_t target;
     memset(&fake, 0, sizeof(fake));
     with_privileges(&fake);
     /* The source's open, the target's, then the copy's reopen */
     fake.open_moved = 3;
     open_pair(&fake, AFPC_SERVER_TYPE_NETATALK, &in, &out);
+    target = out->cnid;
     CHECK(ml_copy_range_within(&fake.volume, in, 0, out, 0, SOURCE_DATA,
                                SIZE_MAX) == (ssize_t) SOURCE_DATA);
-    CHECK(out->cnid == 107);
+    CHECK(out->cnid == target + 100);
     CHECK(fake.set_bitmap == (kFPUnixPrivsBit | kFPModDateBit));
     release_fork(&fake, in);
     release_fork(&fake, out);
@@ -470,6 +474,7 @@ int main(int argc, char **argv)
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
     fake.params_cnid = 7;
+    fake.cnid_by_name = 1;
     fake.data_length = SOURCE_DATA;
     CHECK(afp_fake_server_start(&fake) == 0);
     fake.server->server_type = AFPC_SERVER_TYPE_NETATALK;
@@ -512,6 +517,7 @@ int main(int argc, char **argv)
         memset(&fake, 0, sizeof(fake));
         fake.file_params = 1;
         fake.params_cnid = 7;
+        fake.cnid_by_name = 1;
         fake.params_mode = 0100444;
         fake.params_access = kUserIsOwner | kUserCanRead | kUserCanWrite;
         fake.data_length = SOURCE_DATA;
@@ -543,6 +549,7 @@ int main(int argc, char **argv)
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
     fake.params_cnid = 7;
+    fake.cnid_by_name = 1;
     fake.read_file = 1;
     fake.data_length = SOURCE_DATA;
     fake.refuse = afpOpenFork;
@@ -576,6 +583,7 @@ int main(int argc, char **argv)
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
     fake.params_cnid = 7;
+    fake.cnid_by_name = 1;
     fake.read_file = 1;
     fake.data_length = SOURCE_DATA - 1;
     CHECK(afp_fake_server_start(&fake) == 0);

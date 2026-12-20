@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -225,6 +226,47 @@ static int names_a_fork(uint8_t command)
     case afpReadExt:
     case afpWriteExt:
     case afpSyncFork:
+        return 1;
+
+    default:
+        return 0;
+    }
+}
+
+/*!
+ * @brief Whether a command names a volume by its ID after its first two bytes
+ *
+ * @param[in] command  the AFP command
+ * @returns 1 for one that does, else 0
+ */
+static int names_a_volume(uint8_t command)
+{
+    switch (command) {
+    case afpCloseVol:
+    case afpCopyFile:
+    case afpCreateDir:
+    case afpCreateFile:
+    case afpDelete:
+    case afpEnumerate:
+    case afpEnumerateExt:
+    case afpEnumerateExt2:
+    case afpExchangeFiles:
+    case afpFlush:
+    case afpGetExtAttr:
+    case afpGetFileDirParms:
+    case afpGetVolParms:
+    case afpListExtAttrs:
+    case afpMoveAndRename:
+    case afpOpenDir:
+    case afpOpenFork:
+    case afpRemoveExtAttr:
+    case afpRename:
+    case afpResolveID:
+    case afpSetDirParms:
+    case afpSetExtAttr:
+    case afpSetFileDirParms:
+    case afpSetFileParms:
+    case afpSetVolParms:
         return 1;
 
     default:
@@ -447,6 +489,387 @@ static uint32_t named_cnid(const struct afp_fake_server *fake,
 }
 
 /*!
+ * @brief The node ID an open fork's number holds, with forks numbered
+ *
+ * @param[in,out] fake    the fake server
+ * @param[in]     number  the fork's number
+ * @returns the node ID, or 0 for a number no open fork holds
+ */
+static uint32_t numbered_fork(struct afp_fake_server *fake, uint16_t number)
+{
+    const unsigned int i = (unsigned int) number - AFP_FAKE_SERVER_FORK;
+    uint32_t cnid = 0;
+    pthread_mutex_lock(&fake->lock);
+
+    if (number >= AFP_FAKE_SERVER_FORK
+            && i < sizeof(fake->fork_cnids) / sizeof(fake->fork_cnids[0])) {
+        cnid = fake->fork_cnids[i];
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+    return cnid;
+}
+
+/*!
+ * @brief Give an open fork the lowest free number, with forks numbered
+ *
+ * @param[in,out] fake  the fake server
+ * @param[in]     cnid  the opened file's node ID
+ * @returns the number, or AFP_FAKE_SERVER_FORK + 8 where none is free
+ */
+static uint16_t number_fork(struct afp_fake_server *fake, uint32_t cnid)
+{
+    const unsigned int n = sizeof(fake->fork_cnids)
+                           / sizeof(fake->fork_cnids[0]);
+    unsigned int i = 0;
+    pthread_mutex_lock(&fake->lock);
+
+    while (i < n && fake->fork_cnids[i] != 0) {
+        i++;
+    }
+
+    if (i < n) {
+        fake->fork_cnids[i] = cnid;
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+    return (uint16_t)(AFP_FAKE_SERVER_FORK + i);
+}
+
+/*!
+ * @brief Free a closed fork's number, with forks numbered
+ *
+ * @param[in,out] fake    the fake server
+ * @param[in]     number  the fork's number
+ */
+static void unnumber_fork(struct afp_fake_server *fake, uint16_t number)
+{
+    const unsigned int i = (unsigned int) number - AFP_FAKE_SERVER_FORK;
+    pthread_mutex_lock(&fake->lock);
+
+    if (number >= AFP_FAKE_SERVER_FORK
+            && i < sizeof(fake->fork_cnids) / sizeof(fake->fork_cnids[0])) {
+        fake->fork_cnids[i] = 0;
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
+ * @brief Read the name a request's path carries
+ *
+ * @param[in]  payload  the request's AFP bytes
+ * @param[in]  length   the length of payload
+ * @param[in]  at       the path's type byte
+ * @param[out] name     receives the name, its first 31 bytes, NUL-ended
+ * @returns the byte after the path, or 0 for a path past the request
+ */
+static uint32_t path_name(const unsigned char *payload, uint32_t length,
+                          uint32_t at, char name[32])
+{
+    uint32_t len;
+    uint32_t from;
+
+    /* A UTF-8 path's hint and two-byte length, or a length of one byte */
+    if (at + 2U > length) {
+        return 0;
+    }
+
+    if (payload[at] == kFPUTF8Name) {
+        if (at + 7U > length) {
+            return 0;
+        }
+
+        len = ((uint32_t) payload[at + 5U] << 8) | payload[at + 6U];
+        from = at + 7U;
+    } else {
+        len = payload[at + 1U];
+        from = at + 2U;
+    }
+
+    if (from + len > length) {
+        return 0;
+    }
+
+    memcpy(name, payload + from, len < 31U ? len : 31U);
+    name[len < 31U ? len : 31U] = '\0';
+    return from + len;
+}
+
+/*!
+ * @brief The table's object at a folder and name
+ *
+ * @param[in] fake  the fake server
+ * @param[in] did   the folder
+ * @param[in] name  the name
+ * @returns the object, or NULL for none
+ */
+struct afp_fake_object *afp_fake_server_object(struct afp_fake_server *fake,
+                                               uint32_t did,
+                                               const char *name)
+{
+    for (unsigned int i = 0; i < AFP_FAKE_SERVER_OBJECTS; i++) {
+        struct afp_fake_object *o = &fake->objects[i];
+
+        if (o->did != 0 && o->did == did
+                && (fake->table_folds_case ? strcasecmp(o->name, name)
+                    : strcmp(o->name, name)) == 0) {
+            return o;
+        }
+    }
+
+    return NULL;
+}
+
+/*!
+ * @brief Find, move, delete or add the table's object a request names
+ *
+ * @param[in,out] fake     the fake server, its lock held
+ * @param[in]     payload  the request's AFP bytes
+ * @param[in]     length   the length of payload
+ * @param[out]    found    receives the object a request finds
+ * @returns the request's AFP result as afpd's would be
+ */
+static int32_t apply_table(struct afp_fake_server *fake,
+                           const unsigned char *payload, uint32_t length,
+                           struct afp_fake_object **found)
+{
+    char name[32];
+    char folder[32];
+    char new_name[32];
+    struct afp_fake_object *o;
+    uint32_t did;
+    uint32_t dst_did;
+    uint32_t at;
+
+    /* FPResolveID: the file its File ID names, which no folder's answers */
+    if (payload[0] == afpResolveID && length >= 8) {
+        memcpy(&did, payload + 4, sizeof(did));
+        did = ntohl(did);
+
+        for (unsigned int i = 0; i < AFP_FAKE_SERVER_OBJECTS; i++) {
+            if (fake->objects[i].did && !fake->objects[i].isdir
+                    && fake->objects[i].cnid == did) {
+                *found = &fake->objects[i];
+                return kFPNoErr;
+            }
+        }
+
+        return kFPIDNotFound;
+    }
+
+    if (length < 12) {
+        return kFPNoErr;
+    }
+
+    memcpy(&did, payload + 4, sizeof(did));
+    did = ntohl(did);
+
+    switch (payload[0]) {
+    case afpGetFileDirParms:
+    case afpOpenFork:
+        if (path_name(payload, length, 12, name) == 0) {
+            return kFPParamErr;
+        }
+
+        o = afp_fake_server_object(fake, did, name);
+
+        /* An object by its own ID with an empty name: a folder, or a file
+         * for FPGetFileDirParms as Netatalk main, unless refused. */
+        for (unsigned int i = 0; !o && name[0] == '\0'
+                && i < AFP_FAKE_SERVER_OBJECTS; i++) {
+            if (!fake->objects[i].did || fake->objects[i].cnid != did) {
+                continue;
+            }
+
+            if (!fake->objects[i].isdir && (payload[0] != afpGetFileDirParms
+                                            || fake->file_number_refusal)) {
+                return payload[0] == afpGetFileDirParms
+                       ? fake->file_number_refusal : kFPObjectNotFound;
+            }
+
+            o = &fake->objects[i];
+        }
+
+        if (!o) {
+            return kFPObjectNotFound;
+        }
+
+        *found = o;
+        return payload[0] == afpOpenFork && o->isdir ? kFPObjectTypeErr
+               : kFPNoErr;
+
+    case afpDelete:
+        if (path_name(payload, length, 8, name) == 0) {
+            return kFPParamErr;
+        }
+
+        o = afp_fake_server_object(fake, did, name);
+
+        if (!o) {
+            return kFPObjectNotFound;
+        }
+
+        o->did = 0;
+        return kFPNoErr;
+
+    case afpCreateFile:
+        if (path_name(payload, length, 8, name) == 0) {
+            return kFPParamErr;
+        }
+
+        if (afp_fake_server_object(fake, did, name)) {
+            return (payload[1] & kFPHardCreate) ? kFPNoErr : kFPObjectExists;
+        }
+
+        for (unsigned int i = 0; i < AFP_FAKE_SERVER_OBJECTS; i++) {
+            if (fake->objects[i].did == 0) {
+                o = &fake->objects[i];
+                o->did = did;
+                snprintf(o->name, sizeof(o->name), "%s", name);
+                o->cnid = fake->next_cnid ? fake->next_cnid : 900U;
+                fake->next_cnid = o->cnid + 1U;
+                o->isdir = 0;
+                o->data = 0;
+                return kFPNoErr;
+            }
+        }
+
+        return kFPDiskFull;
+
+    case afpMoveAndRename:
+        memcpy(&dst_did, payload + 8, sizeof(dst_did));
+        dst_did = ntohl(dst_did);
+        at = path_name(payload, length, 12, name);
+        at = at ? path_name(payload, length, at, folder) : 0;
+        at = at ? path_name(payload, length, at, new_name) : 0;
+
+        if (at == 0) {
+            return kFPParamErr;
+        }
+
+        o = afp_fake_server_object(fake, did, name);
+
+        if (!o) {
+            return kFPObjectNotFound;
+        }
+
+        /* As afpd's move, which tests rename-inhibit alone */
+        if (o->attributes & kFPRenameInhibitBit) {
+            return kFPObjectLocked;
+        }
+
+        if (folder[0] != '\0') {
+            const struct afp_fake_object *into =
+                afp_fake_server_object(fake, dst_did, folder);
+
+            if (!into || !into->isdir) {
+                return kFPObjectNotFound;
+            }
+
+            dst_did = into->cnid;
+        }
+
+        if (new_name[0] == '\0') {
+            snprintf(new_name, sizeof(new_name), "%s", name);
+        }
+
+        /* A volume that folds case takes another case of its own name. */
+        if (afp_fake_server_object(fake, dst_did, new_name) != NULL
+                && (afp_fake_server_object(fake, dst_did, new_name) != o
+                    || !fake->table_folds_case)) {
+            return kFPObjectExists;
+        }
+
+        o->did = dst_did;
+        snprintf(o->name, sizeof(o->name), "%s", new_name);
+        return kFPNoErr;
+
+    case afpCopyFile: {
+        struct afp_fake_object *copy = NULL;
+
+        if (length < 14) {
+            return kFPParamErr;
+        }
+
+        memcpy(&dst_did, payload + 10, sizeof(dst_did));
+        dst_did = ntohl(dst_did);
+        at = path_name(payload, length, 14, name);
+        at = at ? path_name(payload, length, at, folder) : 0;
+        at = at ? path_name(payload, length, at, new_name) : 0;
+
+        if (at == 0) {
+            return kFPParamErr;
+        }
+
+        o = afp_fake_server_object(fake, did, name);
+
+        if (!o) {
+            return kFPObjectNotFound;
+        }
+
+        if (afp_fake_server_object(fake, dst_did, new_name)) {
+            return kFPObjectExists;
+        }
+
+        for (unsigned int i = 0; i < AFP_FAKE_SERVER_OBJECTS && !copy; i++) {
+            if (fake->objects[i].did == 0) {
+                copy = &fake->objects[i];
+            }
+        }
+
+        if (!copy) {
+            return kFPDiskFull;
+        }
+
+        copy->did = dst_did;
+        snprintf(copy->name, sizeof(copy->name), "%s", new_name);
+        copy->cnid = fake->next_cnid ? fake->next_cnid : 900U;
+        fake->next_cnid = copy->cnid + 1U;
+        copy->isdir = 0;
+
+        if (fake->copy_taken) {
+            copy->data = fake->copy_taken;
+            fake->copy_taken = 0;
+            return kFPObjectExists;
+        }
+
+        copy->data = o->data;
+        return kFPNoErr;
+    }
+
+    case afpExchangeFiles: {
+        struct afp_fake_object *other;
+        uint32_t data;
+        memcpy(&dst_did, payload + 8, sizeof(dst_did));
+        dst_did = ntohl(dst_did);
+        at = path_name(payload, length, 12, name);
+        at = at ? path_name(payload, length, at, new_name) : 0;
+
+        if (at == 0) {
+            return kFPParamErr;
+        }
+
+        o = afp_fake_server_object(fake, did, name);
+        other = afp_fake_server_object(fake, dst_did, new_name);
+
+        if (!o || !other) {
+            return kFPObjectNotFound;
+        }
+
+        /* Each name keeps its node ID over the other's contents. */
+        data = o->data;
+        o->data = other->data;
+        other->data = data;
+        return kFPNoErr;
+    }
+
+    default:
+        return kFPNoErr;
+    }
+}
+
+/*!
  * @brief Answer a request by its AFP command
  *
  * @param[in,out] fake     the fake server, which counts the forks it opens
@@ -475,6 +898,19 @@ static int answer(struct afp_fake_server *fake, int fd,
     uint16_t bitmap = 0;
     int refused = 0;
     int32_t listed_refusal = kFPNoErr;
+    int32_t table_result = kFPNoErr;
+    uint16_t fork_number;
+    int other_volume = 0;
+    struct afp_fake_object *found = NULL;
+    uint32_t found_cnid = 0;
+    uint32_t found_data = 0;
+    uint32_t found_did = 0;
+    uint16_t found_attributes = 0;
+    char found_name[32] = "";
+    int found_dir = 0;
+    /* A file the table's FPGetFileDirParms found by its own number */
+    int found_by_number = 0;
+    int dropped;
     int cut = 0;
     int counts;
     unsigned int nth = payload[0] == afpReadExt ? fake->reads_seen++ : 0;
@@ -485,16 +921,22 @@ static int answer(struct afp_fake_server *fake, int fd,
     }
 
     if ((payload[0] == afpGetFileDirParms || payload[0] == afpSetFileDirParms
-            || payload[0] == afpSetDirParms) && length >= 10) {
+            || payload[0] == afpSetDirParms || payload[0] == afpResolveID)
+            && length >= 10) {
         memcpy(&value, payload + 8, sizeof(value));
         bitmap = ntohs(value);
     }
 
-    /* A request for the offspring count alone gets the listed directory's. */
+    if (payload[0] == afpGetForkParms && length >= 6) {
+        memcpy(&value, payload + 4, sizeof(value));
+        bitmap = ntohs(value);
+    }
+
+    /* A request for the offspring count in a directory's bitmap with no
+     * file's gets the listed directory's count alone. */
     counts = payload[0] == afpGetFileDirParms && fake->listing_entries
              && length >= 12 && bitmap == 0
-             && payload[10] == (kFPOffspringCountBit >> 8)
-             && payload[11] == (kFPOffspringCountBit & 0xff);
+             && (payload[10] & (kFPOffspringCountBit >> 8));
 
     if ((payload[0] == afpSetFileDirParms || payload[0] == afpSetDirParms)
             && length >= 10) {
@@ -531,6 +973,17 @@ static int answer(struct afp_fake_server *fake, int fd,
         value = 0;
     }
 
+    fork_number = ntohs(value);
+
+    if (fake->volume_ids_by_session && names_a_volume(payload[0])
+            && length >= 4) {
+        uint16_t vid;
+        const uint16_t open = __atomic_load_n(&fake->volume_id,
+                                              __ATOMIC_ACQUIRE);
+        memcpy(&vid, payload + 2, sizeof(vid));
+        other_volume = ntohs(vid) != (open ? open : 1);
+    }
+
     pthread_mutex_lock(&fake->lock);
 
     /* A test may change the refusal while a session runs. */
@@ -547,6 +1000,27 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
     }
 
+    /* A refused request leaves the table as it was. */
+    if (fake->table && !refused && listed_refusal == kFPNoErr && !other_volume
+            && !(fake->read_only && refused_read_only(payload[0], access))) {
+        table_result = apply_table(fake, payload, length, &found);
+    }
+
+    if (found) {
+        uint32_t asked;
+        memcpy(&asked, payload + 4, sizeof(asked));
+        found_cnid = found->cnid;
+        found_data = found->data;
+        found_did = found->did;
+        found_attributes = found->attributes;
+        snprintf(found_name, sizeof(found_name), "%s", found->name);
+        found_dir = found->isdir;
+        found_by_number = payload[0] == afpGetFileDirParms && !found_dir
+                          && ntohl(asked) == found_cnid;
+    }
+
+    dropped = fake->drop && payload[0] == fake->drop
+              && fake->drop_seen++ == fake->drop_nth;
     pthread_mutex_unlock(&fake->lock);
 
     if (refused && fake->refuse_cuts && payload[0] == afpSetForkParms
@@ -557,9 +1031,13 @@ static int answer(struct afp_fake_server *fake, int fd,
     }
 
     if (names_a_fork(payload[0])
-            && (__atomic_load_n(&fake->forks_open, __ATOMIC_RELAXED) == 0
-                || ntohs(value) != AFP_FAKE_SERVER_FORK)) {
+            && (fake->forks_numbered ? numbered_fork(fake, fork_number) == 0
+                : __atomic_load_n(&fake->forks_open, __ATOMIC_RELAXED) == 0
+                || fork_number != AFP_FAKE_SERVER_FORK)) {
         /* afpd refuses a fork it never opened, or has closed. */
+        result = kFPParamErr;
+    } else if (other_volume) {
+        /* afpd refuses a volume ID its session did not open. */
         result = kFPParamErr;
     } else if (listed_refusal != kFPNoErr) {
         result = listed_refusal;
@@ -567,6 +1045,8 @@ static int answer(struct afp_fake_server *fake, int fd,
                || (fake->refuse_privs && payload[0] == afpSetFileDirParms
                    && (bitmap & kFPUnixPrivsBit))) {
         result = fake->refusal ? fake->refusal : kFPAccessDenied;
+    } else if (table_result != kFPNoErr) {
+        result = table_result;
     } else if (fake->refuse_unlock && payload[0] == afpByteRangeLockExt
                && length >= 2 && (payload[1] & ByteRangeLock_Unlock)) {
         result = kFPRangeNotLocked;
@@ -594,22 +1074,42 @@ static int answer(struct afp_fake_server *fake, int fd,
             memcpy(data + 6, &value, sizeof(value));
             body_len = 8;
         }
-    } else if (payload[0] == afpGetFileDirParms && fake->file_params
-               && length >= 12) {
+    } else if (((payload[0] == afpGetFileDirParms && length >= 12)
+                || (payload[0] == afpResolveID && length >= 10)
+                || (payload[0] == afpGetForkParms && length >= 6))
+               && fake->file_params) {
         /* An object the session owns, of mode 0644 or 0755 unless params_mode
          * says, with the time, a file's fork lengths and the privileges. */
-        const int is_dir = fake->params_dir
-                           || (fake->params_answers < 16U
-                               && (fake->params_dirs
-                                   >> fake->params_answers) & 1U);
-        const int is_empty = fake->params_answers < 16U
+        const int by_name = payload[0] == afpGetFileDirParms;
+        /* FPResolveID and FPGetForkParms answer a file after one bitmap. */
+        const uint32_t block_at = by_name ? 6U : 2U;
+        const int is_dir = by_name
+                           && (found ? found_dir
+                               : fake->params_dir
+                               || (fake->params_answers < 16U
+                                   && (fake->params_dirs
+                                       >> fake->params_answers) & 1U));
+        /* A file the table found by its File ID or its own number answers
+         * its folder and name. */
+        const int resolved = found && (payload[0] == afpResolveID
+                                       || found_by_number);
+        const uint16_t named_bits = fake->params_parent || resolved
+                                    ? kFPParentDirIDBit | kFPUTF8NameBit : 0;
+        uint32_t name_at = 0;
+        /* A table's object with no contents has empty forks. */
+        const int is_empty = found ? found_data == 0
+                             : fake->params_answers < 16U
                              && (fake->params_empty >> fake->params_answers)
                              & 1U;
         uint32_t mode = is_dir ? 040755 : 0100644;
         uint32_t privs[4];
-        uint32_t cnid = named_cnid(fake, payload, length);
-        const uint16_t cnid_bit = fake->params_cnid ? kFPNodeIDBit : 0;
-        uint32_t directory;
+        uint32_t cnid = fake->params_cnid;
+        const uint32_t fork_cnid = payload[0] == afpGetForkParms
+                                   && fake->forks_numbered
+                                   ? numbered_fork(fake, fork_number) : 0;
+        const uint16_t cnid_bit = fake->params_cnid || found || fork_cnid
+                                  ? kFPNodeIDBit : 0;
+        uint32_t directory = 0;
         const uint32_t data_length = is_empty ? 0 : fake->data_length;
         const uint32_t resource_length = is_empty ? 0 : fake->resource_length;
         const uint32_t data_length32 = htonl(data_length);
@@ -641,10 +1141,27 @@ static int answer(struct afp_fake_server *fake, int fd,
         privs[3] = htonl(fake->params_access ? fake->params_access
                          : kUserIsOwner);
         fake->params_answers++;
-        memcpy(&directory, payload + 4, sizeof(directory));
 
-        if (fake->params_chain && ntohl(directory) != AFP_ROOT_DID) {
-            cnid = ntohl(directory) + 1U;
+        /* FPGetForkParms names a fork, with no directory. */
+        if (payload[0] != afpGetForkParms) {
+            memcpy(&directory, payload + 4, sizeof(directory));
+        }
+
+        /* The table's node ID, the name's, the File ID asked, or an open's */
+        if (found) {
+            cnid = found_cnid;
+        } else if (by_name) {
+            cnid = named_cnid(fake, payload, length);
+
+            if (fake->params_chain && ntohl(directory) != AFP_ROOT_DID) {
+                cnid = ntohl(directory) + 1U;
+            }
+        } else if (payload[0] == afpResolveID && fake->params_cnid) {
+            cnid = ntohl(directory);
+        } else if (fork_cnid) {
+            cnid = fork_cnid;
+        } else if (fake->opened_cnid) {
+            cnid = fake->opened_cnid;
         }
 
         if (fake->params_answers == fake->params_moved) {
@@ -656,12 +1173,12 @@ static int answer(struct afp_fake_server *fake, int fd,
         if (is_dir) {
             memcpy(&value, payload + 10, sizeof(value));
             bitmap = ntohs(value) & (kFPModDateBit | cnid_bit
-                                     | kFPUnixPrivsBit);
+                                     | kFPUnixPrivsBit | named_bits);
         } else {
             bitmap &= kFPAttributeBit | kFPModDateBit | cnid_bit
                       | kFPDataForkLenBit | kFPRsrcForkLenBit
                       | kFPExtDataForkLenBit | kFPExtRsrcForkLenBit
-                      | kFPUnixPrivsBit;
+                      | kFPUnixPrivsBit | named_bits;
         }
 
         if (fake->params_answers == fake->params_no_id) {
@@ -669,15 +1186,27 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         value = htons(bitmap);
-        memset(data, 0, 6);
+        memset(data, 0, block_at);
         memcpy(data + (is_dir ? 2 : 0), &value, sizeof(value));
-        data[4] = is_dir ? 0x80 : 0;
-        body_len = 6;
 
-        /* A file of no attributes. */
+        if (by_name) {
+            data[4] = is_dir ? 0x80 : 0;
+        }
+
+        body_len = block_at;
+
+        /* The table's file's attributes; any other file has none. */
         if (bitmap & kFPAttributeBit) {
-            memset(data + body_len, 0, 2);
-            body_len += 2;
+            value = htons(found_attributes);
+            memcpy(data + body_len, &value, sizeof(value));
+            body_len += sizeof(value);
+        }
+
+        if (bitmap & kFPParentDirIDBit) {
+            const uint32_t parent = htonl(resolved ? found_did
+                                          : fake->params_parent);
+            memcpy(data + body_len, &parent, sizeof(parent));
+            body_len += sizeof(parent);
         }
 
         if (bitmap & kFPModDateBit) {
@@ -713,6 +1242,14 @@ static int answer(struct afp_fake_server *fake, int fd,
             body_len += sizeof(data_length64);
         }
 
+        /* The name's offset, filled once the block's end is known, then
+         * the text encoding hint. */
+        if (bitmap & kFPUTF8NameBit) {
+            name_at = body_len;
+            memset(data + body_len, 0, 6);
+            body_len += 6;
+        }
+
         if (bitmap & kFPExtRsrcForkLenBit) {
             memcpy(data + body_len, &resource_length64,
                    sizeof(resource_length64));
@@ -722,6 +1259,21 @@ static int answer(struct afp_fake_server *fake, int fd,
         if (bitmap & kFPUnixPrivsBit) {
             memcpy(data + body_len, privs, sizeof(privs));
             body_len += sizeof(privs);
+        }
+
+        if (name_at) {
+            const char *name = resolved ? found_name
+                               : fake->params_name ? fake->params_name
+                               : "file";
+            const uint16_t len = (uint16_t) strlen(name);
+            const uint16_t at = htons((uint16_t)(body_len - block_at));
+            const uint32_t hint = htonl(0x08000103);
+            const uint16_t len16 = htons(len);
+            memcpy(data + name_at, &at, sizeof(at));
+            memcpy(data + body_len, &hint, sizeof(hint));
+            memcpy(data + body_len + 4, &len16, sizeof(len16));
+            memcpy(data + body_len + 6, name, len);
+            body_len += 6U + len;
         }
     } else if ((payload[0] == afpEnumerateExt2
                 || payload[0] == afpEnumerateExt) && fake->listing_entries
@@ -884,6 +1436,41 @@ static int answer(struct afp_fake_server *fake, int fd,
         memcpy(data + 2, &wire_len, sizeof(wire_len));
         memcpy(data + 6, fake->xattr_value, vlen);
         body_len = 6U + vlen;
+    } else if (payload[0] == afpListExtAttrs && fake->xattr_value) {
+        /* No bitmap, then the names' length and the names. */
+        static const char names[] = "k";
+        const uint32_t wire_len = htonl(sizeof(names));
+        memset(data, 0, 2);
+        memcpy(data + 2, &wire_len, sizeof(wire_len));
+        memcpy(data + 6, names, sizeof(names));
+        body_len = 6U + sizeof(names);
+    } else if (payload[0] == afpGetVolParms && length >= 6) {
+        /* The byte counts and the block size it asks, in the bits' order. */
+        unsigned char *p;
+        uint64_t wire;
+        uint16_t asked;
+        memcpy(&asked, payload + 4, sizeof(asked));
+        asked = ntohs(asked) & (kFPVolExtBytesFreeBit | kFPVolExtBytesTotalBit
+                                | kFPVolBlockSizeBit);
+        p = put16(data, asked);
+
+        if (asked & kFPVolExtBytesFreeBit) {
+            wire = hton64(fake->volume_free);
+            memcpy(p, &wire, sizeof(wire));
+            p += sizeof(wire);
+        }
+
+        if (asked & kFPVolExtBytesTotalBit) {
+            wire = hton64(fake->volume_total);
+            memcpy(p, &wire, sizeof(wire));
+            p += sizeof(wire);
+        }
+
+        if (asked & kFPVolBlockSizeBit) {
+            p = put32(p, fake->volume_block ? fake->volume_block : 4096);
+        }
+
+        body_len = (uint32_t)(p - data);
     } else if (payload[0] == afpCreateDir) {
         /* The new directory's ID */
         const uint32_t did = htonl(17);
@@ -892,6 +1479,10 @@ static int answer(struct afp_fake_server *fake, int fd,
     } else if (payload[0] == afpOpenFork) {
         /* The fork number, then the date, the node ID and the data fork's
          * length where the open asks for them, in the block's order. */
+        const uint32_t opened = (found ? found_cnid
+                                 : named_cnid(fake, payload, length))
+                                + (fake->open_answers + 1U
+                                   == fake->open_moved ? 100U : 0U);
         uint16_t asked = 0;
 
         if (length >= 10) {
@@ -910,7 +1501,8 @@ static int answer(struct afp_fake_server *fake, int fd,
 
         value = htons(asked);
         memcpy(data, &value, sizeof(value));
-        value = htons(AFP_FAKE_SERVER_FORK);
+        value = htons(fake->forks_numbered ? number_fork(fake, opened)
+                      : AFP_FAKE_SERVER_FORK);
         memcpy(data + 2, &value, sizeof(value));
         body_len = 4;
 
@@ -921,17 +1513,17 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (asked & kFPNodeIDBit) {
-            const uint32_t cnid = htonl(named_cnid(fake, payload, length)
-                                        + (fake->open_answers + 1U
-                                           == fake->open_moved ? 100U : 0U));
+            const uint32_t cnid = htonl(opened);
             memcpy(data + body_len, &cnid, sizeof(cnid));
             body_len += sizeof(cnid);
+            fake->opened_cnid = opened;
         }
 
         fake->open_answers++;
 
         if (asked & kFPExtDataForkLenBit) {
-            const uint64_t fork_len = hton64(fake->answered_length
+            const uint64_t fork_len = hton64(found && found_data == 0 ? 0U
+                                             : fake->answered_length
                                              ? fake->answered_length
                                              : (uint64_t) fake->data_length);
             memcpy(data + body_len, &fork_len, sizeof(fork_len));
@@ -941,6 +1533,10 @@ static int answer(struct afp_fake_server *fake, int fd,
         __atomic_add_fetch(&fake->forks_open, 1, __ATOMIC_RELAXED);
     } else if (payload[0] == afpCloseFork) {
         __atomic_sub_fetch(&fake->forks_open, 1, __ATOMIC_RELAXED);
+
+        if (fake->forks_numbered) {
+            unnumber_fork(fake, fork_number);
+        }
     } else if (payload[0] == afpSetForkParms && length >= 14
                && payload[4] == (kFPExtDataForkLenBit >> 8)
                && payload[5] == (kFPExtDataForkLenBit & 0xff)) {
@@ -1079,7 +1675,11 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
 
         if (asked & kFPVolIDBit) {
-            p = put16(p, fake->volume_id ? fake->volume_id : 1);
+            const uint16_t vid = fake->volume_ids_by_session
+                                 ? __atomic_add_fetch(&fake->volume_id, 1,
+                                                      __ATOMIC_ACQ_REL)
+                                 : fake->volume_id;
+            p = put16(p, vid ? vid : 1);
         }
 
         if (asked & kFPVolNameBit) {
@@ -1119,6 +1719,13 @@ static int answer(struct afp_fake_server *fake, int fd,
     header.requestid = request->requestid;
     header.return_code.error_code = (int) htonl((uint32_t) result);
     header.length = htonl(body_len);
+
+    /* Carried out, and its connection ends before the answer. */
+    if (dropped) {
+        free(listing);
+        free(bytes);
+        return -1;
+    }
 
     /* The reply ends inside its payload, its connection with it. */
     if (fake->read_cut && payload[0] == afpReadExt && body_len > fake->read_cut
@@ -1506,12 +2113,14 @@ void afp_fake_server_release_aside(struct afp_fake_server *fake)
 }
 
 /*!
- * @brief Give the access mode of the last open the fake server received
+ * @brief Give a 16-bit field of the last open the fake server received
  *
- * @param[in] fake  the fake server, stopped
- * @returns the access mode, or 0 when it received no open
+ * @param[in] fake    the fake server, stopped
+ * @param[in] offset  the field's offset in the request
+ * @returns the field, or 0 when it received no open
  */
-unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake)
+static unsigned int open_field(const struct afp_fake_server *fake,
+                               unsigned int offset)
 {
     unsigned int i = fake->ncommands;
 
@@ -1519,12 +2128,34 @@ unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake)
         i--;
 
         if (fake->commands[i] == afpOpenFork && fake->lengths[i] >= 12) {
-            return (unsigned int) fake->requests[i][10] << 8
-                   | fake->requests[i][11];
+            return (unsigned int) fake->requests[i][offset] << 8
+                   | fake->requests[i][offset + 1U];
         }
     }
 
     return 0;
+}
+
+/*!
+ * @brief Give the access mode of the last open the fake server received
+ *
+ * @param[in] fake  the fake server, stopped
+ * @returns the access mode, or 0 when it received no open
+ */
+unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake)
+{
+    return open_field(fake, 10);
+}
+
+/*!
+ * @brief Give the file bitmap of the last open the fake server received
+ *
+ * @param[in] fake  the fake server, stopped
+ * @returns the bitmap, or 0 when it received no open
+ */
+unsigned int afp_fake_server_open_bitmap(const struct afp_fake_server *fake)
+{
+    return open_field(fake, 8);
 }
 
 /*!

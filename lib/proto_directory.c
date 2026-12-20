@@ -88,20 +88,20 @@ static unsigned int enumerate_max_reply_size(struct afp_server *server)
 }
 
 /*!
- * @brief Swap two files' contents with FPExchangeFiles
+ * @brief Write an FPExchangeFiles request into a caller's frame
  *
- * @param[in] volume    volume of both files
- * @param[in] src_did   directory of the first
- * @param[in] dst_did   directory of the second
- * @param[in] src_path  AFP name of the first in src_did
- * @param[in] dst_path  AFP name of the second in dst_did
- * @returns the server's AFP result, -ENAMETOOLONG for a frame past
- *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ * @param[in]  volume    volume of both files
+ * @param[in]  src_did   directory of the first
+ * @param[in]  dst_did   directory of the second
+ * @param[in]  src_path  AFP name of the first in src_did
+ * @param[in]  dst_path  AFP name of the second in dst_did
+ * @param[out] frame     receives the request, DSI header first
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
  */
-int afp_exchangefiles(struct afp_volume *volume,
-                      unsigned int src_did,
-                      unsigned int dst_did,
-                      char *src_path, char *dst_path)
+int afp_exchangefiles_request(struct afp_volume *volume, unsigned int src_did,
+                              unsigned int dst_did, const char *src_path,
+                              const char *dst_path, char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -111,7 +111,6 @@ int afp_exchangefiles(struct afp_volume *volume,
         uint32_t src_did;
         uint32_t dst_did;
     } __attribute__((__packed__)) * request_packet;
-    char frame[AFP_FRAME_MAX];
     char *p;
     struct afp_server * server = volume->server;
     size_t slen = src_path ? strnlen(src_path, AFP_MAX_UTF8_PATH_STORAGE) : 0;
@@ -119,7 +118,7 @@ int afp_exchangefiles(struct afp_volume *volume,
     unsigned short header_len = sizeof_path_header(volume);
     size_t len = sizeof(*request_packet) + (2 * header_len) + slen + dlen;
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -138,26 +137,54 @@ int afp_exchangefiles(struct afp_volume *volume,
     p += header_len + slen;
     copy_path(volume, p, dst_path, dlen);
     unixpath_to_afppath(volume, p);
-    return afpc_dsi_send(server, frame, (int)len, afpExchangeFiles, NULL);
+    return (int) len;
 }
 
 /*!
- * @brief Move an object, renaming it, with FPMoveAndRename
+ * @brief Swap two files' contents with FPExchangeFiles
  *
- * @param[in] volume    volume of the object
- * @param[in] src_did   its directory
- * @param[in] dst_did   the directory it moves to
- * @param[in] src_path  AFP name of the object in src_did
- * @param[in] dst_path  AFP name of a folder in dst_did to move into, or
- *                      NULL
- * @param[in] new_name  the name it takes
+ * @param[in] volume    volume of both files
+ * @param[in] src_did   directory of the first
+ * @param[in] dst_did   directory of the second
+ * @param[in] src_path  AFP name of the first in src_did
+ * @param[in] dst_path  AFP name of the second in dst_did
  * @returns the server's AFP result, -ENAMETOOLONG for a frame past
  *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
  */
-int afp_moveandrename(struct afp_volume *volume,
+int afp_exchangefiles(struct afp_volume *volume,
                       unsigned int src_did,
                       unsigned int dst_did,
-                      char *src_path, char *dst_path, char *new_name)
+                      const char *src_path, const char *dst_path)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_exchangefiles_request(volume, src_did, dst_did, src_path,
+                                        dst_path, frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpExchangeFiles, NULL);
+}
+
+/*!
+ * @brief Write an FPMoveAndRename request into a caller's frame
+ *
+ * @param[in]  volume    volume of the object
+ * @param[in]  src_did   its directory
+ * @param[in]  dst_did   the directory it moves to
+ * @param[in]  src_path  AFP name of the object in src_did
+ * @param[in]  dst_path  AFP name of a folder in dst_did to move into, or
+ *                       NULL
+ * @param[in]  new_name  the name it takes
+ * @param[out] frame     receives the request, DSI header first
+ * @param[in]  size      bytes of frame
+ * @returns the request's length, or -ENAMETOOLONG when it would not fit size
+ */
+int afp_moveandrename_request(struct afp_volume *volume, unsigned int src_did,
+                              unsigned int dst_did, const char *src_path,
+                              const char *dst_path, const char *new_name,
+                              char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -167,18 +194,14 @@ int afp_moveandrename(struct afp_volume *volume,
         uint32_t src_did;
         uint32_t dst_did;
     } __attribute__((__packed__)) * request_packet;
-    char frame[AFP_FRAME_MAX];
     char *p;
     struct afp_server * server = volume->server;
     size_t len;
     size_t dlen = 0, slen = 0, nlen = 0;
     unsigned short header_len = sizeof_path_header(volume);
-    char null_path[255];
 
     if (dst_path == NULL) {
-        null_path[0] = '\0';
-        dlen = 0;
-        dst_path = null_path;
+        dst_path = "";
     } else {
         dlen = strlen(dst_path);
     }
@@ -195,7 +218,7 @@ int afp_moveandrename(struct afp_volume *volume,
           (3 * header_len) +
           dlen + slen + nlen;
 
-    if (len > sizeof(frame)) {
+    if (len > size) {
         return -ENAMETOOLONG;
     }
 
@@ -217,7 +240,38 @@ int afp_moveandrename(struct afp_volume *volume,
     p += sizeof_path_header(volume) + dlen;
     copy_path(volume, p, new_name, nlen);
     unixpath_to_afppath(volume, p);
-    return afpc_dsi_send(server, frame, (int)len, afpMoveAndRename, NULL);
+    return (int) len;
+}
+
+/*!
+ * @brief Move an object, renaming it, with FPMoveAndRename
+ *
+ * @param[in] volume    volume of the object
+ * @param[in] src_did   its directory
+ * @param[in] dst_did   the directory it moves to
+ * @param[in] src_path  AFP name of the object in src_did
+ * @param[in] dst_path  AFP name of a folder in dst_did to move into, or
+ *                      NULL
+ * @param[in] new_name  the name it takes
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
+int afp_moveandrename(struct afp_volume *volume,
+                      unsigned int src_did,
+                      unsigned int dst_did,
+                      const char *src_path, const char *dst_path,
+                      const char *new_name)
+{
+    char frame[AFP_FRAME_MAX];
+    int len = afp_moveandrename_request(volume, src_did, dst_did, src_path,
+                                        dst_path, new_name, frame,
+                                        sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send(volume->server, frame, len, afpMoveAndRename, NULL);
 }
 
 /*!

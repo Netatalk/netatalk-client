@@ -38,6 +38,7 @@
 #include "lib/rings.h"
 #include "lib/turn.h"
 #include "lib/utils.h"
+#include "path_forms.h"
 #include "ring_helpers.h"
 #include "tap.h"
 
@@ -1366,15 +1367,14 @@ static int utest_a_full_ring_gives_the_fork_no_entry(void)
 }
 
 /*!
- * @brief A rename and an exchange rewrite the entry's folder, name and node ID
+ * @brief A rename rewrites the entry's folder and name
  *
  * @returns 0, or the number of the step that failed
  */
-static int utest_a_rename_and_an_exchange_rewrite_the_entry(void)
+static int utest_a_rename_rewrites_the_entry(void)
 {
     const struct ml_target a = { 2, "a", "a" };
     const struct ml_target c = { 3, "c", "c" };
-    const struct ml_target d = { 3, "d", "d" };
     const struct ml_target g = { 3, "g", "g" };
     struct afp_volume volume;
     const struct afp_behind_ring *ring;
@@ -1403,30 +1403,11 @@ static int utest_a_rename_and_an_exchange_rewrite_the_entry(void)
     }
 
     if (ret == 0) {
-        rename_opened_forks(&volume, &a, &c, 0);
+        rename_opened_forks(&volume, &a, &c, 0, 0);
 
         if (ring->keys[0] != 7 || ring->names[0].did != c.did
                 || ring->names[0].hash != rings_name_hash(c.name)) {
             ret = 4;
-        }
-    }
-
-    if (ret == 0) {
-        exchange_opened_forks(&volume, &c, &d, 1, 0, 0);
-
-        if (ring->keys[0] != 1 || ring->names[0].did != d.did
-                || ring->names[0].hash != rings_name_hash(d.name)) {
-            ret = 5;
-        }
-    }
-
-    if (ret == 0) {
-        /* An exchange left unanswered swaps no names, and takes node IDs. */
-        exchange_opened_forks(&volume, &g, &c, 0, 0, 0);
-
-        if (ring->keys[1] != 1
-                || ring->names[1].hash != rings_name_hash(g.name)) {
-            ret = 6;
         }
     }
 
@@ -2068,7 +2049,6 @@ enum case_op {
     CASE_FLUSH,
     CASE_RECONNECT,
     CASE_NOTICE,
-    CASE_EXCHANGE,
 };
 
 /* A case's call on a thread of its own, and its answer */
@@ -2156,12 +2136,8 @@ static void *call_apart(void *arg)
         result = 0;
         break;
 
-    case CASE_EXCHANGE:
-        result = ml_exchange(c->volume, c->path, c->to);
-        break;
-
     default:
-        result = ml_getattr(c->volume, c->path, &c->st);
+        result = getattr_path(c->volume, c->path, &c->st);
         break;
     }
 
@@ -2244,8 +2220,8 @@ static int await_arrival(enum afpc_point point, unsigned int before)
  * @param[in]     op      any but CASE_WRITE, CASE_READ and CASE_LIST
  * @param[in,out] volume  the volume
  * @param[in,out] fp      the file, for an fsync, a flush or a close
- * @param[in]     path    the path, for a stat, a rename or an exchange
- * @param[in]     to      a rename's new path, an exchange's other, or NULL
+ * @param[in]     path    the path, for a stat or a rename
+ * @param[in]     to      a rename's new path, or NULL
  * @returns 0, or -1 where the thread cannot start
  */
 static int start_call(struct case_call *c, enum case_op op,
@@ -2679,7 +2655,7 @@ static int utest_a_full_run_that_cannot_leave(int exact)
     afp_fake_server_release(&fake);
 
     /* The stat's drain is refused: the length is the held run's end. */
-    if (ret == 0 && ml_getattr(&fake.volume, "/file", &st) != 0) {
+    if (ret == 0 && getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 4;
     } else if (ret == 0 && (uint64_t) st.st_size
                != (exact ? 3 * SHORT_WRITE + last : 3 * SHORT_WRITE)) {
@@ -3292,7 +3268,7 @@ static int utest_a_stat_shows_held_bytes_and_a_truncation(void)
     if (ml_write(&fake.volume, data, sizeof(data), 2 * SHORT_WRITE, 0, fp)
             != (int) sizeof(data)) {
         ret = 2;
-    } else if (ml_getattr(&fake.volume, "/file", &st) != 0
+    } else if (getattr_path(&fake.volume, "/file", &st) != 0
                || st.st_size != 3 * SHORT_WRITE) {
         ret = 3;
     }
@@ -3305,9 +3281,114 @@ static int utest_a_stat_shows_held_bytes_and_a_truncation(void)
                             == UINT_MAX
                             || recorded(&fake, afpWriteExt, 0) > setfork)) {
         ret = 5;
-    } else if (ret == 0 && (ml_getattr(&fake.volume, "/file", &st) != 0
+    } else if (ret == 0 && (getattr_path(&fake.volume, "/file", &st) != 0
                             || st.st_size != SHORT_WRITE)) {
         ret = 6;
+    }
+
+    if (ret != 0) {
+        give_up_points();
+    }
+
+    stop_writing(&fake, fp);
+    return ret;
+}
+
+/*!
+ * @brief A lookup shows the length held bytes reach
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_lookup_shows_held_bytes(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp;
+    struct afp_dirent e;
+    struct ml_target t;
+    char data[SHORT_WRITE];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_cnid = 7;
+    reset_points();
+
+    if (start_writing(&fake, 4, &fp) != 0) {
+        return 1;
+    }
+
+    fill(data, sizeof(data), 2 * SHORT_WRITE, 16);
+    refuse_sends(fp);
+
+    if (ml_resolve(&fake.volume, "/file", &t) != 0) {
+        ret = 2;
+    } else if (ml_write(&fake.volume, data, sizeof(data), 2 * SHORT_WRITE, 0,
+                        fp) != (int) sizeof(data)) {
+        ret = 3;
+    } else if (ml_lookup_at(&fake.volume, &t, &e) != 0
+               || e.size != 3 * SHORT_WRITE) {
+        ret = 4;
+    }
+
+    refuse_sends(NULL);
+
+    if (ret != 0) {
+        give_up_points();
+    }
+
+    stop_writing(&fake, fp);
+    return ret;
+}
+
+/*!
+ * @brief An open file's getattr beside another file's held bytes answers
+ *        from the cache's record of its node ID, sending no FPGetForkParms
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_open_files_getattr_beside_held_bytes_sends_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp;
+    struct afp_file_info *other = NULL;
+    struct stat st;
+    char data[SHORT_WRITE];
+    unsigned int asked;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_cnid = 7;
+    fake.cnid_by_name = 1;
+    reset_points();
+
+    if (start_writing(&fake, 4, &fp) != 0) {
+        return 1;
+    }
+
+    fill(data, sizeof(data), 0, 21);
+    refuse_sends(fp);
+
+    if (ml_open(&fake.volume, "/other", O_RDONLY, &other) != 0
+            || getattr_path(&fake.volume, "/other", &st) != 0) {
+        ret = 2;
+    } else if (ml_write(&fake.volume, data, sizeof(data), 0, 0, fp)
+               != (int) sizeof(data) || rings_behind_taken(fake.server) == 0) {
+        ret = 3;
+    } else {
+        asked = afp_fake_server_count(&fake, afpGetForkParms);
+
+        if (ml_getattr_node(&fake.volume, other->cnid, 0, other, &st) != 0
+                || (uint32_t) st.st_ino != other->cnid) {
+            ret = 4;
+        } else if (afp_fake_server_count(&fake, afpGetForkParms) != asked) {
+            ret = 5;
+        }
+    }
+
+    refuse_sends(NULL);
+
+    if (other) {
+        ml_close(&fake.volume, other);
+        fork_record_put(other);
     }
 
     if (ret != 0) {
@@ -3559,7 +3640,7 @@ static int utest_a_stat_beside_an_answer_shows_the_write(void)
     fill(data, sizeof(data), 0, 20);
 
     /* The file's record, of its empty fork, in the cache. */
-    if (ml_getattr(&fake.volume, "/file", &st) != 0 || st.st_size != 0) {
+    if (getattr_path(&fake.volume, "/file", &st) != 0 || st.st_size != 0) {
         ret = 2;
     }
 
@@ -4237,7 +4318,7 @@ static int utest_a_rename_carries_the_entry_to_the_new_name(void)
 
     /* With the file's record and the new name's absence cached, the rename
      * is a move. */
-    if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+    if (getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 2;
     } else {
         dir_cache_insert_negative(&fake.volume, AFP_ROOT_DID, "c",
@@ -4329,7 +4410,7 @@ static int utest_a_stat_ignores_another_files_unnamed_fork(void)
     } else {
         fake.params_cnid = 9;
 
-        if (ml_getattr(&fake.volume, "/other", &st) != 0 || st.st_size != 0) {
+        if (getattr_path(&fake.volume, "/other", &st) != 0 || st.st_size != 0) {
             ret = 3;
         }
     }
@@ -5171,7 +5252,7 @@ static int utest_a_drain_finds_an_entry_past_one_taken_again(int stat)
         ret = 2;
     } else if (ml_open(&fake.volume, "/f", O_RDWR, &w) != 0
                || ml_open(&fake.volume, "/f", O_RDONLY, &r) != 0
-               || (stat && ml_getattr(&fake.volume, "/f", &st) != 0)) {
+               || (stat && getattr_path(&fake.volume, "/f", &st) != 0)) {
         ret = 3;
     } else {
         hold_again(&fake, afpWriteExt);
@@ -5243,374 +5324,6 @@ static int utest_a_drain_finds_an_entry_past_one_taken_again(int stat)
 
     close_forks(&fake.volume, w, r, h);
     stop_writing(&fake, x);
-    return ret;
-}
-
-/* Legs of the exchange that carries an entry to the other name */
-#define CARRIED_READ 0
-#define CARRIED_STAT 1
-#define CARRIED_UNNAMED 2
-
-/*!
- * @brief An exchange carries the entry; the other name's read or stat lands it
- *
- * Under another spelling, the exchange's drains by name miss the fork.
- *
- * @param[in] leg  CARRIED_READ or CARRIED_STAT (of no record) on Netatalk, or
- *                 CARRIED_UNNAMED, a read where the moved fork has no node ID
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_exchange_carries_the_entry(int leg)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *fp;
-    struct afp_file_info *w = NULL;
-    struct afp_file_info *r = NULL;
-    struct stat st;
-    char data[2 * SHORT_WRITE];
-    char got[SHORT_WRITE];
-    int eof;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.file_params = 1;
-    fake.read_file = 1;
-    fake.read_written = 1;
-    reset_points();
-
-    if (start_writing(&fake, 4, &fp) != 0) {
-        return 1;
-    }
-
-    if (leg == CARRIED_UNNAMED) {
-        fake.server->server_type = AFPC_SERVER_TYPE_UNKNOWN;
-    }
-
-    fill(data, sizeof(data), 0, 44);
-    /* The acts wait: the held bytes cross the exchange. */
-    hold_acts(1);
-    hold_again(&fake, afpWriteExt);
-
-    if (ml_open(&fake.volume, "/Data", O_RDWR, &w) != 0) {
-        w = NULL;
-        ret = 2;
-    } else if (ml_write(&fake.volume, data, SHORT_WRITE, 0, 0, w)
-               != (int) SHORT_WRITE
-               || ml_write(&fake.volume, data + SHORT_WRITE, SHORT_WRITE,
-                           SHORT_WRITE, 0, w) != (int) SHORT_WRITE
-               || !w->behind || w->behind->len != SHORT_WRITE) {
-        ret = 3;
-    }
-
-    afp_fake_server_release(&fake);
-
-    if (ret == 0 && (afp_getsrvrmsg(fake.server, AFPMESG_LOGIN, 1, NULL) != 0
-                     || ml_exchange(&fake.volume, "/data", "/b") != 0
-                     || w->behind->len != SHORT_WRITE)) {
-        ret = 4;
-    } else if (ret == 0 && leg == CARRIED_STAT) {
-        if (ml_getattr(&fake.volume, "/b", &st) != 0
-                || st.st_size != (off_t)(2 * SHORT_WRITE)) {
-            ret = 5;
-        }
-    } else if (ret == 0 && ml_open(&fake.volume, "/b", O_RDONLY, &r) != 0) {
-        r = NULL;
-        ret = 6;
-    } else if (ret == 0 && (ml_read(&fake.volume, got, sizeof(got),
-                                    SHORT_WRITE, r, &eof) != (int) sizeof(got)
-                            || memcmp(got, data + SHORT_WRITE, sizeof(got))
-                            != 0)) {
-        ret = 7;
-    }
-
-    hold_acts(0);
-
-    if (ret == 0 && settle(fake.server) != 0) {
-        ret = 8;
-    }
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(&fake.volume, w, r, NULL);
-    stop_writing(&fake, fp);
-    return ret;
-}
-
-/*!
- * @brief A writer under another spelling lands over a moved fork's held bytes
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_a_writer_under_another_spelling_gates_the_moved_fork(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *fp;
-    struct afp_file_info *w = NULL;
-    struct afp_file_info *n = NULL;
-    struct case_call c;
-    char held[2 * SHORT_WRITE];
-    char over[SHORT_WRITE];
-    unsigned int waits = 0;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.file_params = 1;
-    /* The moved fork's first reply waits aside through the exchange. */
-    fake.hold_aside = 1;
-    reset_points();
-
-    if (start_writing(&fake, 4, &fp) != 0) {
-        return 1;
-    }
-
-    fake.server->server_type = AFPC_SERVER_TYPE_UNKNOWN;
-    fill(held, sizeof(held), 0, 45);
-    fill(over, sizeof(over), SHORT_WRITE, 46);
-    hold_again(&fake, afpWriteExt);
-
-    if (ml_open(&fake.volume, "/data", O_RDWR, &w) != 0) {
-        w = NULL;
-        ret = 2;
-    } else if (ml_write(&fake.volume, held, SHORT_WRITE, 0, 0, w)
-               != (int) SHORT_WRITE
-               || ml_write(&fake.volume, held + SHORT_WRITE, SHORT_WRITE,
-                           SHORT_WRITE, 0, w) != (int) SHORT_WRITE
-               || afp_fake_server_wait_held(&fake) != 0) {
-        ret = 3;
-    } else if (ml_exchange(&fake.volume, "/Data", "/b") != 0 || w->cnid != 0
-               || w->behind->len != SHORT_WRITE) {
-        ret = 4;
-    } else if (ml_open(&fake.volume, "/B", O_RDWR, &n) != 0) {
-        n = NULL;
-        ret = 5;
-    } else {
-        waits = points_count(&counts[AFPC_POINT_CALL_WAIT]);
-
-        if (start_write(&c, &fake.volume, n, over, sizeof(over), SHORT_WRITE,
-                        0) != 0) {
-            ret = 6;
-        }
-    }
-
-    if (ret == 0) {
-        /* The writer waits or returns before the moved fork's bytes land. */
-        int waited = await_call_or_arrival(&c, AFPC_POINT_CALL_WAIT, waits);
-        afp_fake_server_release(&fake);
-
-        if (end_call(&c) != 0 || c.result != (int) sizeof(over)
-                || ml_fsync(&fake.volume, w) != 0
-                || ml_fsync(&fake.volume, n) != 0) {
-            ret = 7;
-        } else if (!landed(SHORT_WRITE, sizeof(over), 46)) {
-            ret = 8;
-        } else if (waited != 0) {
-            ret = 9;
-        }
-    }
-
-    afp_fake_server_release(&fake);
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(&fake.volume, w, n, NULL);
-    stop_writing(&fake, fp);
-    return ret;
-}
-
-/*!
- * @brief An unanswered exchange keeps a fork's name, listed at its held end
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_unanswered_exchange_keeps_a_forks_name(void)
-{
-    struct afp_fake_server fake;
-    struct afp_server *server;
-    struct afp_volume *volume;
-    struct afp_file_info *fp;
-    struct afp_file_info *w = NULL;
-    struct afp_listing l;
-    struct case_call x;
-    char name[110];
-    char spelling[110];
-    char data[SHORT_WRITE];
-    int exchanging = 0;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    memset(&l, 0, sizeof(l));
-    fake.listing_entries = 1;
-    fake.listing_page = 2;
-    fake.listing_lengths = 1;
-    fake.file_params = 1;
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    reset_points();
-
-    if ((server = mount_writing(&fake, &volume, &fp)) == NULL) {
-        return 1;
-    }
-
-    /* The listed file, and another spelling of its name */
-    name[0] = '/';
-    afp_fake_server_listed_name(name + 1, 1, 6);
-    snprintf(spelling, sizeof(spelling), "/E%s", name + 2);
-    fill(data, sizeof(data), 0, 126);
-    /* The deferred sender waits: the bytes stay held to the listing. */
-    hold_acts(1);
-
-    if (ml_open(volume, name, O_RDWR, &w) != 0) {
-        w = NULL;
-        ret = 2;
-    } else {
-        refuse_sends(w);
-
-        if (ml_write(volume, data, sizeof(data), 0, 0, w) != (int) sizeof(data)
-                || !w->behind) {
-            ret = 3;
-        }
-
-        refuse_sends(NULL);
-    }
-
-    hold_again(&fake, afpExchangeFiles);
-
-    if (ret == 0 && start_call(&x, CASE_EXCHANGE, volume, NULL, spelling,
-                               "/b") != 0) {
-        ret = 4;
-    } else if (ret == 0) {
-        exchanging = 1;
-
-        /* The drop leaves the held exchange unanswered. */
-        if (afp_fake_server_wait_held(&fake) != 0
-                || drop_live_session(&fake) != 0) {
-            ret = 5;
-        }
-
-        afp_fake_server_release(&fake);
-    }
-
-    if (exchanging && end_call(&x) != 0) {
-        ret = ret ? ret : 6;
-    } else if (ret == 0 && (x.result == 0 || w->cnid != 0 || !w->behind
-                            || w->behind->len != sizeof(data))) {
-        ret = 7;
-    } else if (ret == 0 && (ml_readdir(volume, "/", &l) != 0 || l.count != 1
-                            || l.entries[0].size != sizeof(data))) {
-        ret = 8;
-    }
-
-    afp_listing_free(&l);
-    afp_fake_server_release(&fake);
-    hold_acts(0);
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(volume, w, NULL, NULL);
-    unmount_writing(&fake, server, volume, fp);
-    return ret;
-}
-
-/*!
- * @brief A done exchange gives each moved fork its new name's node ID
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_a_done_exchange_gives_the_new_names_node_ids(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *a = NULL;
-    struct afp_file_info *b = NULL;
-    struct afp_file_info *r = NULL;
-    struct case_call c;
-    static char got[64U * 1024U];
-    char data[SHORT_WRITE];
-    unsigned int cnid_a = 0;
-    unsigned int cnid_b = 0;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    memset(file_bytes, 0, sizeof(file_bytes));
-    fake.written = file_bytes;
-    fake.written_room = sizeof(file_bytes);
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.file_params = 1;
-    fake.read_file = 1;
-    fake.data_length = 8 * WRITE_QUANTUM;
-    fake.params_date = htonl(1000);
-    /* The writer's reply waits aside while the reader's are answered. */
-    fake.hold_aside = 1;
-    reset_points();
-
-    if (afp_fake_server_start(&fake) != 0) {
-        return 1;
-    }
-
-    fake.server->quantum = WRITE_QUANTUM;
-    fake.server->server_type = AFPC_SERVER_TYPE_NETATALK;
-    fake.volume.extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
-    fake.volume.mapping = AFP_MAPPING_COMMON;
-    fill(data, sizeof(data), 0, 47);
-
-    if (ml_start_deferred_sender(&fake.volume, 4, 4, 1) != 0
-            || ml_open(&fake.volume, "/a", O_RDWR, &a) != 0
-            || ml_open(&fake.volume, "/b", O_RDWR, &b) != 0) {
-        ret = 2;
-    } else {
-        cnid_a = a->cnid;
-        cnid_b = b->cnid;
-
-        if (ml_exchange(&fake.volume, "/a", "/b") != 0 || a->cnid != cnid_b
-                || b->cnid != cnid_a) {
-            ret = 3;
-        } else if (ml_open(&fake.volume, "/c", O_RDONLY, &r) != 0) {
-            ret = 4;
-        }
-    }
-
-    if (ret == 0) {
-        hold_again(&fake, afpWriteExt);
-
-        if (ml_write(&fake.volume, data, sizeof(data), 0, 0, a)
-                != (int) sizeof(data) || afp_fake_server_wait_held(&fake) != 0
-                || !a->behind) {
-            ret = 5;
-        } else if (start_read(&c, &fake.volume, r, got, sizeof(got), 0) != 0) {
-            ret = 6;
-        } else {
-            /* Ungated by a, the read ends while a's reply is held. */
-            int ended = end_call(&c);
-            afp_fake_server_release(&fake);
-
-            if (ended != 0 && end_call(&c) != 0) {
-                return 7;
-            }
-
-            if (ended != 0 || c.result != (int) sizeof(got) || !r->window) {
-                ret = 7;
-            }
-        }
-
-        afp_fake_server_release(&fake);
-    }
-
-    if (ret == 0 && settle(fake.server) != 0) {
-        ret = 8;
-    }
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(&fake.volume, a, b, r);
-    afp_fake_server_stop(&fake);
     return ret;
 }
 
@@ -6045,12 +5758,12 @@ static int utest_a_stat_after_a_refused_cut_shows_the_cut(void)
     afp_fake_server_refuse(&fake, afpSetForkParms);
 
     /* The cache holds the record of the old length. */
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || st.st_size != (off_t)(4 * SHORT_WRITE)) {
         ret = 2;
     } else if (ml_ftruncate(&fake.volume, fp, SHORT_WRITE) == 0) {
         ret = 3;
-    } else if (ml_getattr(&fake.volume, "/file", &st) != 0
+    } else if (getattr_path(&fake.volume, "/file", &st) != 0
                || st.st_size != (off_t) SHORT_WRITE) {
         ret = 4;
     }
@@ -6060,101 +5773,16 @@ static int utest_a_stat_after_a_refused_cut_shows_the_cut(void)
     return ret;
 }
 
-/*!
- * @brief The FPReadExt requests the fake server recorded from an offset on
- *
- * @param[in] fake    the fake server
- * @param[in] offset  the offset
- * @returns the count, or UINT_MAX once its record of commands has filled
- */
-static unsigned int asked_from(struct afp_fake_server *fake, uint64_t offset)
-{
-    unsigned int count = 0;
-    pthread_mutex_lock(&fake->lock);
-
-    for (unsigned int i = 0; i < fake->ncommands; i++) {
-        uint64_t at;
-        memcpy(&at, fake->requests[i] + 4, sizeof(at));
-        count += fake->commands[i] == afpReadExt && ntoh64(at) >= offset;
-    }
-
-    if (fake->ncommands >= sizeof(fake->commands)) {
-        count = UINT_MAX;
-    }
-
-    pthread_mutex_unlock(&fake->lock);
-    return count;
-}
-
-/* The length of the reader's file in the Apple cases */
-#define APPLE_LENGTH (3U * WRITE_QUANTUM)
-
-/*!
- * @brief An unnamed fork's answer on an Apple server raises no other window
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_unnamed_forks_answer_raises_no_other_window(void)
-{
-    static char got[64U * 1024U];
-    struct afp_fake_server fake;
-    struct afp_file_info *w;
-    struct afp_file_info *r;
-    char data[SHORT_WRITE];
-    int eof;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.cnid_by_name = 1;
-    fake.data_length = APPLE_LENGTH;
-    reset_points();
-
-    if (start_both(&fake, "/w", "/file", &w, &r) != 0) {
-        return 1;
-    }
-
-    fake.server->server_type = AFPC_SERVER_TYPE_MACINTOSH;
-    fill(data, sizeof(data), 0, 53);
-
-    if (ml_read(&fake.volume, got, sizeof(got), 0, r, &eof)
-            != (int) sizeof(got) || !r->window || settle(fake.server) != 0
-            || asked_from(&fake, APPLE_LENGTH) != 0) {
-        ret = 2;
-    } else if (ml_exchange(&fake.volume, "/w", "/v") != 0 || w->cnid != 0) {
-        ret = 3;
-    } else if (ml_write(&fake.volume, data, sizeof(data), 2 * ELSEWHERE, 0, w)
-               != (int) sizeof(data) || settle(fake.server) != 0
-               || rings_window_open(r->window)) {
-        ret = 4;
-    } else {
-        dir_cache_invalidate(&fake.volume, AFP_ROOT_DID, "file", r->cnid);
-
-        if (ml_read(&fake.volume, got, sizeof(got), 0, r, &eof)
-                != (int) sizeof(got) || settle(fake.server) != 0
-                || asked_from(&fake, APPLE_LENGTH) != 0) {
-            ret = 5;
-        }
-    }
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(&fake.volume, w, r, NULL);
-    afp_fake_server_stop(&fake);
-    return ret;
-}
-
 /* Legs of the Apple server's "another writer" gate beside a reader */
 #define APPLE_GATED 0
 #define APPLE_SPELLINGS 1
 #define APPLE_OPENED_FIRST 2
-#define APPLE_EXCHANGED 3
 
 /*!
  * @brief A reader beside an Apple writer opens no window; an older one reads it
  *
- * @param[in] leg  APPLE_GATED, APPLE_SPELLINGS (two spellings), APPLE_EXCHANGED
- *                 (a reader of the moved writer's new name), APPLE_OPENED_FIRST
+ * @param[in] leg  APPLE_GATED, APPLE_SPELLINGS (two spellings),
+ *                 APPLE_OPENED_FIRST
  * @returns 0, or the number of the step that failed
  */
 static int utest_an_apple_reader_beside_a_writer(int leg)
@@ -6163,7 +5791,6 @@ static int utest_an_apple_reader_beside_a_writer(int leg)
     struct afp_fake_server fake;
     struct afp_file_info *w;
     struct afp_file_info *r;
-    struct stat st;
     char data[SHORT_WRITE];
     int eof;
     int ret = 0;
@@ -6172,31 +5799,13 @@ static int utest_an_apple_reader_beside_a_writer(int leg)
     reset_points();
 
     if (start_both(&fake, leg == APPLE_OPENED_FIRST ? NULL
-                   : leg == APPLE_SPELLINGS ? "/Data" : "/data",
-                   leg == APPLE_EXCHANGED ? "/other" : "/data", &w, &r) != 0) {
+                   : leg == APPLE_SPELLINGS ? "/Data" : "/data", "/data", &w,
+                   &r) != 0) {
         return 1;
     }
 
     fake.server->server_type = AFPC_SERVER_TYPE_MACINTOSH;
     fill(data, sizeof(data), BOTH_PLACE, 54);
-
-    /* The moved writer keeps no node ID here: it shares a file with the
-     * reader by its directory alone. */
-    if (leg == APPLE_EXCHANGED) {
-        ml_close(&fake.volume, r);
-        fork_record_put(r);
-        r = NULL;
-
-        if (ml_exchange(&fake.volume, "/data", "/b") != 0 || w->cnid != 0) {
-            ret = 7;
-        } else if (ml_open(&fake.volume, "/B", O_RDONLY, &r) != 0) {
-            r = NULL;
-            ret = 7;
-        } else if (ml_getattr(&fake.volume, "/B", &st) != 0) {
-            /* The record is the stamp, as an Apple open tells no length. */
-            ret = 7;
-        }
-    }
 
     if (ret != 0 || leg != APPLE_OPENED_FIRST) {
         if (ret == 0 && (ml_read(&fake.volume, got, sizeof(got), 0, r, &eof)
@@ -6598,7 +6207,8 @@ static int utest_a_held_run_takes_no_quantum_a_give_up_holds(void)
 }
 
 /*!
- * @brief A read-only fork's flush, libfuse 2's at each close, takes no turn
+ * @brief A read-only fork's flush, which a kernel that does not honour
+ *        FOPEN_NOFLUSH sends at each close, takes no turn
  *
  * @returns 0, or the number of the step that failed
  */
@@ -6673,7 +6283,7 @@ static int utest_a_call_counts_its_lookups_once(int leg)
     if (leg == COUNTED_BESIDE) {
         refuse_sends(fp);
 
-        if (ml_getattr(&fake.volume, "/s", &st) != 0
+        if (getattr_path(&fake.volume, "/s", &st) != 0
                 || ml_write(&fake.volume, data, sizeof(data), 0, 0, fp)
                 != (int) sizeof(data)) {
             ret = 2;
@@ -6686,7 +6296,7 @@ static int utest_a_call_counts_its_lookups_once(int leg)
     if (ret == 0 && (leg == COUNTED_FINDER
                      ? ml_getfinderinfo(&fake.volume, "/s", NULL, 0)
                      != -ENOATTR
-                     : ml_getattr(&fake.volume, "/s", &st) != 0)) {
+                     : getattr_path(&fake.volume, "/s", &st) != 0)) {
         ret = 3;
     }
 
@@ -6702,7 +6312,7 @@ static int utest_a_call_counts_its_lookups_once(int leg)
     } else if (ret == 0 && leg == COUNTED_STAT) {
         before = after;
 
-        if (ml_getattr(&fake.volume, "/s", &st) != 0) {
+        if (getattr_path(&fake.volume, "/s", &st) != 0) {
             ret = 5;
         }
 
@@ -7558,7 +7168,7 @@ static int utest_held_bytes_land_first(uint8_t what)
 
     /* The stat's record, which the drain's answer then forgets */
     if (what == afpGetFileDirParms
-            && ml_getattr(&fake.volume, "/file", &st) != 0) {
+            && getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 2;
     }
 
@@ -7589,7 +7199,7 @@ static int utest_held_bytes_land_first(uint8_t what)
                != 0) {
         ret = 3;
     } else if (ret == 0 && what == afpGetFileDirParms
-               && ml_getattr(&fake.volume, "/file", &st) != 0) {
+               && getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 3;
     } else if (ret == 0 && what == afpMoveAndRename) {
         /* The new name is free: the server knows no object at it. */
@@ -7597,8 +7207,6 @@ static int utest_held_bytes_land_first(uint8_t what)
         afp_fake_server_refuse(&fake, afpGetFileDirParms);
         (void) ml_rename(&fake.volume, "/file", "/g");
         afp_fake_server_refuse(&fake, 0);
-    } else if (ret == 0 && what == afpExchangeFiles) {
-        (void) ml_exchange(&fake.volume, "/file", "/g");
     }
 
     wrote = recorded(&fake, afpWriteExt, 0);
@@ -8654,7 +8262,7 @@ static int utest_a_stat_shows_held_bytes(const char *path, int other)
         dir_cache_remove(&fake.volume, AFP_ROOT_DID, "file");
         dir_cache_remove(&fake.volume, AFP_ROOT_DID, "FILE");
 
-        if (ml_getattr(&fake.volume, path, &st) != 0
+        if (getattr_path(&fake.volume, path, &st) != 0
                 || st.st_size != (off_t)(other ? 0 : sizeof(data))) {
             ret = 3;
         } else if (written_out(fake.server) != 0) {
@@ -8756,7 +8364,7 @@ static int utest_a_stat_shows_every_returned_write(void)
     while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
         uint64_t reached = __atomic_load_n(&w.reached, __ATOMIC_ACQUIRE);
 
-        if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+        if (getattr_path(&fake.volume, "/file", &st) != 0) {
             ret = ret ? ret : 3;
         } else if ((uint64_t) st.st_size < reached && ret == 0) {
             ret = 4;
@@ -8859,7 +8467,7 @@ static int utest_a_failed_write_leaves_none_of_its_bytes(void)
     } else if (ml_write(&fake.volume, data + 100, WRITE_QUANTUM, 100, 0, fp)
                != -EIO) {
         ret = 3;
-    } else if (ml_getattr(&fake.volume, "/file", &st) != 0
+    } else if (getattr_path(&fake.volume, "/file", &st) != 0
                || st.st_size != 100) {
         ret = 4;
     }
@@ -9079,7 +8687,7 @@ static int utest_finder_information_follows_a_fork_of_another_spelling(void)
     fill(data, sizeof(data), 0, 98);
 
     /* The kernel's lookup of the set's path gives the cache its node ID. */
-    if (ml_getattr(&fake.volume, "/FILE", &st) != 0) {
+    if (getattr_path(&fake.volume, "/FILE", &st) != 0) {
         ret = 2;
     }
 
@@ -9940,62 +9548,6 @@ static int utest_an_answered_fork_of_a_new_session_loses_nothing(void)
     return ret;
 }
 
-/*!
- * @brief An exchange asks a node ID the cache holds only under another spelling
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_exchange_asks_a_node_id_the_cache_lacks(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *fp;
-    struct afp_file_info *spelled = NULL;
-    struct afp_file_info *other = NULL;
-    struct stat st;
-    unsigned int theirs;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.file_params = 1;
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    reset_points();
-
-    if (start_writing(&fake, 4, &fp) != 0) {
-        return 1;
-    }
-
-    if (ml_open(&fake.volume, "/FILE", O_RDONLY, &spelled) != 0) {
-        spelled = NULL;
-        ret = 2;
-    } else if (ml_open(&fake.volume, "/b", O_RDONLY, &other) != 0) {
-        other = NULL;
-        ret = 3;
-    } else if (ml_getattr(&fake.volume, "/FILE", &st) != 0) {
-        ret = 4;
-    } else {
-        theirs = __atomic_load_n(&other->cnid, __ATOMIC_RELAXED);
-        dir_cache_remove(&fake.volume, AFP_ROOT_DID, "file");
-        dir_cache_remove(&fake.volume, AFP_ROOT_DID, "b");
-
-        if (ml_exchange(&fake.volume, "/file", "/b") != 0) {
-            ret = 5;
-        } else if (theirs == 0
-                   || __atomic_load_n(&spelled->cnid, __ATOMIC_RELAXED)
-                   != theirs) {
-            ret = 6;
-        }
-    }
-
-    close_forks(&fake.volume, spelled, other, NULL);
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    stop_writing(&fake, fp);
-    return ret;
-}
-
 /* How utest_a_stat_beside_another_reconnect()'s reconnect ends, and the
  * record its stat finds */
 #define BESIDE_CONNECTS 0   /* connected, the record held at the start */
@@ -10044,7 +9596,7 @@ static int utest_a_stat_beside_another_reconnect(int leg)
 
     if (leg == BESIDE_UNRECORDED) {
         dir_cache_remove(volume, AFP_ROOT_DID, "file");
-    } else if (ml_getattr(volume, "/file", &st) != 0) {
+    } else if (getattr_path(volume, "/file", &st) != 0) {
         ret = 2;
     }
 
@@ -10734,219 +10286,6 @@ static int utest_finder_information_without_a_node_id_drains_by_name(void)
 }
 
 /*!
- * @brief Two unnamed forks of a folder each show their own length
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_two_unnamed_forks_of_a_folder_show_their_own_lengths(void)
-{
-    static const uint64_t ends[2] = { 2 * SHORT_WRITE, SHORT_WRITE };
-    struct afp_fake_server fake;
-    struct afp_file_info *fp;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    struct afp_listing l;
-    struct ml_target t[2];
-    struct stat st;
-    char names[2][110];
-    char path[AFPC_MAX_NAME_BYTES + 1];
-    char data[2 * SHORT_WRITE];
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    memset(&l, 0, sizeof(l));
-    fake.file_params = 1;
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.listing_entries = 2;
-    fake.listing_page = 2;
-    fake.listing_lengths = 1;
-    reset_points();
-
-    if (start_writing(&fake, 4, &fp) != 0) {
-        return 1;
-    }
-
-    /* A server other than Netatalk leaves an exchange's forks no node ID. */
-    fake.server->server_type = AFPC_SERVER_TYPE_UNKNOWN;
-    fill(data, sizeof(data), 0, 120);
-
-    for (unsigned int i = 0; i < 2 && ret == 0; i++) {
-        names[i][0] = '/';
-        afp_fake_server_listed_name(names[i] + 1, i + 1, 6);
-
-        if (ml_open(&fake.volume, names[i], O_RDWR, &forks[i]) != 0) {
-            forks[i] = NULL;
-            ret = 2;
-        }
-    }
-
-    if (ret == 0 && ml_exchange(&fake.volume, names[0], names[1]) != 0) {
-        ret = 3;
-    }
-
-    pthread_mutex_lock(&points_lock);
-    refusing_all = 1;
-    pthread_mutex_unlock(&points_lock);
-
-    for (unsigned int i = 0; i < 2 && ret == 0; i++) {
-        if (ml_write(&fake.volume, data, ends[i], 0, 0, forks[i])
-                != (int) ends[i] || fork_names(&fake.volume, forks[i], &t[i])
-                != 0) {
-            ret = 4;
-        }
-    }
-
-    for (unsigned int i = 0; i < 2 && ret == 0; i++) {
-        path[0] = '/';
-        memcpy(path + 1, t[i].name, sizeof(path) - 1);
-
-        if (ml_getattr(&fake.volume, path, &st) != 0
-                || st.st_size != (off_t) ends[i]) {
-            ret = 5;
-        }
-    }
-
-    if (ret == 0 && (ml_readdir(&fake.volume, "/", &l) != 0
-                     || l.count != 2)) {
-        ret = 6;
-    }
-
-    for (uint32_t j = 0; ret == 0 && j < l.count; j++) {
-        const char *listed = afp_dirent_name(&l, &l.entries[j]);
-        unsigned int i = strcmp(listed, t[0].name) == 0 ? 0 : 1;
-
-        if (strcmp(listed, t[i].name) != 0 || l.entries[j].size != ends[i]) {
-            ret = 7;
-        }
-    }
-
-    afp_listing_free(&l);
-    pthread_mutex_lock(&points_lock);
-    refusing_all = 0;
-    pthread_mutex_unlock(&points_lock);
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(&fake.volume, forks[0], forks[1], NULL);
-    stop_writing(&fake, fp);
-    return ret;
-}
-
-/*!
- * @brief A drain by name over two forks sends nothing past the first's refusal
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_a_drain_by_name_sends_nothing_past_a_refusal(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *fp;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    struct case_call s;
-    struct ml_target t;
-    char names[2][110];
-    char path[AFPC_MAX_NAME_BYTES + 1];
-    char data[SHORT_WRITE];
-    unsigned int written = 0;
-    unsigned int sent;
-    int stating = 0;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.file_params = 1;
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.refusal = kFPDiskFull;
-    fake.hold_aside = 1;
-    reset_points();
-
-    if (start_writing(&fake, 4, &fp) != 0) {
-        return 1;
-    }
-
-    fake.server->server_type = AFPC_SERVER_TYPE_UNKNOWN;
-    fill(data, sizeof(data), 0, 122);
-
-    for (unsigned int i = 0; i < 2 && ret == 0; i++) {
-        names[i][0] = '/';
-        afp_fake_server_listed_name(names[i] + 1, i + 1, 6);
-
-        if (ml_open(&fake.volume, names[i], O_RDWR, &forks[i]) != 0) {
-            forks[i] = NULL;
-            ret = 2;
-        }
-    }
-
-    if (ret == 0 && ml_exchange(&fake.volume, names[0], names[1]) != 0) {
-        ret = 3;
-    }
-
-    hold_again(&fake, afpWriteExt);
-
-    /* The first takes the ring's first entry: bytes behind a write aside */
-    if (ret == 0 && (ml_write(&fake.volume, data, sizeof(data), 0, 0,
-                              forks[0]) != (int) sizeof(data)
-                     || afp_fake_server_wait_held(&fake) != 0
-                     || ml_write(&fake.volume, data, 10, ELSEWHERE, 0,
-                                 forks[0]) != 10)) {
-        ret = 4;
-    }
-
-    refuse_sends(forks[1]);
-
-    if (ret == 0 && ml_write(&fake.volume, data, 10, 0, 0, forks[1]) != 10) {
-        ret = 5;
-    }
-
-    refuse_sends(forks[0]);
-    written = afp_fake_server_count(&fake, afpWriteExt);
-    sent = points_count(&counts[AFPC_POINT_BEHIND_SEND]);
-    hold_at(AFPC_POINT_BEHIND_SEND, forks[0]);
-
-    if (ret == 0) {
-        fork_names(&fake.volume, forks[0], &t);
-        path[0] = '/';
-        memcpy(path + 1, t.name, sizeof(path) - 1);
-
-        if (start_call(&s, CASE_STAT, &fake.volume, NULL, path, NULL) != 0) {
-            ret = 6;
-        } else {
-            stating = 1;
-
-            if (await_arrival(AFPC_POINT_BEHIND_SEND, sent) != 0) {
-                ret = 7;
-            }
-
-            /* The write aside comes back refused once its run's send is. */
-            afp_fake_server_refuse(&fake, afpWriteExt);
-            afp_fake_server_release(&fake);
-        }
-    }
-
-    let_go();
-
-    if (stating && end_call(&s) != 0) {
-        ret = ret ? ret : 8;
-    } else if (ret == 0 && (afp_fake_server_count(&fake, afpWriteExt)
-                            != written || !forks[1]->behind
-                            || forks[1]->behind->len != 10)) {
-        ret = 9;
-    }
-
-    afp_fake_server_refuse(&fake, 0);
-    refuse_sends(NULL);
-
-    if (ret != 0) {
-        give_up_points();
-        afp_fake_server_release(&fake);
-    }
-
-    close_forks(&fake.volume, forks[0], forks[1], NULL);
-    stop_writing(&fake, fp);
-    return ret;
-}
-
-/*!
  * @brief A flush waiting for a place at the end lands on the next connection
  *
  * @returns 0, or the number of the step that failed
@@ -11249,117 +10588,6 @@ static int utest_a_close_after_a_write_lost_a_write_makes_one_attempt(void)
 }
 
 /*!
- * @brief An fsync whose drain a refusal stops answers EIO, its bytes kept held
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_a_drain_stopped_at_a_refusal_answers_eio(void)
-{
-    struct afp_fake_server fake;
-    struct afp_server *server;
-    struct afp_volume *volume;
-    struct afp_file_info *fp;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    struct case_call s;
-    char names[2][110];
-    char data[SHORT_WRITE];
-    unsigned int attempts = 0;
-    unsigned int sent;
-    int syncing = 0;
-    int ret = 0;
-    memset(&fake, 0, sizeof(fake));
-    fake.file_params = 1;
-    fake.params_cnid = 7;
-    fake.cnid_by_name = 1;
-    fake.hold_aside = 1;
-    reset_points();
-
-    if ((server = mount_writing(&fake, &volume, &fp)) == NULL) {
-        return 1;
-    }
-
-    /* A server other than Netatalk leaves an exchange's forks no node ID:
-     * each is the file of every fork of its folder. */
-    server->server_type = AFPC_SERVER_TYPE_UNKNOWN;
-    fill(data, sizeof(data), 0, 123);
-    hold_acts(1);
-
-    for (unsigned int i = 0; i < 2 && ret == 0; i++) {
-        names[i][0] = '/';
-        afp_fake_server_listed_name(names[i] + 1, i + 1, 6);
-
-        if (ml_open(volume, names[i], O_RDWR, &forks[i]) != 0) {
-            forks[i] = NULL;
-            ret = 2;
-        }
-    }
-
-    if (ret == 0 && ml_exchange(volume, names[0], names[1]) != 0) {
-        ret = 3;
-    }
-
-    hold_again(&fake, afpWriteExt);
-
-    /* The first takes the ring's first entry: bytes behind a write aside */
-    if (ret == 0 && (ml_write(volume, data, sizeof(data), 0, 0, forks[0])
-                     != (int) sizeof(data)
-                     || afp_fake_server_wait_held(&fake) != 0
-                     || ml_write(volume, data, 10, ELSEWHERE, 0, forks[0])
-                     != 10)) {
-        ret = 4;
-    }
-
-    refuse_sends(forks[1]);
-
-    if (ret == 0 && ml_write(volume, data, 10, 0, 0, forks[1]) != 10) {
-        ret = 5;
-    }
-
-    refuse_sends(forks[0]);
-    sent = points_count(&counts[AFPC_POINT_BEHIND_SEND]);
-    hold_at(AFPC_POINT_BEHIND_SEND, forks[0]);
-
-    if (ret == 0 && start_call(&s, CASE_FSYNC, volume, forks[1], NULL,
-                               NULL) != 0) {
-        ret = 6;
-    } else if (ret == 0) {
-        syncing = 1;
-
-        /* The write aside is lost at the drop while the run's send waits. */
-        if (await_arrival(AFPC_POINT_BEHIND_SEND, sent) != 0
-                || drop_live_session(&fake) != 0) {
-            ret = 7;
-        }
-
-        afp_fake_server_release(&fake);
-        attempts = points_count(&counts[AFPC_POINT_RECONNECT_ATTEMPT]);
-    }
-
-    let_go();
-
-    if (syncing && end_call(&s) != 0) {
-        ret = ret ? ret : 8;
-    } else if (ret == 0 && (s.result != -EIO || !forks[1]->behind
-                            || forks[1]->behind->len != 10)) {
-        ret = 9;
-    } else if (ret == 0 && points_count(&counts[AFPC_POINT_RECONNECT_ATTEMPT])
-               != attempts) {
-        ret = 10;
-    }
-
-    refuse_sends(NULL);
-    hold_acts(0);
-
-    if (ret != 0) {
-        give_up_points();
-    }
-
-    close_forks(volume, forks[0], forks[1], NULL);
-    unmount_writing(&fake, server, volume, fp);
-    return ret;
-}
-
-/*!
  * @brief A flush beside a new session waits for its lost write and answers EIO
  *
  * @returns 0, or the number of the step that failed
@@ -11510,8 +10738,8 @@ int main(int argc, char **argv)
              "made");
     TEST_int(utest_a_full_ring_gives_the_fork_no_entry(), 0,
              "with 128 write-behind entries taken, the next fork takes none");
-    TEST_int(utest_a_rename_and_an_exchange_rewrite_the_entry(), 0,
-             "a rename and an exchange rewrite a fork's write-behind entry");
+    TEST_int(utest_a_rename_rewrites_the_entry(), 0,
+             "a rename rewrites a fork's write-behind entry");
     TEST_int(utest_a_copys_reopen_races_no_reader(), 0,
              "a server copy's reopen races no reader of its destination");
     TEST_int(utest_a_made_sender_keeps_the_counts(), 0,
@@ -11580,6 +10808,11 @@ int main(int argc, char **argv)
              "write writes behind");
     TEST_int(utest_a_stat_shows_held_bytes_and_a_truncation(), 0,
              "a stat shows held bytes, and after a truncation the new length");
+    TEST_int(utest_a_lookup_shows_held_bytes(), 0,
+             "a lookup shows held bytes, as a stat does");
+    TEST_int(utest_an_open_files_getattr_beside_held_bytes_sends_nothing(), 0,
+             "an open file's getattr beside another file's held bytes "
+             "answers from the cache and sends no FPGetForkParms");
     TEST_int(utest_a_read_of_an_unwritten_file_takes_no_lock(), 0,
              "a read of a file nobody writes takes no write-behind lock");
     TEST_int(utest_a_second_writer_gates_the_first(), 0,
@@ -11654,21 +10887,6 @@ int main(int argc, char **argv)
              "a read's drain beside an entry taken again finds the writer");
     TEST_int(utest_a_drain_finds_an_entry_past_one_taken_again(1), 0,
              "a stat's drain beside an entry taken again finds the writer");
-    TEST_int(utest_an_exchange_carries_the_entry(CARRIED_READ), 0,
-             "an exchange carries held bytes to the other name's read");
-    TEST_int(utest_an_exchange_carries_the_entry(CARRIED_STAT), 0,
-             "an exchange carries held bytes to the other name's stat");
-    TEST_int(utest_an_exchange_carries_the_entry(CARRIED_UNNAMED), 0,
-             "an exchange that leaves the fork no node ID carries its bytes "
-             "to the other name's read");
-    TEST_int(utest_a_writer_under_another_spelling_gates_the_moved_fork(), 0,
-             "a writer under another spelling lands after a moved fork's held "
-             "bytes");
-    TEST_int(utest_an_unanswered_exchange_keeps_a_forks_name(), 0,
-             "an unanswered exchange under another spelling keeps the fork's "
-             "name: a listing raises its held end");
-    TEST_int(utest_a_done_exchange_gives_the_new_names_node_ids(), 0,
-             "a done exchange gives each moved fork its new name's node ID");
     TEST_int(utest_a_read_beside_an_answers_close_has_the_written_bytes(), 0,
              "a read beside an answer held before its close has the written "
              "bytes");
@@ -11687,9 +10905,6 @@ int main(int argc, char **argv)
     TEST_int(utest_a_stat_after_a_refused_cut_shows_the_cut(), 0,
              "a stat after a refused truncation that cut the fork shows the "
              "cut");
-    TEST_int(utest_an_unnamed_forks_answer_raises_no_other_window(), 0,
-             "an answer of a fork with no node ID raises no other file's "
-             "window");
     TEST_int(utest_an_apple_reader_beside_a_writer(APPLE_GATED), 0,
              "an Apple reader beside a writer of its file opens no window");
     TEST_int(utest_an_apple_reader_beside_a_writer(APPLE_SPELLINGS), 0,
@@ -11698,9 +10913,6 @@ int main(int argc, char **argv)
     TEST_int(utest_an_apple_reader_beside_a_writer(APPLE_OPENED_FIRST), 0,
              "an Apple reader whose window came first reads the written "
              "bytes");
-    TEST_int(utest_an_apple_reader_beside_a_writer(APPLE_EXCHANGED), 0,
-             "an Apple reader of a moved writer's new name under another "
-             "spelling opens no window");
     TEST_int(utest_an_apple_opener_beside_a_writers_open_reads_the_gate(), 0,
              "an Apple opener held beside a writer's open reads the gate set");
     TEST_int(utest_a_resource_forks_calls_take_no_turn(), 0,
@@ -11769,8 +10981,6 @@ int main(int argc, char **argv)
              "a stat whose record holds follows the bytes a fork holds");
     TEST_int(utest_held_bytes_land_first(afpMoveAndRename), 0,
              "a rename follows the bytes a fork holds");
-    TEST_int(utest_held_bytes_land_first(afpExchangeFiles), 0,
-             "an exchange follows the bytes a fork holds");
     TEST_int(utest_a_bursts_last_bytes_leave_with_no_call(200, 2, 10), 0,
              "the last bytes of a burst reach the server with no further "
              "call");
@@ -11872,9 +11082,6 @@ int main(int argc, char **argv)
     TEST_int(utest_an_answered_fork_of_a_new_session_loses_nothing(), 0,
              "a fork answered before a new session loses nothing at its close "
              "or the unmount");
-    TEST_int(utest_an_exchange_asks_a_node_id_the_cache_lacks(), 0,
-             "an exchange asks a node ID the cache holds only under another "
-             "spelling");
     TEST_int(utest_a_stat_beside_another_reconnect(BESIDE_CONNECTS), 0,
              "a stat beside another's reconnect that connects lands the bytes");
     TEST_int(utest_a_stat_beside_another_reconnect(BESIDE_FORGOTTEN), 0,
@@ -11906,17 +11113,11 @@ int main(int argc, char **argv)
              "refused the next takes back only what the run holds");
     TEST_int(utest_a_drain_sends_nothing_past_a_refusal(), 0,
              "a drain sends nothing past a refusal that a lost write follows");
-    TEST_int(utest_a_drain_by_name_sends_nothing_past_a_refusal(), 0,
-             "a stat's drain sends nothing past a refusal that a refused "
-             "write follows");
     TEST_int(utest_a_refusal_gives_no_reply_up(), 0,
              "a refused write leaves the later writes' replies to be read");
     TEST_int(utest_finder_information_without_a_node_id_drains_by_name(), 0,
              "a Finder information write with no node ID drains by its "
              "name alone");
-    TEST_int(utest_two_unnamed_forks_of_a_folder_show_their_own_lengths(), 0,
-             "two forks an exchange left with no node ID show their own "
-             "lengths");
     TEST_int(utest_a_flush_in_the_ends_gap_lands_on_the_next_connection(), 0,
              "a FLUSH waiting for a ring place through the end's gap lands "
              "on the next connection");
@@ -11926,9 +11127,6 @@ int main(int argc, char **argv)
     TEST_int(utest_a_close_after_a_write_lost_a_write_makes_one_attempt(), 0,
              "a close after a write lost a write past a failed reconnect "
              "makes its one attempt");
-    TEST_int(utest_a_drain_stopped_at_a_refusal_answers_eio(), 0,
-             "an fsync whose drain stops at another fork's refusal answers "
-             "EIO, its own bytes held");
     TEST_int(utest_a_flush_beside_a_new_session_answers_a_lost_write(), 0,
              "a FLUSH whose fork a new session forgets answers the write "
              "its connection's end lost");

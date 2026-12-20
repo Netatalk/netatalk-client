@@ -10,7 +10,7 @@ With the requirements below in place, the procedure is:
     sudo meson install -C build
 
 Netatalk Client builds on current versions of Linux, FreeBSD, NetBSD, OpenBSD, macOS, illumos, and Solaris.
-The FUSE client is not available on illumos and Solaris.
+The FUSE client needs libfuse 3.2 or later, or macFUSE, and is not available on illumos and Solaris.
 
 ## How to obtain Netatalk Client
 
@@ -71,12 +71,10 @@ Each library below adds a component, and a build without it drops that component
 | --------------------------- | ------------------------------------------------------------ | --------------------------------------- |
 | pthreads                    | all programs                                                 | the build fails                         |
 | libgcrypt 1.6.0 or later    | the DHX, DHX2, Randnum, and SRP encrypted login methods      | only guest and cleartext logins         |
-| libfuse 3.0+ or 2.9+        | the FUSE client: *afpfsd*, *mount_afpfs*, `afpc fs` commands | the FUSE client is not built            |
+| libfuse 3.2 or later        | the FUSE client: *afpfsd*, *mount_afpfs*, `afpc fs` commands | the FUSE client is not built            |
 | readline or libedit         | the *afpcmd* command line client                             | *afpcmd* is not built                   |
 | avahi-client or DNS-SD      | Zeroconf discovery: `afpc discover`, `afpcmd --browse`       | discovery reports "not supported"       |
 | libbsd                      | Linux with glibc older than 2.38                             | the build fails on those systems        |
-
-The build prefers FUSE 3 when both versions are present.
 
 ### Platform notes
 
@@ -86,13 +84,10 @@ Install commands and configure arguments by platform:
 
     apk add avahi-dev build-base fuse3-dev libedit-dev libgcrypt-dev meson ninja perl
 
-Install *fuse-dev* in place of *fuse3-dev* for FUSE 2.
-
 #### Debian and Ubuntu
 
     apt install gcc libavahi-client-dev libfuse3-dev libgcrypt-dev libreadline-dev meson ninja-build perl pkg-config
 
-Install *libfuse-dev* in place of *libfuse3-dev* for FUSE 2.
 Add *libbsd-dev* where the Libraries table requires libbsd, such as on Ubuntu 22.04.
 Ubuntu 22.04 also ships Meson 0.61, older than the build requires. Install a current Meson with pipx and put
 its directory, `~/.local/bin`, ahead of `/usr/bin` in your `PATH`:
@@ -109,18 +104,15 @@ install command below.
     dnf install avahi-devel fuse3-devel gcc libgcrypt-devel meson ninja-build perl-File-Temp perl-Test-Simple \
         perl-interpreter readline-devel
 
-Install *fuse-devel* in place of *fuse3-devel* for FUSE 2.
-
 #### FreeBSD
 
     pkg install avahi fusefs-libs3 libedit libgcrypt meson perl5 pkgconf
 
-Install *fusefs-libs* in place of *fusefs-libs3* for FUSE 2.
 Configure with `-Dpkg_config_path=/usr/local/libdata/pkgconfig`, the pkg-config directory of the ports tree.
 
 #### NetBSD
 
-    pkg_add fuse gcc13 libgcrypt meson perl pkg-config
+    pkg_add gcc13 libgcrypt meson perl pkg-config
 
 #### OpenBSD
 
@@ -154,7 +146,7 @@ directories in the environment and install into the same prefix:
     meson setup build --prefix=/opt/local -Dbuildtype=release
 
 The FUSE 3 include directory must come first, because the top-level `fuse.h` in `/opt/local/include`
-is a FUSE 2 compatibility header. Leave the `fuse3` directory out when building against FUSE 2.
+is a FUSE 2 compatibility header.
 
 The official macFUSE installer uses `/usr/local` on every Mac, and MacPorts' pkg-config searches only
 `/opt/local`. When the normal lookup finds no FUSE library, the build therefore asks pkg-config again with
@@ -206,7 +198,6 @@ Installing.
 | `prefix`                    | `/usr/local` | installation prefix                                                     |
 | `buildtype`                 | `debug`      | `release` builds with `-O3` and without debug symbols                   |
 | `enable-fuse`               | `true`       | build the FUSE client when a FUSE library exists                        |
-| `force-fuse-v2`             | `false`      | build against FUSE 2 even with FUSE 3 present                           |
 | `zeroconf`                  | `auto`       | `enabled` fails the configure step without a backend, `disabled` omits  |
 | `zeroconf-backend`          | `auto`       | `avahi` or `dnssd`, `auto` picks Avahi, or DNS-SD on macOS              |
 | `enable-docs`               | `true`       | install the manual pages and these guides                               |
