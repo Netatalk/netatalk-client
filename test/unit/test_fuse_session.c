@@ -39,6 +39,7 @@
 #include "lib/mapping.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
+#include "lib/rings.h"
 #include "lib/testpoint.h"
 #include "lib/xattr.h"
 #include "path_forms.h"
@@ -69,6 +70,7 @@
 #define OP_RMDIR 11
 #define OP_RENAME 12
 #define OP_OPEN 14
+#define OP_READ 15
 #define OP_STATFS 17
 #define OP_RELEASE 18
 #define OP_SETXATTR 21
@@ -87,6 +89,9 @@
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1 << 1)
 #endif
+
+/* The read cases' quantum, and the largest read answer the harness takes */
+#define READ_QUANTUM (64U * 1024U)
 
 /*! @brief A request's header, the kernel protocol's fuse_in_header */
 struct wire_in {
@@ -167,7 +172,7 @@ struct wire_open {
     uint32_t open_flags;
 };
 
-/*! @brief FUSE_READDIRPLUS's argument, fuse_read_in */
+/*! @brief FUSE_READ's and FUSE_READDIRPLUS's argument, fuse_read_in */
 struct wire_read {
     uint64_t fh;
     uint64_t offset;
@@ -209,7 +214,11 @@ struct session {
     int done;               /*!< whether afp_fuse_main() returned */
     int result;             /*!< afp_fuse_main()'s answer */
     uint64_t unique;        /*!< the last request's number */
+    uint32_t readahead;     /*!< FUSE_INIT's answer's max_readahead */
 };
+
+/* The read-ahead the test's FUSE_INIT offers, as the kernel's */
+static uint32_t init_offer = 128U * 1024U;
 
 /* The cache's clock, which a case moves past a record's life */
 static time_t case_now = 1000;
@@ -354,7 +363,8 @@ static int send_request(struct session *s, uint32_t opcode, uint64_t nodeid,
 static int read_answer(struct session *s, uint64_t unique, void *body,
                        size_t size)
 {
-    unsigned char frame[4096];
+    /* A read's answer and its header; the cases read from one thread */
+    static unsigned char frame[READ_QUANTUM + 4096];
     struct wire_out out;
     struct pollfd p = { .fd = s->kernel, .events = POLLIN };
     ssize_t got;
@@ -395,6 +405,7 @@ static int session_start(struct session *s, struct afp_volume *volume,
 {
     struct wire_init init;
     unsigned char body[64];
+    int room = 1 << 20;
     int pair[2];
     memset(s, 0, sizeof(*s));
     s->volume = volume;
@@ -410,6 +421,19 @@ static int session_start(struct session *s, struct afp_volume *volume,
         return -1;
     }
 
+    /* A read's answer and its header in one packet: FreeBSD's largest by
+     * default is 64 KiB (net.local.seqpacket.maxseqpacket). */
+    for (int i = 0; i < 2; i++) {
+        if (setsockopt(pair[i], SOL_SOCKET, SO_SNDBUF, &room, sizeof(room))
+                != 0
+                || setsockopt(pair[i], SOL_SOCKET, SO_RCVBUF, &room,
+                              sizeof(room)) != 0) {
+            close(pair[0]);
+            close(pair[1]);
+            return -1;
+        }
+    }
+
     s->kernel = pair[1];
     snprintf(s->mountpoint, sizeof(s->mountpoint), "/dev/fd/%d", pair[0]);
 
@@ -422,9 +446,16 @@ static int session_start(struct session *s, struct afp_volume *volume,
     memset(&init, 0, sizeof(init));
     init.major = 7;
     init.minor = 31;
-    init.max_readahead = 128U * 1024U;
-    return send_request(s, OP_INIT, 0, &init, sizeof(init)) == 0
-           && read_answer(s, s->unique, body, sizeof(body)) == 0 ? 0 : -1;
+    init.max_readahead = init_offer;
+
+    if (send_request(s, OP_INIT, 0, &init, sizeof(init)) != 0
+            || read_answer(s, s->unique, body, sizeof(body)) != 0) {
+        return -1;
+    }
+
+    /* fuse_init_out: major, minor, then max_readahead */
+    memcpy(&s->readahead, body + 8, sizeof(s->readahead));
+    return 0;
 }
 
 /*!
@@ -763,6 +794,319 @@ static int fake_start(struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Read a file's bytes through the session and compare them with the
+ *        fake server's
+ *
+ * @param[in,out] s       the session
+ * @param[in]     fh      the file's handle
+ * @param[in]     offset  where the read starts
+ * @param[in]     size    its bytes, at most READ_QUANTUM
+ * @returns 0, or -1 where the answer fails or a byte differs
+ */
+static int read_compared(struct session *s, uint64_t fh, uint64_t offset,
+                         uint32_t size)
+{
+    static unsigned char bytes[READ_QUANTUM];
+    struct wire_read in;
+    memset(&in, 0, sizeof(in));
+    in.fh = fh;
+    in.offset = offset;
+    in.size = size;
+
+    if (send_request(s, OP_READ, FILE_NODE, &in, sizeof(in)) != 0
+            || read_answer(s, s->unique, bytes, size) != 0) {
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        if (bytes[i] != afp_fake_server_byte(offset + i)) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Reads through a window are answered with the file's bytes, and one
+ *        held in its release keeps the mount's FUSE_DESTROY waiting
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_destroy_waits_for_a_read_in_its_release(void)
+{
+    struct afp_fake_server fake;
+    struct session s;
+    struct wire_open open_in;
+    struct wire_release release_in;
+    struct pollfd p;
+    unsigned char body[64];
+    void *handle = NULL;
+    unsigned int detached;
+    uint64_t fh;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.read_file = 1;
+    fake.read_pattern = 1;
+    fake.data_length = 2 * READ_QUANTUM;
+    /* The open's node ID and date, the stamp a window opens on */
+    fake.params_cnid = FILE_NODE;
+    fake.params_date = htonl(1000);
+    /* A file with contents, whose length the open answers */
+    fake.objects[0].data = 1;
+
+    if (fake_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->quantum = READ_QUANTUM;
+
+    /* A prefetch of the file's two quanta: a first read at 0 of any size
+     * opens the window. */
+    if (ml_start_deferred_sender(&fake.volume, 16, 0, 2) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    memset(&open_in, 0, sizeof(open_in));
+    open_in.flags = O_RDONLY;
+
+    if (session_start(&s, &fake.volume, 0) != 0) {
+        ret = 3;
+    } else if (send_request(&s, OP_OPEN, FILE_NODE, &open_in,
+                            sizeof(open_in)) != 0
+               || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+        ret = 4;
+    } else {
+        /* fuse_open_out: the handle first */
+        memcpy(&fh, body, sizeof(fh));
+        memset(&release_in, 0, sizeof(release_in));
+        release_in.fh = fh;
+        pthread_mutex_lock(&fake.volume.startup_mutex);
+        handle = fake.volume.priv;
+        pthread_mutex_unlock(&fake.volume.startup_mutex);
+        /* Only a read that closes its window reaches the detach. */
+        detached = point_count(AFPC_POINT_AHEAD_DETACH);
+        point_hold(AFPC_POINT_AHEAD_DETACH);
+
+        /* The second read spans both quanta; the third, of the file's last
+         * bytes, closes the window and is held in its release. */
+        if (read_compared(&s, fh, 0, READ_QUANTUM / 2) != 0) {
+            ret = 5;
+        } else if (rings_windows_taken(fake.server) != 1) {
+            ret = 6;
+        } else if (read_compared(&s, fh, READ_QUANTUM / 2, READ_QUANTUM) != 0) {
+            ret = 7;
+        } else if (read_compared(&s, fh, 3 * READ_QUANTUM / 2,
+                                 READ_QUANTUM / 2) != 0) {
+            ret = 8;
+        } else if (afp_fake_server_count(&fake, afpReadExt) != 2) {
+            /* The window's two places, and no read sent as asked */
+            ret = 9;
+        } else if (point_await(AFPC_POINT_AHEAD_DETACH, detached) != 0) {
+            ret = 10;
+        } else if (send_request(&s, OP_RELEASE, FILE_NODE, &release_in,
+                                sizeof(release_in)) != 0
+                   || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+            /* The program closes the file, its read still held */
+            ret = 11;
+        } else if (send_request(&s, OP_DESTROY, FILE_NODE, NULL, 0) != 0) {
+            ret = 12;
+        } else {
+            p.fd = s.kernel;
+            p.events = POLLIN;
+            p.revents = 0;
+
+            if (poll(&p, 1, 300) != 0) {
+                ret = 13;
+            }
+
+            /* FUSE_DESTROY clears the handle session_stop() reads, so the
+             * loop is stopped here, while the destroy waits. */
+            if (handle) {
+                afp_fuse_stop(handle);
+            }
+
+            point_hold(-1);
+
+            if (ret == 0
+                    && read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+                ret = 14;
+            }
+        }
+
+        point_hold(-1);
+    }
+
+    if (ret != 3 && session_end(&s) != 0 && ret == 0) {
+        ret = 15;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A read as asked at its file's end is answered with no error, and
+ *        one the server refuses with the refusal's error
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_at_the_end_or_refused(void)
+{
+    struct afp_fake_server fake;
+    struct session s;
+    struct wire_open open_in;
+    struct wire_read read_in;
+    struct wire_release release_in;
+    unsigned char body[64];
+    uint64_t fh;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.read_file = 1;
+    fake.read_pattern = 1;
+    fake.data_length = READ_QUANTUM;
+    fake.params_cnid = FILE_NODE;
+    fake.objects[0].data = 1;
+
+    /* The mount has no window, so both reads go as asked. */
+    if (fake_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->quantum = READ_QUANTUM;
+    memset(&open_in, 0, sizeof(open_in));
+    open_in.flags = O_RDONLY;
+
+    if (session_start(&s, &fake.volume, 0) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (send_request(&s, OP_OPEN, FILE_NODE, &open_in, sizeof(open_in)) != 0
+            || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+        ret = 3;
+    } else {
+        /* fuse_open_out: the handle first */
+        memcpy(&fh, body, sizeof(fh));
+        memset(&read_in, 0, sizeof(read_in));
+        read_in.fh = fh;
+        read_in.offset = READ_QUANTUM;
+        read_in.size = 4096;
+
+        if (send_request(&s, OP_READ, FILE_NODE, &read_in,
+                         sizeof(read_in)) != 0
+                || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+            ret = 4;
+        } else {
+            afp_fake_server_refuse(&fake, afpReadExt);
+            read_in.offset = 0;
+
+            if (send_request(&s, OP_READ, FILE_NODE, &read_in,
+                             sizeof(read_in)) != 0
+                    || read_answer(&s, s.unique, body, sizeof(body))
+                    != -EACCES) {
+                ret = 5;
+            }
+        }
+
+        memset(&release_in, 0, sizeof(release_in));
+        release_in.fh = fh;
+
+        if ((send_request(&s, OP_RELEASE, FILE_NODE, &release_in,
+                          sizeof(release_in)) != 0
+                || read_answer(&s, s.unique, body, sizeof(body)) != 0)
+                && ret == 0) {
+            ret = 6;
+        }
+    }
+
+    if (session_end(&s) != 0 && ret == 0) {
+        ret = 7;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
+ * @brief A read as asked that fails after some bytes is answered with its
+ *        error, not the bytes, which the kernel would take for the end
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_failing_after_bytes_answers_its_error(void)
+{
+    struct afp_fake_server fake;
+    struct session s;
+    struct wire_open open_in;
+    struct wire_read read_in;
+    struct wire_release release_in;
+    unsigned char body[64];
+    uint64_t fh;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.read_file = 1;
+    fake.read_pattern = 1;
+    fake.data_length = 4 * READ_QUANTUM;
+    fake.params_cnid = FILE_NODE;
+    fake.objects[0].data = 1;
+    /* The second FPReadExt answers nothing and the third is refused. */
+    fake.read_empty = 1;
+    fake.read_empty_skip = 1;
+    fake.refuse = afpReadExt;
+    fake.refuse_skip = 2;
+
+    if (fake_start(&fake) != 0) {
+        return 1;
+    }
+
+    fake.server->quantum = READ_QUANTUM;
+    memset(&open_in, 0, sizeof(open_in));
+    open_in.flags = O_RDONLY;
+
+    if (session_start(&s, &fake.volume, 0) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    if (send_request(&s, OP_OPEN, FILE_NODE, &open_in, sizeof(open_in)) != 0
+            || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+        ret = 3;
+    } else {
+        /* fuse_open_out: the handle first */
+        memcpy(&fh, body, sizeof(fh));
+        memset(&read_in, 0, sizeof(read_in));
+        read_in.fh = fh;
+        read_in.size = 2 * READ_QUANTUM;
+
+        if (send_request(&s, OP_READ, FILE_NODE, &read_in,
+                         sizeof(read_in)) != 0
+                || read_answer(&s, s.unique, body, sizeof(body))
+                != -EACCES) {
+            ret = 4;
+        }
+
+        memset(&release_in, 0, sizeof(release_in));
+        release_in.fh = fh;
+
+        if ((send_request(&s, OP_RELEASE, FILE_NODE, &release_in,
+                          sizeof(release_in)) != 0
+                || read_answer(&s, s.unique, body, sizeof(body)) != 0)
+                && ret == 0) {
+            ret = 5;
+        }
+    }
+
+    if (session_end(&s) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    afp_fake_server_stop(&fake);
+    return ret;
+}
+
+/*!
  * @brief Start a fake server of the table on a listener, whose session a
  *        reconnect finds again, and attach its volume as a guest's
  *
@@ -802,6 +1146,82 @@ static struct afp_server *listening_start(struct afp_fake_server *fake,
     }
 
     return server;
+}
+
+/*!
+ * @brief FreeBSD's read-ahead at FUSE_INIT with a window makes a cluster the
+ *        cap's whole blocks; with none, or elsewhere, the offer comes back
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_readahead_at_init(void)
+{
+    static const struct {
+        unsigned int quantum;
+        uint32_t freebsd;
+    } cases[] = {
+        { 4194304, 983040 }, { 1077248, 983040 }, { 1048576, 983040 },
+        { 528384, 462848 }, { 73728, 65536 }, { 32768, 65536 },
+    };
+    struct afp_fake_server fake;
+    struct session s;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (fake_start(&fake) != 0) {
+        return 1;
+    }
+
+    init_offer = 64U * 1024U;
+    fake.volume.readahead = 16;
+
+    for (size_t i = 0; ret == 0 && i < sizeof(cases) / sizeof(cases[0]);
+            i++) {
+#ifdef __FreeBSD__
+        uint32_t want = cases[i].freebsd;
+#else
+        uint32_t want = init_offer;
+#endif
+        fake.server->quantum = cases[i].quantum;
+
+        if (session_start(&s, &fake.volume, 0) != 0) {
+            ret = 2;
+        } else {
+            if (s.readahead != want) {
+                printf("# quantum %u: max_readahead %u, not %u\n",
+                       cases[i].quantum, s.readahead, want);
+                ret = 3;
+            }
+
+            if (session_end(&s) != 0 && ret == 0) {
+                ret = 4;
+            }
+        }
+    }
+
+    /* With no window the offer comes back on every platform. */
+    fake.volume.readahead = 0;
+    fake.server->quantum = 1077248;
+
+    if (ret == 0) {
+        if (session_start(&s, &fake.volume, 0) != 0) {
+            ret = 5;
+        } else {
+            if (s.readahead != init_offer) {
+                printf("# no window: max_readahead %u, not %u\n", s.readahead,
+                       init_offer);
+                ret = 6;
+            }
+
+            if (session_end(&s) != 0 && ret == 0) {
+                ret = 7;
+            }
+        }
+    }
+
+    init_offer = 128U * 1024U;
+    afp_fake_server_stop(&fake);
+    return ret;
 }
 
 /*!
@@ -1704,6 +2124,22 @@ int main(int argc, char **argv)
              "and so for a readlink, a symlink, a resource fork's read, write "
              "and removal by attribute name, and a release, each while its "
              "fork's FPCloseFork is out");
+    TEST_int(utest_readahead_at_init(), 0,
+             "on FreeBSD a mount with a window answers FUSE_INIT with a "
+             "read-ahead that makes a cluster the whole blocks within the "
+             "request cap, at least the offer; with no window, or "
+             "elsewhere, the offer comes back as it went");
+    TEST_int(utest_destroy_waits_for_a_read_in_its_release(), 0,
+             "reads through a window, one across a quantum's edge, are "
+             "answered with the file's bytes, and one held in its release "
+             "past its file's close keeps FUSE_DESTROY waiting until it "
+             "ends");
+    TEST_int(utest_a_read_at_the_end_or_refused(), 0,
+             "a read as asked at its file's end is answered with no error, "
+             "and one the server refuses with the refusal's error");
+    TEST_int(utest_a_read_failing_after_bytes_answers_its_error(), 0,
+             "a read as asked that fails after some bytes is answered with "
+             "its error, not a short reply");
 #endif
     return test_tap_finish();
 }

@@ -31,6 +31,8 @@
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
 #   AFP_VERSION_LABEL    lan, speed: AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
+#   AFP_READ_AHEAD_KB    lan, speed: the AFP mount's kernel read-ahead in KiB, set
+#                        as root after the mount (default: the kernel's)
 #   AFP_TEST_DELAY_MS    lan, speed: ms each packet waits on loopback, decimals
 #                        allowed (default none; needs the host's sch_netem)
 #   TEST_FLAGS           lan, speed: flags placed before the benchmark's own
@@ -126,6 +128,13 @@ mount_afp() {
         -f "${AFP_VERSION_LABEL:-3.4}" "127.0.0.1:$SHARE_NAME" "$AFP_MNT" >&2 \
         || fatal "AFP mount failed"
     mountpoint -q "$AFP_MNT" || fatal "$AFP_MNT is not a mount"
+
+    # Linux before 7.3 reads a FUSE file in its read-ahead, which only root raises.
+    if [ -n "${AFP_READ_AHEAD_KB:-}" ]; then
+        ra="/sys/class/bdi/$(mountpoint -d "$AFP_MNT")/read_ahead_kb"
+        echo "$AFP_READ_AHEAD_KB" > "$ra" || fatal "cannot write $ra"
+        echo "*** AFP mount's read-ahead: $(cat "$ra") KiB" >&2
+    fi
 }
 
 unmount_afp() {

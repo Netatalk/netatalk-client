@@ -53,6 +53,9 @@ env:
   AFP_SERVER_CPUS: "1"
   AFP_TEST_CPUS: "2"
   AFP_TEST_ITERATIONS: "20"
+  # The AFP mount's kernel read-ahead, which the entrypoint sets as root: Linux
+  # before 7.3 reads a FUSE file in 128 KiB, whatever the client asks.
+  AFP_READ_AHEAD_KB: "1024"
 
 jobs:
   build-perf-image:
@@ -241,10 +244,11 @@ jobs:
               "$@"
             echo "$out.png size: $(du -h "$out.png" | cut -f1)"
           }
-          # The afp.conf knobs describe the Netatalk server alone.
+          # The afp.conf knobs and the mount's read-ahead describe the AFP side alone.
           AFP_META="--meta afp=${{ env.AFP_VERSION_LABEL }} \
             --meta cnid=${{ env.AFP_CNID_LABEL }} \
             --meta quantum_kb=$(( ${{ env.AFP_SERVER_QUANTUM }} / 1024 )) \
+            --meta read_ahead_kb=${{ env.AFP_READ_AHEAD_KB }} \
             --meta dircache_mode=${{ env.AFP_DIRCACHE_MODE }} \
             --meta dircache_size=${{ env.AFP_DIRCACHESIZE }} \
             --meta dircache_validation_freq=${{ env.AFP_DIRCACHE_VALIDATION_FREQ }} \
@@ -415,10 +419,11 @@ jobs:
               "$@"
             echo "$out.png size: $(du -h "$out.png" | cut -f1)"
           }
-          # The afp.conf knobs describe the Netatalk server alone.
+          # The afp.conf knobs and the mount's read-ahead describe the AFP side alone.
           AFP_META="--meta afp=${{ env.AFP_VERSION_LABEL }} \
             --meta cnid=${{ env.AFP_CNID_LABEL }} \
             --meta quantum_kb=$(( ${{ env.AFP_SERVER_QUANTUM }} / 1024 )) \
+            --meta read_ahead_kb=${{ env.AFP_READ_AHEAD_KB }} \
             --meta dircache_mode=${{ env.AFP_DIRCACHE_MODE }} \
             --meta dircache_size=${{ env.AFP_DIRCACHESIZE }} \
             --meta dircache_validation_freq=${{ env.AFP_DIRCACHE_VALIDATION_FREQ }} \
@@ -571,6 +576,7 @@ jobs:
             --meta afp=${{ env.AFP_VERSION_LABEL }} \
             --meta cnid=${{ env.AFP_CNID_LABEL }} \
             --meta quantum_kb=$(( ${{ env.AFP_SERVER_QUANTUM }} / 1024 )) \
+            --meta read_ahead_kb=${{ env.AFP_READ_AHEAD_KB }} \
             --meta dircache_mode=${{ env.AFP_DIRCACHE_MODE }} \
             --meta dircache_size=${{ env.AFP_DIRCACHESIZE }} \
             --meta dircache_validation_freq=${{ env.AFP_DIRCACHE_VALIDATION_FREQ }} \

@@ -1595,6 +1595,11 @@ static int answer(struct afp_fake_server *fake, int fd,
                 count -= fake->read_short;
             }
 
+            if (fake->read_empty && nth == fake->read_empty_skip
+                    && result == kFPNoErr) {
+                count = 0;
+            }
+
             body = zeros;
             body_len = (uint32_t) count;
 

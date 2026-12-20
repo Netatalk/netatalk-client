@@ -199,6 +199,7 @@ sub build_info_lines {
     push @lines,
       "Recvfile: $meta->{recvfile}" . ($meta->{splice_kb} ? ", splice $meta->{splice_kb} KiB" : '')
       if $meta->{recvfile};
+    push @lines, "Read-ahead: $meta->{read_ahead_kb} KiB" if $meta->{read_ahead_kb};
     my @dc;
     push @dc, uc $meta->{dircache_mode}     if $meta->{dircache_mode};
     push @dc, "size $meta->{dircache_size}" if $meta->{dircache_size};

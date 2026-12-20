@@ -853,8 +853,8 @@ test(
     verbose: true,
 )
 
-# Its own ahead.c traps a copy from a place that holds no quantum. The
-# library's calls reach it on ELF; macOS binds them to the library's own.
+# Its own ahead.c takes the trap flags. The library's calls reach it on ELF;
+# macOS binds them to the library's own.
 read_ahead_test = executable(
     'test_read_ahead',
     sources: files(

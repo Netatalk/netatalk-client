@@ -1204,51 +1204,189 @@ int ml_readdir(struct afp_volume * volume,
 }
 
 /*!
- * @brief Read from an open fork
+ * @brief Read from an open fork and give its bytes to the caller's answer
+ *        where they lie
+ *
+ * A read through the window gets pieces of its quanta, pinned until the
+ * answer returns; the rest repeat into buf to the size, the end or no progress.
+ *
+ * @param[in]     volume  volume of the fork
+ * @param[out]    buf     the caller's buffer, of the request's size, for the
+ *                        bytes that are not the window's
+ * @param[in]     size    the request's bytes
+ * @param[in]     offset  byte offset to read from
+ * @param[in,out] fp      an open fork or pseudo-file from fork_record_new(),
+ *                        on which the caller holds a reference at the call
+ * @param[in]     answer  the caller's answer, called exactly once, which may
+ *                        close and release the fork
+ * @param[in]     arg     its argument
+ * @returns the answer's result
+ */
+int ml_read_answer(struct afp_volume *volume, char *buf, size_t size,
+                   off_t offset, struct afp_file_info *fp,
+                   ml_read_answer_fn answer, void *arg)
+{
+    struct ahead_take take;
+    struct iovec piece = { .iov_base = buf, .iov_len = 0 };
+    size_t got = 0;
+    int eof = 0;
+    int error = 0;
+    int ret;
+    fork_record_get(fp);
+
+    if (fp->resource) {
+        size_t n;
+
+        do {
+            n = 0;
+            ret = appledouble_read(volume, fp, buf + got, size - got,
+                                   offset + (off_t) got, &n, &eof);
+            got += n;
+        } while (ret == 1 && n > 0 && !eof && got < size);
+
+        if (ret == 1 && n == 0 && !eof && got < size) {
+            log_for_client(NULL, AFPFSD, LOG_WARNING,
+                           "Volume %s: a read of %s made no progress at "
+                           "offset %llu", volume->volume_name_printable,
+                           fp->basename,
+                           (unsigned long long)(offset + (off_t) got));
+        }
+
+        /* A fork the view does not show reads as asked. */
+        if (ret != 0) {
+            error = ret < 0 ? ret : 0;
+            goto answered;
+        }
+    } else if (behind_drain_read(volume, fp) != 0) {
+        error = -EIO;
+        goto answered;
+    } else if (fp->reads_ahead) {
+        ret = ahead_take(volume, size, offset, fp, &take);
+
+        if (ret == 0) {
+            ret = answer(arg, take.pieces, take.npieces, take.eof, 0);
+            ahead_release(&take);
+            fork_record_put(fp);
+            return ret;
+        }
+
+        if (ret != AHEAD_AS_ASKED) {
+            error = ret;
+            goto answered;
+        }
+    }
+
+    while (got < size) {
+        int n = ll_read(volume, buf + got, size - got, offset + (off_t) got,
+                        fp, &eof);
+
+        if (n < 0) {
+            if (fp->reads_ahead) {
+                ahead_failed(fp);
+            }
+
+            error = n;
+            break;
+        }
+
+        if (n == 0) {
+            if (!eof) {
+                log_for_client(NULL, AFPFSD, LOG_WARNING,
+                               "Volume %s: a read of %s made no progress at "
+                               "offset %llu", volume->volume_name_printable,
+                               fp->basename,
+                               (unsigned long long)(offset + (off_t) got));
+            }
+
+            break;
+        }
+
+        got += (size_t) n;
+
+        if (eof) {
+            break;
+        }
+    }
+
+answered:
+    piece.iov_len = got;
+    ret = answer(arg, got > 0 ? &piece : NULL, got > 0 ? 1 : 0, eof, error);
+    fork_record_put(fp);
+    return ret;
+}
+
+/*!
+ * @brief Copy a read's pieces into a buffer in order, where they are not
+ *        there already
+ *
+ * @param[out] buf     the buffer, of the pieces' bytes at least
+ * @param[in]  pieces  the read's bytes
+ * @param[in]  count   how many pieces
+ * @returns the bytes the pieces hold
+ */
+size_t ml_pieces_copy(char *buf, const struct iovec *pieces,
+                      unsigned int count)
+{
+    size_t at = 0;
+
+    for (unsigned int i = 0; i < count; i++) {
+        if (pieces[i].iov_base != buf + at) {
+            memcpy(buf + at, pieces[i].iov_base, pieces[i].iov_len);
+        }
+
+        at += pieces[i].iov_len;
+    }
+
+    return at;
+}
+
+/*! @brief ml_read()'s answer: the caller's buffer and its end mark */
+struct copy_answer {
+    char *buf;
+    int *eof;
+};
+
+/*!
+ * @brief Copy a read's pieces into the caller's buffer
+ *
+ * @param[in,out] arg     the struct copy_answer
+ * @param[in]     pieces  the read's bytes
+ * @param[in]     count   how many pieces
+ * @param[in]     eof     the read's end mark
+ * @param[in]     error   0, or the read's negative errno
+ * @returns the bytes read, or the errno where there are none
+ */
+static int copy_pieces(void *arg, const struct iovec *pieces,
+                       unsigned int count, int eof, int error)
+{
+    const struct copy_answer *c = arg;
+    size_t at = ml_pieces_copy(c->buf, pieces, count);
+    *c->eof = eof;
+    return at > 0 ? (int) at : error;
+}
+
+/*!
+ * @brief Read from an open fork into the caller's buffer
  *
  * @param[in]     volume  volume of the fork
  * @param[out]    buf     receives the bytes
- * @param[in]     size    capacity of buf
+ * @param[in]     size    capacity of buf, of which the read uses up to
+ *                        INT_MAX
  * @param[in]     offset  byte offset to read from
- * @param[in,out] fp      the open fork, or an AppleDouble pseudo-file
+ * @param[in,out] fp      an open fork or pseudo-file from fork_record_new(),
+ *                        on which the caller holds a reference at the call
  * @param[out]    eof     set to 1 when the read reaches the end of the fork
- * @returns bytes read, or a negative errno
+ * @returns bytes read, those before a failure among them, or a negative
+ *          errno where none were
  */
 int ml_read(struct afp_volume * volume,
             char *buf, size_t size, off_t offset,
             struct afp_file_info *fp, int *eof)
 {
-    int ret = 0;
-    size_t amount_copied = 0;
+    struct copy_answer c = { .buf = buf, .eof = eof };
     *eof = 0;
-
-    if (fp->resource) {
-        ret = appledouble_read(volume, fp, buf, size, offset, &amount_copied, eof);
-
-        if (ret < 0) {
-            return ret;
-        }
-
-        if (ret == 1) {
-            return amount_copied;
-        }
-    } else if (behind_drain_read(volume, fp) != 0) {
-        return -EIO;
-    } else if (fp->reads_ahead) {
-        ret = ahead_read(volume, buf, size, offset, fp, eof);
-
-        if (ret != AHEAD_AS_ASKED) {
-            return ret;
-        }
-    }
-
-    ret = ll_read(volume, buf, size, offset, fp, eof);
-
-    if (ret < 0 && fp->reads_ahead) {
-        ahead_failed(fp);
-    }
-
-    return ret;
+    return ml_read_answer(volume, buf, min(size, (size_t) INT_MAX), offset, fp,
+                          copy_pieces, &c);
 }
 
 

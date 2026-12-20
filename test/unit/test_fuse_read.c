@@ -30,7 +30,7 @@
 #include "lib/testpoint.h"
 #include "tap.h"
 
-/* macFUSE's read with -o iosize=4194304, past every mount's max_write */
+/* A read of 4 MiB, past every mount's max_write */
 #define READ_SIZE (4U * 1024U * 1024U)
 #define FILE_SIZE (READ_SIZE + 1000U)
 #define PAGE 4096U
@@ -52,10 +52,11 @@ static int fail_growth(enum afpc_point point, void *object)
 
 static char last_error[512];
 static char last_warning[512];
+static char last_info[512];
 
 /*!
- * @brief Keep the library's last error and warning and swallow its other
- *        lines, which would land in the TAP stream
+ * @brief Keep the library's last error, warning and INFO line and swallow
+ *        its other lines, which would land in the TAP stream
  *
  * @param[in] priv      unused
  * @param[in] logtype   unused
@@ -72,6 +73,8 @@ static void quiet_log(void *priv, enum logtypes logtype, int loglevel,
         snprintf(last_error, sizeof(last_error), "%s", message);
     } else if (loglevel == LOG_WARNING) {
         snprintf(last_warning, sizeof(last_warning), "%s", message);
+    } else if (loglevel == LOG_INFO) {
+        snprintf(last_info, sizeof(last_info), "%s", message);
     }
 }
 
@@ -98,9 +101,69 @@ static int bytes_match(const char *bytes, size_t n, uint64_t offset)
     return 1;
 }
 
+/*! @brief What a read's answer received */
+struct read_seen {
+    uint64_t at;            /*!< the read's first byte */
+    const char *first;      /*!< its first piece's bytes, or NULL */
+    unsigned int calls;
+    size_t got;
+    int error;
+    int matches;            /*!< whether every byte is the file's */
+};
+
 /*!
- * @brief A read past max_write fills a buffer on a page; a failed growth
- *        answers ENOMEM; a read from the end answers nothing, with no warning
+ * @brief A read's answer that notes its bytes, as the read member's reply
+ *        would send them
+ *
+ * @param[in,out] arg     the struct read_seen
+ * @param[in]     pieces  the read's bytes
+ * @param[in]     count   how many pieces
+ * @param[in]     eof     unused
+ * @param[in]     error   0, or the read's negative errno
+ * @returns error
+ */
+static int see_read(void *arg, const struct iovec *pieces,
+                    unsigned int count, int eof, int error)
+{
+    struct read_seen *s = arg;
+    uint64_t at = s->at;
+    (void) eof;
+    s->calls++;
+    s->first = count ? pieces[0].iov_base : NULL;
+    s->got = 0;
+    s->error = error;
+    s->matches = 1;
+
+    for (unsigned int i = 0; i < count; i++) {
+        s->matches &= bytes_match(pieces[i].iov_base, pieces[i].iov_len, at);
+        at += pieces[i].iov_len;
+        s->got += pieces[i].iov_len;
+    }
+
+    return error;
+}
+
+/*!
+ * @brief Read through the read member into a fresh struct read_seen
+ *
+ * @param[in]     volume  the fork's volume
+ * @param[in,out] fp      the fork
+ * @param[in]     size    the bytes asked
+ * @param[in]     offset  where they start
+ * @param[out]    s       receives what the answer saw
+ * @returns the read member's answer
+ */
+static int read_through(struct afp_volume *volume, struct afp_file_info *fp,
+                        size_t size, uint64_t offset, struct read_seen *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->at = offset;
+    return afp_fuse_read(volume, fp, size, (off_t) offset, see_read, s);
+}
+
+/*!
+ * @brief The read member's buffer grows to each request on a page, its
+ *        answer called once, with ENOMEM where the buffer cannot grow
  *
  * @returns 0, or the number of the step that failed
  */
@@ -108,8 +171,7 @@ static int utest_read_grows_to_the_request(void)
 {
     struct afp_fake_server fake;
     struct afp_file_info *fp = NULL;
-    char *bytes = NULL;
-    ssize_t got;
+    struct read_seen s;
     int ret = 0;
     memset(&fake, 0, sizeof(fake));
     fake.file_params = 1;
@@ -129,40 +191,39 @@ static int utest_read_grows_to_the_request(void)
         return 2;
     }
 
-    got = afp_fuse_read(&fake.volume, fp, READ_SIZE, 0, &bytes);
-
-    if (got != (ssize_t) READ_SIZE) {
-        printf("# a read of %u bytes answered %zd\n", READ_SIZE, got);
+    if (read_through(&fake.volume, fp, READ_SIZE, 0, &s) != 0
+            || s.calls != 1 || s.got != READ_SIZE) {
+        printf("# a read of %u bytes answered %zu\n", READ_SIZE, s.got);
         ret = 3;
-    } else if ((uintptr_t) bytes % PAGE != 0) {
+    } else if ((uintptr_t) s.first % PAGE != 0) {
         ret = 4;
-    } else if (!bytes_match(bytes, READ_SIZE, 0)) {
+    } else if (!s.matches) {
         ret = 5;
     }
 
     if (ret == 0) {
-        got = afp_fuse_read(&fake.volume, fp, READ_SIZE, READ_SIZE, &bytes);
-        ret = got == (ssize_t)(FILE_SIZE - READ_SIZE)
-              && bytes_match(bytes, (size_t) got, READ_SIZE) ? 0 : 6;
+        ret = read_through(&fake.volume, fp, READ_SIZE, READ_SIZE, &s) == 0
+              && s.calls == 1 && s.got == FILE_SIZE - READ_SIZE && s.matches
+              ? 0 : 6;
     }
 
     if (ret == 0) {
         grow_fails = 1;
-        got = afp_fuse_read(&fake.volume, fp, 2U * READ_SIZE, 0, &bytes);
+        ret = read_through(&fake.volume, fp, 2U * READ_SIZE, 0, &s) == -ENOMEM
+              && s.calls == 1 && s.got == 0 ? 0 : 7;
         grow_fails = 0;
-        ret = got == -ENOMEM ? 0 : 7;
     }
 
     if (ret == 0) {
-        got = afp_fuse_read(&fake.volume, fp, READ_SIZE, 0, &bytes);
-        ret = got == (ssize_t) READ_SIZE && bytes_match(bytes, READ_SIZE, 0)
-              ? 0 : 8;
+        ret = read_through(&fake.volume, fp, READ_SIZE, 0, &s) == 0
+              && s.calls == 1 && s.got == READ_SIZE && s.matches ? 0 : 8;
     }
 
     if (ret == 0) {
         last_warning[0] = '\0';
-        got = afp_fuse_read(&fake.volume, fp, READ_SIZE, FILE_SIZE, &bytes);
-        ret = got == 0 && last_warning[0] == '\0' ? 0 : 9;
+        ret = read_through(&fake.volume, fp, READ_SIZE, FILE_SIZE, &s) == 0
+              && s.calls == 1 && s.got == 0 && last_warning[0] == '\0'
+              ? 0 : 9;
     }
 
     ml_close(&fake.volume, fp);
@@ -200,6 +261,65 @@ static int utest_max_threads_fails_the_mount(void)
 }
 
 /*!
+ * @brief macOS's iosize= is the request unit with a window, and a user's
+ *        larger one is taken down to it on any mount
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_iosize_follows_the_request_unit(void)
+{
+    static const struct {
+        unsigned int quantum;
+        unsigned int readahead;
+        unsigned int asked;
+        unsigned int want;
+        int logged;
+    } cases[] = {
+        { 4194304, 16, 0, 1048576, 0 },
+        { 1077248, 16, 0, 1048576, 0 },
+        { 1048576, 16, 0, 1048576, 0 },
+        { 528384, 16, 0, 524288, 0 },
+        { 4194304, 16, 4194304, 1048576, 1 },
+        { 1048576, 16, 4194304, 1048576, 1 },
+        { 528384, 16, 4194304, 524288, 1 },
+        { 1048576, 16, 1048576, 1048576, 0 },
+        { 1077248, 16, 262144, 262144, 0 },
+        /* With no window a larger iosize= is taken down too, none added */
+        { 1077248, 0, 4194304, 1048576, 1 },
+        { 1077248, 0, 65536, 65536, 0 },
+        { 1077248, 0, 0, 0, 0 },
+    };
+    struct afp_server server;
+    struct afp_volume volume;
+    memset(&server, 0, sizeof(server));
+    memset(&volume, 0, sizeof(volume));
+    volume.server = &server;
+    snprintf(volume.volume_name_printable,
+             sizeof(volume.volume_name_printable), "share");
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned int got;
+        server.quantum = cases[i].quantum;
+        volume.readahead = cases[i].readahead;
+        last_info[0] = '\0';
+        got = afp_fuse_iosize(&volume, cases[i].asked);
+
+        if (got != cases[i].want) {
+            printf("# case %zu gave %u\n", i, got);
+            return (int) i + 1;
+        }
+
+        if ((last_info[0] != '\0') != cases[i].logged) {
+            printf("# case %zu logged \"%s\"\n", i, last_info);
+            return (int) i + 21;
+        }
+    }
+
+    volume.readahead = 0;
+    return 0;
+}
+
+/*!
  * @brief Run the read member's cases as TAP
  *
  * @param[in] argc  argument count
@@ -221,5 +341,10 @@ int main(int argc, char **argv)
     TEST_int(utest_max_threads_fails_the_mount(), 0,
              "a mount with max_threads= fails at its arguments, the error "
              "naming the option");
+    TEST_int(utest_iosize_follows_the_request_unit(), 0,
+             "macOS's iosize= is the request unit on a mount with a "
+             "window, a user's larger one taken down to it with a line at "
+             "INFO on any mount, a smaller one kept, and no window adds "
+             "none");
     return test_tap_finish();
 }

@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include <utime.h>
 
 #include "afp_fake_server.h"
@@ -914,17 +915,160 @@ static int read_check(struct afp_fake_server *fake, struct afp_file_info *fp,
     return read_bytes(&fake->volume, fp, offset, size, eof);
 }
 
+/*!
+ * @brief The readers' references a window's places hold
+ *
+ * @param[in] w  the window
+ * @returns their sum
+ */
+static unsigned int readers_left(const struct afp_window *w)
+{
+    unsigned int sum = 0;
+
+    for (unsigned int i = 0; i < w->readahead; i++) {
+        sum += w->places[i].readers;
+    }
+
+    return sum;
+}
+
+/*! @brief What a read's answer received, and what it answers */
+struct answered {
+    const char *buf;        /*!< the caller's buffer */
+    size_t size;            /*!< its bytes */
+    uint64_t at;            /*!< the read's first byte */
+    int result;             /*!< what the answer returns */
+    unsigned int calls;
+    unsigned int count;     /*!< the pieces of the last call */
+    int eof;
+    int error;
+    size_t bytes;
+    int in_buffer;          /*!< whether a piece lies in the caller's buffer */
+    int wrong;              /*!< whether a byte differs from the file's */
+    /*! the read's window, whose pins, references and quanta the answer
+     * reads, or NULL */
+    struct afp_window *window;
+    unsigned int pinned;    /*!< its places' readers during the answer */
+    unsigned int refs;      /*!< its references during the answer */
+    int outside;            /*!< whether a piece lies outside its quanta */
+};
+
+/*!
+ * @brief Whether a piece lies within the bytes one of a window's places
+ *        received
+ *
+ * @param[in] w    the window, under its lock
+ * @param[in] p    the piece's first byte
+ * @param[in] len  its bytes
+ * @returns 1 where it does
+ */
+static int within_a_place(const struct afp_window *w, const char *p,
+                          size_t len)
+{
+    for (unsigned int k = 0; k < w->readahead; k++) {
+        const struct afp_rx_buffer *rx = &w->places[k].rx;
+
+        if (rx->data && p >= rx->data && p + len <= rx->data + rx->size) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief A read's answer that notes its pieces and checks their bytes, and
+ *        where it has the window, its pins, references and quanta
+ *
+ * @param[in,out] arg     the struct answered
+ * @param[in]     pieces  the read's bytes
+ * @param[in]     count   how many pieces
+ * @param[in]     eof     the read's end mark
+ * @param[in]     error   0, or the read's negative errno
+ * @returns the case's result
+ */
+static int note_answer(void *arg, const struct iovec *pieces,
+                       unsigned int count, int eof, int error)
+{
+    struct answered *a = arg;
+    uint64_t at = a->at;
+    a->calls++;
+    a->count = count;
+    a->eof = eof;
+    a->error = error;
+
+    if (a->window) {
+        pthread_mutex_lock(&a->window->lock);
+        a->pinned = readers_left(a->window);
+        a->refs = a->window->refs;
+    }
+
+    for (unsigned int i = 0; i < count; i++) {
+        /* illumos's iov_base is caddr_t, a char pointer */
+        const unsigned char *p = (const unsigned char *) pieces[i].iov_base;
+
+        if ((const char *) p >= a->buf && (const char *) p < a->buf + a->size) {
+            a->in_buffer = 1;
+        }
+
+        if (a->window && !within_a_place(a->window, (const char *) p,
+                                         pieces[i].iov_len)) {
+            a->outside = 1;
+        }
+
+        for (size_t j = 0; j < pieces[i].iov_len; j++) {
+            a->wrong |= p[j] != afp_fake_server_byte(at + j);
+        }
+
+        at += pieces[i].iov_len;
+        a->bytes += pieces[i].iov_len;
+    }
+
+    if (a->window) {
+        pthread_mutex_unlock(&a->window->lock);
+    }
+
+    return a->result;
+}
+
 /*! @brief A read on a thread of its own */
 struct reading {
     struct afp_volume *volume;
     struct afp_file_info *fp;
     uint64_t at;
     size_t size;
+    /*! where set, the read goes through ml_read_answer(), noted here */
+    struct answered *answered;
     int eof;
     int result;     /*!< read_check()'s answer, under the points' lock */
     int done;       /*!< whether it has answered, under the points' lock */
     pthread_t thread;
 };
+
+/*!
+ * @brief A read through ml_read_answer() into a buffer of its own, its
+ *        answer noted
+ *
+ * @param[in,out] r  the read
+ * @returns ml_read_answer()'s answer, or -ENOMEM
+ */
+static int answer_apart(struct reading *r)
+{
+    char *buf = malloc(r->size);
+    int result;
+
+    if (!buf) {
+        return -ENOMEM;
+    }
+
+    r->answered->buf = buf;
+    r->answered->size = r->size;
+    r->answered->at = r->at;
+    result = ml_read_answer(r->volume, buf, r->size, (off_t) r->at, r->fp,
+                            note_answer, r->answered);
+    free(buf);
+    return result;
+}
 
 /*!
  * @brief Run a struct reading's read, then tell the case it has answered
@@ -936,7 +1080,8 @@ static void *read_apart(void *arg)
 {
     struct reading *r = arg;
     int eof = 0;
-    int result = read_bytes(r->volume, r->fp, r->at, r->size, &eof);
+    int result = r->answered ? answer_apart(r)
+                 : read_bytes(r->volume, r->fp, r->at, r->size, &eof);
     pthread_mutex_lock(&points_lock);
     r->eof = eof;
     r->result = result;
@@ -947,27 +1092,52 @@ static void *read_apart(void *arg)
 }
 
 /*!
- * @brief Start a fork's read on a thread of its own
+ * @brief Start a fork's read on a thread of its own, through
+ *        ml_read_answer() where it is to note the answer
+ *
+ * @param[out]    r         the read
+ * @param[in]     volume    the fork's volume
+ * @param[in,out] fp        the fork
+ * @param[in]     offset    where the read starts
+ * @param[in]     size      its bytes
+ * @param[out]    answered  receives what its answer received, zeroed first,
+ *                          or NULL for a read through ml_read()
+ * @returns 0, or -1 where the thread is not made
+ */
+static int start_answer_on(struct reading *r, struct afp_volume *volume,
+                           struct afp_file_info *fp, uint64_t offset,
+                           size_t size, struct answered *answered)
+{
+    if (answered) {
+        memset(answered, 0, sizeof(*answered));
+    }
+
+    r->volume = volume;
+    r->fp = fp;
+    r->at = offset;
+    r->size = size;
+    r->answered = answered;
+    r->eof = 0;
+    r->result = 0;
+    r->done = 0;
+    return pthread_create(&r->thread, NULL, read_apart, r) == 0 ? 0 : -1;
+}
+
+/*!
+ * @brief Start a fork's read through ml_read() on a thread of its own
  *
  * @param[out]    r       the read
  * @param[in]     volume  the fork's volume
  * @param[in,out] fp      the fork
  * @param[in]     offset  where the read starts
  * @param[in]     size    its bytes
- * @returns 0, or -1 where the thread is not made
+ * @returns start_answer_on()'s answer
  */
 static int start_read_on(struct reading *r, struct afp_volume *volume,
                          struct afp_file_info *fp, uint64_t offset,
                          size_t size)
 {
-    r->volume = volume;
-    r->fp = fp;
-    r->at = offset;
-    r->size = size;
-    r->eof = 0;
-    r->result = 0;
-    r->done = 0;
-    return pthread_create(&r->thread, NULL, read_apart, r) == 0 ? 0 : -1;
+    return start_answer_on(r, volume, fp, offset, size, NULL);
 }
 
 /*!
@@ -989,10 +1159,13 @@ static int start_read(struct reading *r, struct afp_fake_server *fake,
 /*!
  * @brief Wait for a read on its own thread, or for a count to reach a value
  *
+ * A read that does neither within the dead wait stops the program at once:
+ * its thread still holds the case's stack, which no case may leave under it.
+ *
  * @param[in,out] r        the read, joined once it has answered
  * @param[in]     counter  a count written under the points' lock, or NULL
  * @param[in]     count    the value of counter that ends the wait
- * @returns the read's answer, or INT_MIN where it has not answered
+ * @returns the read's answer, or INT_MIN where the count came first
  */
 static int end_read(struct reading *r, const unsigned int *counter,
                     unsigned int count)
@@ -1000,6 +1173,7 @@ static int end_read(struct reading *r, const unsigned int *counter,
     struct timespec dead;
     int waited = 0;
     int done;
+    int counted;
     clock_gettime(CLOCK_REALTIME, &dead);
     dead.tv_sec += AFP_FAKE_SERVER_DEAD_WAIT;
     pthread_mutex_lock(&points_lock);
@@ -1009,7 +1183,20 @@ static int end_read(struct reading *r, const unsigned int *counter,
     }
 
     done = r->done;
+    counted = counter && *counter >= count;
     pthread_mutex_unlock(&points_lock);
+
+    if (!done && !counted) {
+        if (test_output_tap) {
+            printf("Bail out! a read's thread did not answer in %d s\n",
+                   AFP_FAKE_SERVER_DEAD_WAIT);
+        } else {
+            fprintf(stderr, "a read's thread did not answer in %d s\n",
+                    AFP_FAKE_SERVER_DEAD_WAIT);
+        }
+
+        _exit(EXIT_FAILURE);
+    }
 
     if (!done) {
         return INT_MIN;
@@ -1189,6 +1376,702 @@ static int utest_a_read_of_64_kib_opens_a_window(void)
         ret = 6;
     }
 
+    return ret;
+}
+
+/*!
+ * @brief A read through a window is answered with pieces of its quanta where
+ *        they lie, one a place it spans, its places pinned to the release
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_answer_has_the_windows_pieces(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(8 * QUANTUM);
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+
+    if (!buf) {
+        return 1;
+    }
+
+    /* From the middle of the window's second place across eight quanta:
+     * nine places. */
+    a.buf = buf;
+    a.size = 8 * QUANTUM;
+    a.at = QUANTUM + QUANTUM / 2;
+
+    if (start_reading(&fake, 16, 1, 32 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !(a.window = fp->window)) {
+        ret = 3;
+    } else if (ml_read_answer(&fake.volume, buf, 8 * QUANTUM, (off_t) a.at,
+                              fp, note_answer, &a) != 0) {
+        ret = 4;
+    } else if (a.calls != 1 || a.count != 9 || a.bytes != 8 * QUANTUM
+               || a.in_buffer || a.outside || a.wrong || a.error != 0
+               || a.eof) {
+        printf("# calls %u, pieces %u, bytes %zu, in buffer %d, outside %d, "
+               "wrong %d\n", a.calls, a.count, a.bytes, a.in_buffer,
+               a.outside, a.wrong);
+        ret = 5;
+    } else if (a.pinned != 9 || a.refs != 2) {
+        /* Its nine places pinned, and the fork's reference and its own held,
+         * while the answer runs */
+        printf("# during the answer: %u pinned, %u references\n", a.pinned,
+               a.refs);
+        ret = 6;
+    } else if (!fp->window || readers_left(fp->window) != 0) {
+        ret = 7;
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 8;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A read at a file's end through its window is answered once with the
+ *        end, no piece and no request of its own
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_at_the_end_answers_the_end(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    const struct afp_window *w = NULL;
+    struct answered a;
+    char buf[4096];
+    uint64_t upto;
+    uint64_t most;
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = sizeof(buf);
+    a.at = 4 * QUANTUM;
+
+    if (start_reading(&fake, 16, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 1;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !(w = fp->window)) {
+        ret = 2;
+    } else if (ml_read_answer(&fake.volume, buf, sizeof(buf),
+                              (off_t) a.at, fp, note_answer, &a) != 0) {
+        ret = 3;
+    } else if (a.calls != 1 || a.count != 0 || !a.eof || a.error != 0) {
+        printf("# calls %u, pieces %u, eof %d, error %d\n", a.calls, a.count,
+               a.eof, a.error);
+        ret = 4;
+    } else if (asked_at(&fake, 4 * QUANTUM) != 1
+               || read_asks(&fake, &upto, &most) == 0
+               || upto != 4 * QUANTUM + 1) {
+        /* The window's own ask of the byte past the end, none of the read's */
+        ret = 5;
+    } else if (readers_left(w) != 0) {
+        ret = 6;
+    } else if (settle(&fake) != 0) {
+        /* The window's asks ahead end before the close gives it back. */
+        ret = 7;
+    } else {
+        ml_close(&fake.volume, fp);
+        fork_record_put(fp);
+        fp = NULL;
+
+        if (rings_windows_taken(fake.server) != 0) {
+            ret = 8;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 9;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A read into the empty place past a file's last quantum is answered
+ *        with the bytes before it and the end, both places then unpinned
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_empty_last_place_is_unpinned(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    const struct afp_window *w = NULL;
+    struct answered a;
+    char *buf = malloc(2 * QUANTUM);
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+
+    if (!buf) {
+        return 1;
+    }
+
+    /* The file's last quantum, and the place past it that holds the byte
+     * past the stamp */
+    a.buf = buf;
+    a.size = 2 * QUANTUM;
+    a.at = 3 * QUANTUM;
+
+    if (start_reading(&fake, 16, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !(w = fp->window)) {
+        ret = 3;
+    } else if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM, (off_t) a.at,
+                              fp, note_answer, &a) != 0) {
+        ret = 4;
+    } else if (a.calls != 1 || a.count != 1 || a.bytes != QUANTUM || !a.eof
+               || a.in_buffer || a.wrong || a.error != 0) {
+        printf("# calls %u, pieces %u, bytes %zu, eof %d, in buffer %d\n",
+               a.calls, a.count, a.bytes, a.eof, a.in_buffer);
+        ret = 5;
+    } else if (readers_left(w) != 0) {
+        ret = 6;
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 7;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A read in a row of a file's last bytes closes its window, which the
+ *        read's release detaches from the open fork, its entry given back
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_window_its_read_closes_is_detached(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    const struct afp_window *window;
+    struct answered a;
+    char *buf = malloc(QUANTUM);
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+
+    if (!buf) {
+        return 1;
+    }
+
+    a.buf = buf;
+    a.size = QUANTUM;
+    a.at = 3 * QUANTUM;
+
+    if (start_reading(&fake, 16, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !fp->window
+               || read_check(&fake, fp, QUANTUM, 2 * QUANTUM, &eof)
+               != (int)(2 * QUANTUM)) {
+        ret = 3;
+    } else if (ml_read_answer(&fake.volume, buf, QUANTUM, (off_t) a.at, fp,
+                              note_answer, &a) != 0
+               || a.calls != 1 || a.bytes != QUANTUM || a.in_buffer
+               || a.wrong) {
+        ret = 4;
+    } else {
+        pthread_mutex_lock(&fp->ahead_lock);
+        window = fp->window;
+        pthread_mutex_unlock(&fp->ahead_lock);
+
+        if (window) {
+            ret = 5;
+        } else if (rings_windows_taken(fake.server) != 0) {
+            ret = 6;
+        } else {
+            ml_close(&fake.volume, fp);
+            fork_record_put(fp);
+            fp = NULL;
+
+            if (rings_windows_taken(fake.server) != 0) {
+                ret = 7;
+            }
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 8;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A failed answer is returned, the read's places unpinned and its
+ *        window given back at the fork's close
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_failed_answer_releases_its_places(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(2 * QUANTUM);
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+
+    if (!buf) {
+        return 1;
+    }
+
+    a.buf = buf;
+    a.size = 2 * QUANTUM;
+    a.at = QUANTUM;
+    a.result = -ENOENT;
+
+    if (start_reading(&fake, 16, 1, 8 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !fp->window) {
+        ret = 3;
+    } else if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM, (off_t) a.at,
+                              fp, note_answer, &a) != -ENOENT
+               || a.calls != 1 || a.count != 2) {
+        ret = 4;
+    } else if (!fp->window || readers_left(fp->window) != 0) {
+        ret = 5;
+    } else if (settle(&fake) != 0) {
+        /* The asks the release queued end before the close gives it back. */
+        ret = 6;
+    } else {
+        ml_close(&fake.volume, fp);
+        fork_record_put(fp);
+        fp = NULL;
+
+        if (rings_windows_taken(fake.server) != 0) {
+            ret = 7;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 8;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A read as asked goes on past an empty reply short of the end where
+ *        it has made progress, and stops where it has made none
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_as_asked_goes_on_past_an_empty_reply(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(2 * QUANTUM);
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = 2 * QUANTUM;
+
+    /* No window: the second FPReadExt answers nothing, the third the rest. */
+    if (start_reading(&fake, 0, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else {
+        fake.read_empty = 1;
+        fake.read_empty_skip = 1;
+
+        if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM, 0, fp,
+                           note_answer, &a) != 0
+                || a.calls != 1 || a.count != 1 || a.bytes != 2 * QUANTUM
+                || !a.in_buffer || a.wrong || a.eof || a.error != 0) {
+            printf("# calls %u, pieces %u, bytes %zu\n", a.calls, a.count,
+                   a.bytes);
+            ret = 3;
+        } else {
+            /* The first reply of a read empty: no progress, no bytes. */
+            memset(&a, 0, sizeof(a));
+            a.buf = buf;
+            a.size = 2 * QUANTUM;
+            a.at = 2 * QUANTUM;
+            fake.read_empty_skip = (uint8_t) fake.reads_seen;
+
+            if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM,
+                               (off_t)(2 * QUANTUM), fp, note_answer, &a) != 0
+                    || a.calls != 1 || a.count != 0 || a.eof
+                    || a.error != 0) {
+                ret = 4;
+            }
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 5;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A read as asked that fails after some of its bytes is answered
+ *        with those bytes and the error
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_failing_after_some_bytes_answers_the_error(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(2 * QUANTUM);
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = 2 * QUANTUM;
+
+    /* No window: the second FPReadExt answers nothing, which ends the first
+     * call with its bytes, and the third is refused. */
+    if (start_reading(&fake, 0, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else {
+        fake.read_empty = 1;
+        fake.read_empty_skip = 1;
+        fake.refuse = afpReadExt;
+        fake.refuse_skip = 2;
+
+        if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM, 0, fp,
+                           note_answer, &a) != 0
+                || a.calls != 1 || a.count != 1 || a.bytes != QUANTUM
+                || !a.in_buffer || a.wrong || a.error != -EACCES) {
+            printf("# calls %u, pieces %u, bytes %zu, error %d\n", a.calls,
+                   a.count, a.bytes, a.error);
+            ret = 3;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 4;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A resource fork's read through the AppleDouble view goes on past an
+ *        empty reply to the request's size, and stops at the fork's end
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_resource_read_goes_on_past_an_empty_reply(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(2 * QUANTUM);
+    unsigned int asked;
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = 2 * QUANTUM;
+
+    if (start_reading(&fake, 16, 1, 4 * QUANTUM) != 0) {
+        ret = 2;
+    } else {
+        fake.resource_length = 4 * QUANTUM;
+        fake.volume.extra_flags |= VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+
+        if (ml_open(&fake.volume, "/.AppleDouble/file", O_RDONLY, &fp) != 0
+                || fp->resource != AFP_META_RESOURCE) {
+            ret = 3;
+        } else {
+            /* The second FPReadExt answers nothing, the third the rest. */
+            fake.read_empty = 1;
+            fake.read_empty_skip = 1;
+
+            if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM, 0, fp,
+                               note_answer, &a) != 0
+                    || a.calls != 1 || a.count != 1 || a.bytes != 2 * QUANTUM
+                    || !a.in_buffer || a.wrong || a.eof || a.error != 0) {
+                printf("# calls %u, pieces %u, bytes %zu, error %d\n",
+                       a.calls, a.count, a.bytes, a.error);
+                ret = 4;
+            } else {
+                /* From halfway into the last quantum: one request finds the
+                 * end. */
+                asked = afp_fake_server_count(&fake, afpReadExt);
+                memset(&a, 0, sizeof(a));
+                a.buf = buf;
+                a.size = 2 * QUANTUM;
+                a.at = 3 * QUANTUM + QUANTUM / 2;
+
+                if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM,
+                                   (off_t) a.at, fp, note_answer, &a) != 0
+                        || a.calls != 1 || a.bytes != QUANTUM / 2 || !a.eof
+                        || a.wrong || a.error != 0
+                        || afp_fake_server_count(&fake, afpReadExt)
+                        != asked + 1) {
+                    ret = 5;
+                }
+            }
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief A file shorter than its read, read as asked, takes one FPReadExt:
+ *        the read stops at the server's end
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_short_file_read_as_asked_takes_one_request(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct answered a;
+    char *buf = malloc(QUANTUM);
+    unsigned int asked;
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = QUANTUM;
+
+    if (start_reading(&fake, 0, 1, 4096) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else {
+        asked = afp_fake_server_count(&fake, afpReadExt);
+
+        if (ml_read_answer(&fake.volume, buf, QUANTUM, 0, fp, note_answer,
+                           &a) != 0
+                || a.calls != 1 || a.count != 1 || a.bytes != 4096
+                || !a.eof || a.wrong || a.error != 0) {
+            ret = 3;
+        } else if (afp_fake_server_count(&fake, afpReadExt) != asked + 1) {
+            ret = 4;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 5;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
+ * @brief An AFP 2 read at the bound ends there: with the end where the fork
+ *        ends there, with EOVERFLOW once where it reaches further
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_afp2_read_at_the_bound_ends_there(void)
+{
+    static struct afp_versions afp22 = { "AFP2.2", 22 };
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = fork_record_new();
+    struct answered a;
+    char buf[16];
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if (!fp) {
+        return 1;
+    }
+
+    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_NO_LOCKING;
+    fake.file_params = 1;
+    fake.data_length = (uint32_t) AFP_MAX_AFP2_FILESIZE + 1;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        fork_record_put(fp);
+        return 2;
+    }
+
+    fake.server->using_version = &afp22;
+    fake.server->quantum = QUANTUM;
+    fp->forkid = AFP_FAKE_SERVER_FORK;
+    fp->did = AFP_ROOT_DID;
+    memcpy(fp->basename, "file", sizeof("file"));
+    fp->size = (uint64_t) AFP_MAX_AFP2_FILESIZE + 1;
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = sizeof(buf);
+
+    /* The fork ends at the bound: the end, no bytes, no error. */
+    if (ml_read_answer(&fake.volume, buf, sizeof(buf),
+                       (off_t) AFP_MAX_AFP2_FILESIZE + 1, fp, note_answer,
+                       &a) != 0
+            || a.calls != 1 || a.count != 0 || !a.eof || a.error != 0) {
+        ret = 3;
+    } else {
+        /* It reaches past the bound: EOVERFLOW, answered once. */
+        fake.data_length = (uint32_t) AFP_MAX_AFP2_FILESIZE + 1 + sizeof(buf);
+        memset(&a, 0, sizeof(a));
+        a.buf = buf;
+        a.size = sizeof(buf);
+
+        if (ml_read_answer(&fake.volume, buf, sizeof(buf),
+                           (off_t) AFP_MAX_AFP2_FILESIZE + 1, fp, note_answer,
+                           &a) != 0
+                || a.calls != 1 || a.count != 0 || a.error != -EOVERFLOW) {
+            ret = 4;
+        }
+    }
+
+    afp_fake_server_stop(&fake);
+    fork_record_put(fp);
+    return ret;
+}
+
+/*! @brief An answer that closes its read's fork, as a program may at once */
+struct closing_answer {
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_window *window; /*!< the fork's window before the read */
+    unsigned int calls;
+    int eof;
+    int in_place;           /*!< whether its one piece lay in a place */
+    unsigned int refs;      /*!< the record's references when it answered */
+};
+
+/*!
+ * @brief Close and release the read's fork in its answer, as the kernel's
+ *        release may on another worker once the reply is in
+ *
+ * @param[in,out] arg     the struct closing_answer
+ * @param[in]     pieces  the read's bytes
+ * @param[in]     count   how many pieces
+ * @param[in]     eof     the read's end mark
+ * @param[in]     error   unused
+ * @returns 0
+ */
+static int close_in_answer(void *arg, const struct iovec *pieces,
+                           unsigned int count, int eof, int error)
+{
+    struct closing_answer *c = arg;
+    (void) error;
+    c->calls++;
+    c->eof = eof;
+    c->refs = __atomic_load_n(&c->fp->refs, __ATOMIC_RELAXED);
+
+    if (c->window && count == 1) {
+        pthread_mutex_lock(&c->window->lock);
+        c->in_place = within_a_place(c->window,
+                                     (const char *) pieces[0].iov_base,
+                                     pieces[0].iov_len);
+        pthread_mutex_unlock(&c->window->lock);
+    }
+
+    ml_close(c->volume, c->fp);
+    fork_record_put(c->fp);
+    return 0;
+}
+
+/*!
+ * @brief A fork closed and released in its read's answer keeps its record to
+ *        the read's end, its release and its window's close included
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_fork_closed_in_its_answer_outlives_the_read(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct closing_answer c;
+    char *buf = malloc(2 * QUANTUM);
+    int eof = 0;
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    if (start_reading(&fake, 16, 1, 4 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || !fp->window) {
+        ret = 3;
+    } else {
+        /* Past the file's end: the release goes on to the detach, which
+         * takes the fork's lock after the answer has closed the fork. */
+        memset(&c, 0, sizeof(c));
+        c.volume = &fake.volume;
+        c.fp = fp;
+        c.window = fp->window;
+        fp = NULL;
+
+        if (ml_read_answer(&fake.volume, buf, 2 * QUANTUM,
+                           (off_t)(3 * QUANTUM), c.fp, close_in_answer, &c)
+                != 0 || c.calls != 1 || !c.eof || !c.in_place) {
+            ret = 4;
+        } else if (c.refs != 2) {
+            /* The open's reference and the read's own */
+            printf("# references in the answer: %u\n", c.refs);
+            ret = 5;
+        } else if (rings_windows_taken(fake.server) != 0) {
+            ret = 6;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 7;
+    }
+
+    free(buf);
     return ret;
 }
 
@@ -2237,6 +3120,72 @@ static int utest_reads_elsewhere_close_the_window(void)
 }
 
 /*!
+ * @brief A read past its window's places, which closes the window and goes
+ *        as asked, starts the fork's run again where its FPReadExt fails
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_failed_read_elsewhere_ends_the_run(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    const struct afp_window *window;
+    struct answered a;
+    char *buf = malloc(QUANTUM);
+    uint64_t run_next;
+    int eof = 0;
+    int ret = 0;
+
+    if (!buf) {
+        return 1;
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.buf = buf;
+    a.size = QUANTUM;
+    a.at = 20 * QUANTUM;
+
+    if (start_reading(&fake, 4, 1, 32 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 2;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || settle(&fake) != 0 || !first_window_open(&fake)) {
+        ret = 3;
+    } else {
+        /* Every FPReadExt from here is refused. */
+        pthread_mutex_lock(&fake.lock);
+        fake.refuse = afpReadExt;
+        fake.refuse_skip = 0;
+        fake.refuse_seen = 0;
+        pthread_mutex_unlock(&fake.lock);
+
+        if (ml_read_answer(&fake.volume, buf, QUANTUM, (off_t) a.at, fp,
+                           note_answer, &a) != 0
+                || a.calls != 1 || a.count != 0 || a.error != -EACCES) {
+            ret = 4;
+        } else {
+            pthread_mutex_lock(&fp->ahead_lock);
+            window = fp->window;
+            run_next = fp->run_next;
+            pthread_mutex_unlock(&fp->ahead_lock);
+
+            if (window || run_next != 0) {
+                printf("# window %d, run_next %llu\n", window != NULL,
+                       (unsigned long long) run_next);
+                ret = 5;
+            }
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    free(buf);
+    return ret;
+}
+
+/*!
  * @brief A window ends at its file's end, though its fork stays open
  *
  * @param[in] length  the files' length: four quanta, which the window's
@@ -2564,7 +3513,7 @@ static int utest_two_readers_of_one_quantum(int closer)
     if (ret == 0 && (settle(&fake) != 0 || !first_window_open(&fake))) {
         ret = 3;
     } else if (ret == 0) {
-        target = hold_at(0, AFPC_POINT_AHEAD_COPY, 0);
+        target = hold_at(0, AFPC_POINT_AHEAD_TAKEN, 0);
 
         if (start_read(&second, &fake, forks[0], QUANTUM + piece, piece)
                 != 0) {
@@ -2664,6 +3613,89 @@ static int utest_a_refused_claim_is_never_asked(void)
 
     if (finish(&fake, &fp, 1) != 0 && ret == 0) {
         ret = 7;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A read its window sends as asked drops its window reference once:
+ *        the fork still naming the closed window holds its entry
+ *
+ * The deferred sender waits at its first send while a stat closes the window.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_sent_as_asked_drops_one_reference(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_window *w = NULL;
+    const struct afp_window *named;
+    struct answered a;
+    struct reading r;
+    struct stat st;
+    unsigned int target;
+    unsigned int waits;
+    unsigned int refs;
+    int started = 0;
+    int result = 0;
+    int eof = 0;
+    int ret = 0;
+
+    if (start_reading(&fake, 4, 1, 8 * QUANTUM) != 0
+            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 1;
+    } else {
+        target = hold_at(0, AFPC_POINT_AHEAD_SEND, 1);
+        waits = counted(&claim_waits);
+
+        if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+                || await_count(&held, target) != 0 || !(w = fp->window)) {
+            ret = 2;
+        } else if (!(started = start_answer_on(&r, &fake.volume, fp, QUANTUM,
+                                               4096, &a) == 0)
+                   || await_count(&claim_waits, waits + 1) != 0) {
+            ret = 3;
+        } else {
+            fake.params_date = htonl(FILE_DATE + 4);
+
+            if (ml_getattr_fresh(&fake.volume, "/file", &st) != 0
+                    || first_window_open(&fake)) {
+                ret = 4;
+            }
+        }
+
+        let_go_held(0, 1);
+        result = started ? end_read(&r, NULL, 0) : 0;
+
+        if (result == INT_MIN) {
+            /* A reader that never answered holds the session. */
+            return ret ? ret : 5;
+        }
+
+        if (ret == 0 && (result != 0 || a.calls != 1 || a.bytes != 4096
+                         || !a.in_buffer || a.wrong)) {
+            ret = 6;
+        } else if (ret == 0) {
+            pthread_mutex_lock(&fp->ahead_lock);
+            named = fp->window;
+            pthread_mutex_unlock(&fp->ahead_lock);
+            pthread_mutex_lock(&w->lock);
+            refs = w->refs;
+            pthread_mutex_unlock(&w->lock);
+
+            if (named != w || refs != 1
+                    || rings_windows_taken(fake.server) != 1) {
+                printf("# named %d, refs %u, taken %u\n", named == w, refs,
+                       rings_windows_taken(fake.server));
+                ret = 7;
+            }
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 8;
     }
 
     return ret;
@@ -2787,7 +3819,7 @@ static int utest_a_refused_reader_waits_on_no_claim(void)
         /* The deferred sender claims before the first read slides: its claims
          * end at the opening's reach, short of the later read's last place. */
         target = hold_at(0, AFPC_POINT_AHEAD_SEND, 1);
-        hold_at(1, AFPC_POINT_AHEAD_COPY, 0);
+        hold_at(1, AFPC_POINT_AHEAD_TAKEN, 0);
 
         if (start_read(&first, &fake, fp, 0, q) != 0) {
             ret = 2;
@@ -4378,6 +5410,94 @@ static int utest_an_expired_place_fails_a_read_across_two(void)
 }
 
 /*!
+ * @brief After the expiry a read through the window is answered once with
+ *        EIO, its places unpinned and its window detached and given back
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_expired_read_is_answered_once(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_window *w = NULL;
+    const struct afp_window *named;
+    struct answered a;
+    struct reading r;
+    unsigned int waits;
+    unsigned int readers;
+    unsigned int refs;
+    int result;
+    int eof = 0;
+    int ret = 0;
+
+    if ((server = mount_reading(&fake, 4, &volume, &fp)) == NULL) {
+        return 1;
+    }
+
+    if (read_bytes(volume, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+            || settle_server(server) != 0 || !(w = fp->window)) {
+        ret = 2;
+    } else {
+        fake.hold = afpReadExt;
+
+        if (read_bytes(volume, fp, QUANTUM, QUANTUM, &eof) != (int) QUANTUM
+                || afp_fake_server_wait_held(&fake) != 0) {
+            ret = 3;
+        } else {
+            waits = counted(&call_waits);
+
+            if (start_answer_on(&r, volume, fp, 5 * QUANTUM, QUANTUM, &a)
+                    != 0) {
+                ret = 4;
+            } else {
+                if (await_count(&call_waits, waits + 1) != 0) {
+                    ret = 5;
+                }
+
+                ring_backdate(server, DSI_REPLY_WAIT);
+                signal_main_thread();
+                result = end_read(&r, NULL, 0);
+                afp_fake_server_release(&fake);
+
+                if (result == INT_MIN) {
+                    /* A reader that never answered holds the session. */
+                    return ret ? ret : 6;
+                }
+
+                if (ret == 0 && (result != 0 || a.calls != 1 || a.count != 0
+                                 || a.error != -EIO)) {
+                    printf("# result %d, calls %u, pieces %u, error %d\n",
+                           result, a.calls, a.count, a.error);
+                    ret = 7;
+                }
+            }
+        }
+    }
+
+    if (ret == 0) {
+        pthread_mutex_lock(&fp->ahead_lock);
+        named = fp->window;
+        pthread_mutex_unlock(&fp->ahead_lock);
+        pthread_mutex_lock(&w->lock);
+        readers = readers_left(w);
+        refs = w->refs;
+        pthread_mutex_unlock(&w->lock);
+
+        if (named || readers != 0 || refs != 0
+                || rings_windows_taken(server) != 0) {
+            printf("# named %d, readers %u, refs %u, taken %u\n",
+                   named != NULL, readers, refs, rings_windows_taken(server));
+            ret = 8;
+        }
+    }
+
+    unmount_reading(&fake, server, volume, fp);
+    return ret;
+}
+
+/*!
  * @brief A place cut mid-reply gives none of its bytes; the read goes as asked
  *
  * @returns 0, or the number of the step that failed
@@ -4561,6 +5681,78 @@ static int utest_a_status_beside_a_held_window_and_turn_returns(void)
 
     if (finish(&fake, forks, 2) != 0 && ret == 0) {
         ret = 8;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A fork closed and released while its read waits in the drain keeps
+ *        its record to the read's end, which answers once
+ *
+ * The read waits in its drain while the case closes and releases the fork.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_fork_released_in_its_reads_drain_outlives_the_read(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *forks[2] = { NULL, NULL };
+    struct afp_file_info *reader;
+    struct answered a;
+    struct reading r;
+    unsigned int target;
+    int started = 0;
+    int result = 0;
+    int ret = start_session(&fake, 4, 4, 1, 8 * QUANTUM);
+    /* A fork writes behind only on a mount that takes no byte-range lock. */
+    fake.volume.extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
+    /* The write's entry stays taken until its FPWriteExt, set aside, is let
+     * go; the close's FPCloseFork is answered. */
+    fake.hold = afpWriteExt;
+    fake.hold_aside = 1;
+
+    if (ret != 0 || ml_open(&fake.volume, "/file", O_RDONLY, &forks[0]) != 0
+            || ml_open(&fake.volume, "/file", O_RDWR, &forks[1]) != 0) {
+        ret = 1;
+    } else if (ml_write(&fake.volume, "written", 7, 0, 0, forks[1]) != 7) {
+        ret = 2;
+    } else {
+        /* The reader's drain of the writer's bytes */
+        target = hold_at(0, AFPC_POINT_BEHIND_REFS, 0);
+
+        if (!(started = start_answer_on(&r, &fake.volume, forks[0], 0,
+                                        QUANTUM, &a) == 0)
+                || await_count(&held, target) != 0) {
+            ret = 3;
+        } else if (__atomic_load_n(&forks[0]->refs, __ATOMIC_RELAXED) != 2) {
+            /* The open's reference and the read's, taken before its drain */
+            ret = 4;
+        } else {
+            reader = forks[0];
+            forks[0] = NULL;
+            ml_close(&fake.volume, reader);
+            fork_record_put(reader);
+        }
+
+        let_go_held(0, 1);
+        afp_fake_server_release(&fake);
+        result = started ? end_read(&r, NULL, 0) : 0;
+
+        if (result == INT_MIN) {
+            /* A reader that never answered holds the session. */
+            return ret ? ret : 5;
+        }
+
+        if (ret == 0 && (result != 0 || a.calls != 1)) {
+            printf("# result %d, calls %u, error %d\n", result, a.calls,
+                   a.error);
+            ret = 6;
+        }
+    }
+
+    if (finish(&fake, forks, 2) != 0 && ret == 0) {
+        ret = 7;
     }
 
     return ret;
@@ -7503,6 +8695,45 @@ int main(int argc, char **argv)
              "reads in order read ahead, each quantum asked once");
     TEST_int(utest_a_read_of_64_kib_opens_a_window(), 0,
              "a small read opens no window, and a read of 64 KiB opens one");
+    TEST_int(utest_an_answer_has_the_windows_pieces(), 0,
+             "a read through a window is answered with the pieces of its "
+             "quanta where they lie, one a place, none in the caller's "
+             "buffer, its places pinned while the answer runs and "
+             "unpinned after");
+    TEST_int(utest_a_read_at_the_end_answers_the_end(), 0,
+             "a read at the end through a window is answered once with no "
+             "piece and the end and no request of its own, no reader left "
+             "on its window");
+    TEST_int(utest_an_empty_last_place_is_unpinned(), 0,
+             "a read into the empty place past the file's last quantum is "
+             "answered with the bytes before it and the end, both places "
+             "unpinned");
+    TEST_int(utest_a_window_its_read_closes_is_detached(), 0,
+             "a window that a read of the file's last bytes closes is "
+             "detached from the open fork and its entry given back at the "
+             "read's release, none taken after the close");
+    TEST_int(utest_a_failed_answer_releases_its_places(), 0,
+             "an answer that fails is returned, its read's places unpinned "
+             "and the window given back at the close");
+    TEST_int(utest_a_read_as_asked_goes_on_past_an_empty_reply(), 0,
+             "a read as asked goes on past an empty reply where it has "
+             "made progress, and stops where it has made none");
+    TEST_int(utest_a_read_failing_after_some_bytes_answers_the_error(), 0,
+             "a read as asked that fails after some bytes is answered with "
+             "them and the error");
+    TEST_int(utest_a_resource_read_goes_on_past_an_empty_reply(), 0,
+             "a resource fork's read goes on past an empty reply to the "
+             "request's size, and one past the fork's end stops there "
+             "after one request");
+    TEST_int(utest_a_short_file_read_as_asked_takes_one_request(), 0,
+             "a file shorter than its read, read as asked, takes one "
+             "FPReadExt");
+    TEST_int(utest_an_afp2_read_at_the_bound_ends_there(), 0,
+             "an AFP 2 read at the bound ends there, with EOVERFLOW once "
+             "where the fork reaches further");
+    TEST_int(utest_a_fork_closed_in_its_answer_outlives_the_read(), 0,
+             "a fork closed and released in its read's answer keeps its "
+             "record to the read's end");
     TEST_int(utest_a_short_file_is_read_whole(AT_START), 0,
              "a file within the prefetch read in pieces is asked whole");
     TEST_int(utest_a_short_file_is_read_whole(OF_ONE), 0,
@@ -7565,6 +8796,9 @@ int main(int argc, char **argv)
              "40,000 bytes read in the kernel's pieces are one FPReadExt");
     TEST_int(utest_reads_elsewhere_close_the_window(), 0,
              "reads before the window, past its reach or places close it");
+    TEST_int(utest_a_failed_read_elsewhere_ends_the_run(), 0,
+             "a read past the window's places whose FPReadExt fails starts "
+             "the fork's run again");
     TEST_int(utest_windows_end_at_their_files_end(4 * QUANTUM), 0,
              "128 files read to an end of four quanta leave a window free");
     TEST_int(utest_windows_end_at_their_files_end(4 * QUANTUM - 4096), 0,
@@ -7587,6 +8821,9 @@ int main(int argc, char **argv)
              "a reader held before its copy beside a close has its bytes");
     TEST_int(utest_a_refused_claim_is_never_asked(), 0,
              "a claimed place whose send is refused is never asked");
+    TEST_int(utest_a_read_sent_as_asked_drops_one_reference(), 0,
+             "a read its window sends as asked drops one reference, the "
+             "fork that names the window holding its entry");
     TEST_int(utest_two_readers_at_claimed_places(), 0,
              "two readers at claimed places, the later refused, both return");
     TEST_int(utest_a_refused_reader_waits_on_no_claim(), 0,
@@ -7643,10 +8880,16 @@ int main(int argc, char **argv)
              "an expired place fails its read, and the next reconnects");
     TEST_int(utest_an_expired_place_fails_a_read_across_two(), 0,
              "an expired place fails a read across two, its second refused");
+    TEST_int(utest_an_expired_read_is_answered_once(), 0,
+             "an expired read through a window is answered once with EIO, "
+             "its places unpinned and its window given back");
     TEST_int(utest_a_place_cut_mid_reply_gives_none_of_its_bytes(), 0,
              "a place cut mid-reply gives the read none of its bytes");
     TEST_int(utest_a_status_beside_a_held_window_and_turn_returns(), 0,
              "a status beside a held window's lock and fork's turn returns");
+    TEST_int(utest_a_fork_released_in_its_reads_drain_outlives_the_read(), 0,
+             "a fork closed and released while its read drains the file's "
+             "writes keeps its record to the read's end");
     TEST_int(utest_a_windows_requests_are_quanta(), 0,
              "a window's requests are quanta, from the read that opens it");
     TEST_int(utest_each_reply_read_asks_two_more_quanta(), 0,

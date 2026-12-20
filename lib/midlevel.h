@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <stdint.h>
 #include <utime.h>
 
@@ -76,6 +77,16 @@ int ml_readdir(struct afp_volume * volume,
 int ml_read(struct afp_volume * volume,
             char *buf, size_t size, off_t offset,
             struct afp_file_info *fp, int *eof);
+
+/* A read's answer: its bytes where they lie, its end, and 0 or -errno */
+typedef int (*ml_read_answer_fn)(void *arg, const struct iovec *pieces,
+                                 unsigned int count, int eof, int error);
+
+int ml_read_answer(struct afp_volume *volume, char *buf, size_t size,
+                   off_t offset, struct afp_file_info *fp,
+                   ml_read_answer_fn answer, void *arg);
+size_t ml_pieces_copy(char *buf, const struct iovec *pieces,
+                      unsigned int count);
 
 int ml_chmod(struct afp_volume * vol, const char *path, mode_t mode);
 
