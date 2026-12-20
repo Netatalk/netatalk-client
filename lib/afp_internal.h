@@ -1372,6 +1372,11 @@ void afp_listing_commit(struct afp_listing *l);
 void afp_listing_drop_unnamed(struct afp_listing *l);
 void afp_listing_free(struct afp_listing *l);
 mode_t afp_dirent_mode(const struct afp_dirent *e);
+/* The most bytes one FUSE kernel request of a mount carries */
+#define AFP_FUSE_MAX_REQUEST (1024U * 1024U)
+unsigned int afp_request_cap(const struct afp_volume *volume);
+unsigned int afp_request_unit(const struct afp_volume *volume,
+                              unsigned int floor);
 int afp_dirent_to_stat(struct afp_volume *volume, const struct afp_dirent *e,
                        struct stat *stbuf);
 struct timespec afp_dirent_time(const struct afp_volume *volume,

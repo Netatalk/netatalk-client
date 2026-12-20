@@ -176,6 +176,12 @@ Behind them the client keeps a folder's ID for two minutes, an object's
 attributes for a tenth of its age between 4 and 60 seconds, and an absence
 for one to two seconds, whatever the options say, so another client's
 change shows within those times plus the kernel's own.
+On macOS, a mount that reads ahead sets
+.Cm iosize
+itself.
+The mount lowers an
+.Cm iosize Ns = Ns Ar bytes
+given here above its size to that size.
 .It Fl F , Fl -flush-on-close
 Flush a file written through the mount to the server's disk when the
 kernel releases it after its last descriptor is closed, or at unmount at
