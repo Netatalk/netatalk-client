@@ -153,25 +153,48 @@ static int utest_appledouble_component_makes_a_pseudo_file(void)
 }
 
 /*!
- * @brief A link at a path of the .AppleDouble view is refused
- *
- * A link's target is any text, so a target there is no reason to refuse.
+ * @brief A name's kind is the kind its path's last component has
  *
  * @returns 0, or the number of the step that failed
  */
-static int utest_link_in_the_view_is_refused(void)
+static int utest_names_have_the_kinds_of_their_paths(void)
 {
+    static const struct {
+        unsigned int parent_kind;
+        unsigned int parent_did;
+        const char *name;
+        int kind;
+        const char *objname;
+    } names[] = {
+        { 0, 77, ".AppleDouble", AFP_META_APPLEDOUBLE, "" },
+        { 0, AFP_ROOT_DID, ".servericon", AFP_META_SERVER_ICON, "" },
+        { 0, 77, ".servericon", 0, "" },
+        { 0, 77, "file", 0, "" },
+        { 0, 77, "x.AppleDouble", 0, "" },
+        { AFP_META_APPLEDOUBLE, 77, "file", AFP_META_RESOURCE, "file" },
+        { AFP_META_APPLEDOUBLE, 77, "file.finderinfo", AFP_META_FINDERINFO, "file" },
+        { AFP_META_APPLEDOUBLE, 77, "file.comment", AFP_META_COMMENT, "file" },
+        { AFP_META_APPLEDOUBLE, 77, ".finderinfo", AFP_META_FINDERINFO, "" },
+        { AFP_META_RESOURCE, 77, "file", 0, "" },
+    };
     struct afp_server server;
     struct afp_volume volume;
+    char objname[AFPC_MAX_NAME_BYTES];
     volume_open(&volume, &server);
 
-    if (appledouble_symlink(&volume, "target", "/dir/.AppleDouble/link")
-            != -EPERM) {
-        return 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (appledouble_kind_of(&volume, names[i].parent_kind,
+                                names[i].parent_did, names[i].name, objname,
+                                sizeof(objname)) != names[i].kind
+                || strcmp(objname, names[i].objname) != 0) {
+            return (int) i + 1;
+        }
     }
 
-    return appledouble_symlink(&volume, "/dir/.AppleDouble/x", "/dir/link")
-           == 0 ? 0 : 2;
+    /* A volume that shows no AppleDouble files has no pseudo-files. */
+    volume.extra_flags = 0;
+    return appledouble_kind_of(&volume, 0, 77, ".AppleDouble", objname,
+                               sizeof(objname)) == 0 ? 0 : 99;
 }
 
 /*!
@@ -184,6 +207,8 @@ static int utest_link_in_the_view_is_refused(void)
 int main(int argc, char **argv)
 {
     test_tap_init(argc, argv);
+    TEST_int(utest_names_have_the_kinds_of_their_paths(), 0,
+             "a name's kind is the kind of its path's last component");
     TEST_int(utest_name_ending_in_appledouble_is_regular(), 0,
              "a name ending in .AppleDouble is a regular name");
     TEST_int(utest_appledouble_directory_translates(), 0,
@@ -192,7 +217,5 @@ int main(int argc, char **argv)
              "names inside a path that end or start with it are regular");
     TEST_int(utest_appledouble_component_makes_a_pseudo_file(), 0,
              "a whole .AppleDouble component makes a pseudo-file");
-    TEST_int(utest_link_in_the_view_is_refused(), 0,
-             "a link at a path of the .AppleDouble view is refused");
     return test_tap_finish();
 }

@@ -159,6 +159,73 @@ int afp_closefork(struct afp_server *server, unsigned short forkid,
     return afp_fork_command(server, afpCloseFork, forkid, flags);
 }
 
+/*!
+ * @brief Parse an FPGetForkParms reply into a record
+ *
+ * @param[in]  server  the server, for the dates
+ * @param[in]  buf     the reply
+ * @param[in]  size    its length
+ * @param[out] other   the struct afp_dirent to fill
+ * @returns 0, or non-zero for an error reply or a malformed one
+ */
+int afp_getforkparms_reply(struct afp_server *server, char *buf,
+                           unsigned int size, void *other)
+{
+    return afp_file_params_reply(server, buf, size, other, NULL, 0);
+}
+
+/*!
+ * @brief Read an open fork's file parameters with FPGetForkParms
+ *
+ * The caller ties the send to the fork's session (afpc_dsi_fork()).
+ *
+ * @param[in]  server  server of the fork's session
+ * @param[in]  forkid  the open fork
+ * @param[in]  bitmap  file parameters to read, a fork length only of the
+ *                     fork's own kind
+ * @param[out] e       receives them
+ * @returns the server's AFP result, or the send's error
+ */
+int afp_getforkparms(struct afp_server *server, unsigned short forkid,
+                     unsigned short bitmap, struct afp_dirent *e)
+{
+    char frame[AFP_FORKPARMS_REQUEST];
+    afp_getforkparms_request(server, forkid, bitmap, frame);
+    return afpc_dsi_send_with_reply(server, frame, AFP_FORKPARMS_REQUEST,
+                                    afpGetForkParms, e,
+                                    afp_getforkparms_reply, NULL);
+}
+
+/*!
+ * @brief Build an FPGetForkParms request in a caller's frame
+ *
+ * @param[in]  server  server of the fork's session
+ * @param[in]  forkid  the open fork
+ * @param[in]  bitmap  file parameters to read
+ * @param[out] frame   receives the request, AFP_FORKPARMS_REQUEST bytes
+ */
+void afp_getforkparms_request(struct afp_server *server, unsigned short forkid,
+                              unsigned short bitmap, char *frame)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t pad;
+        uint16_t forkid;
+        uint16_t bitmap;
+    }  __attribute__((__packed__)) request;
+    struct dsi_header hdr;
+    _Static_assert(sizeof(request) == AFP_FORKPARMS_REQUEST,
+                   "FPGetForkParms request");
+    afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
+    memcpy(&request.dsi_header, &hdr, sizeof(struct dsi_header));
+    request.command = afpGetForkParms;
+    request.pad = 0;
+    request.forkid = htons(forkid);
+    request.bitmap = htons(bitmap);
+    memcpy(frame, &request, sizeof(request));
+}
+
 
 /*!
  * @brief Flush an open fork with FPFlushFork

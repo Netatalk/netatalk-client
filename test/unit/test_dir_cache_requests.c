@@ -27,6 +27,7 @@
 #include "lib/forklist.h"
 #include "lib/mapping.h"
 #include "lib/midlevel.h"
+#include "path_forms.h"
 #include "tap.h"
 
 /*!
@@ -92,8 +93,8 @@ int main(int argc, char **argv)
     fake.params_cnid = 50;
     CHECK(afp_fake_server_start(&fake) == 0);
     fake.volume.mapping = AFP_MAPPING_COMMON;
-    CHECK(ml_getattr(&fake.volume, "/f", &st) == 0);
-    CHECK(ml_getattr(&fake.volume, "/f", &st) == 0);
+    CHECK(getattr_path(&fake.volume, "/f", &st) == 0);
+    CHECK(getattr_path(&fake.volume, "/f", &st) == 0);
     CHECK(ml_unlink(&fake.volume, "/f") == 0);
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 2 && count_of(&fake, afpGetFileDirParms) == 1
@@ -126,7 +127,7 @@ int main(int argc, char **argv)
     fake.volume.attributes |= kSupportsExtAttrs;
     {
         char value[8];
-        CHECK(ml_getattr(&fake.volume, "/x", &st) == 0);
+        CHECK(getattr_path(&fake.volume, "/x", &st) == 0);
         CHECK(ml_getxattr(&fake.volume, "/x", "user.k", NULL, 0) == 5);
         CHECK(ml_getxattr(&fake.volume, "/x", "user.k", value,
                           sizeof(value)) == 5

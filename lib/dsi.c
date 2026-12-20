@@ -63,6 +63,9 @@ struct dsi_frame {
 static int afpc_dsi_write_frame(struct afp_server *server, int fd,
                                 const struct dsi_frame *frame,
                                 unsigned char command, const uint64_t *turn);
+static unsigned int deadline_length(const struct dsi_ring *ring,
+                                    unsigned int generation,
+                                    const struct dsi_slot *head);
 int convert_utf8dec_to_utf8pre(const char *src, int src_len,
                                char *dest, int dest_len);
 int convert_utf8pre_to_utf8dec(const char *src, int src_len,
@@ -194,46 +197,72 @@ static int queue_post(struct dsi_port *port, struct dsi_post *post)
 }
 
 /*!
- * @brief End a call: its result, its waiter's wake and its armed post
+ * @brief End a call: its result, its waiter's wake, armed post and finish
  *
- * The caller holds the state lock, and on 1 broadcasts the port unlocked.
+ * The caller holds the state lock, on 1 broadcasts the port unlocked, and then
+ * runs the finishes linked (run_finishes()).
  *
- * @param[in,out] server  the server
- * @param[in,out] slot    the call's slot
- * @param[in,out] call    the call
- * @param[in]     result  the reply's result, or the failure that ended it
+ * @param[in,out] server    the server
+ * @param[in,out] slot      the call's slot
+ * @param[in,out] call      the call
+ * @param[in]     result    the reply's result, or the failure that ended it
+ * @param[in,out] finishes  the caller's list, which a call with a finish
+ *                          joins
  * @returns 1 when it linked the call's armed post
  */
 static int end_call(struct afp_server *server, struct dsi_slot *slot,
-                    struct dsi_call *call, int result)
+                    struct dsi_call *call, int result,
+                    struct dsi_call **finishes)
 {
     struct dsi_post *post = call->armed;
     call->result = result;
     call->done = 1;
     call->armed = NULL;
+
+    if (call->finish) {
+        call->finish_next = *finishes;
+        *finishes = call;
+    }
+
     afpc_point(AFPC_POINT_SLOT_WAKE, server);
     pthread_cond_broadcast(&slot->done);
     return post && queue_post(&server->port, post);
 }
 
 /*!
+ * @brief Run the finishes of the calls an end linked, after the state lock
+ *
+ * @param[in] finishes  the list
+ */
+static void run_finishes(struct dsi_call *finishes)
+{
+    while (finishes) {
+        struct dsi_call *next = finishes->finish_next;
+        finishes->finish(finishes->owner);
+        finishes = next;
+    }
+}
+
+/*!
  * @brief Finish a request the server is done with
  *
- * The caller holds the state lock, and on 1 broadcasts the port unlocked.
+ * The caller holds the state lock, on 1 broadcasts the port unlocked, and then
+ * runs the finishes linked.
  *
- * @param[in,out] server  the server
- * @param[in,out] slot    the request's slot, OUT
- * @param[in]     result  the reply's result, or the failure that ended it
+ * @param[in,out] server    the server
+ * @param[in,out] slot      the request's slot, OUT
+ * @param[in]     result    the reply's result, or the failure that ended it
+ * @param[in,out] finishes  the caller's list of calls with a finish
  * @returns 1 when it linked the call's armed post
  */
 static int complete_slot(struct afp_server *server, struct dsi_slot *slot,
-                         int result)
+                         int result, struct dsi_call **finishes)
 {
     int linked = 0;
     slot->state = DSI_SLOT_DONE;
 
     if (slot->call) {
-        linked = end_call(server, slot, slot->call, result);
+        linked = end_call(server, slot, slot->call, result, finishes);
         slot->call = NULL;
     }
 
@@ -871,6 +900,7 @@ static int reserve_place(struct afp_server *server, unsigned int generation)
  * @param[in]     tie_session  that session's generation
  * @param[out]    turn         receives the request's turn
  * @param[out]    woke         set to 1 when the request restarted the clock
+ *                             to a deadline the loop may sleep past
  * @returns 0, DSI_BESIDE_RECONNECT or DSI_AT_END, else AFP_NEVER_LEFT
  */
 static int fill_slot(struct afp_server *server, unsigned int generation,
@@ -882,6 +912,7 @@ static int fill_slot(struct afp_server *server, unsigned int generation,
     struct dsi_ring *ring = &server->ring;
     struct dsi_slot *slot;
     uint16_t id;
+    int new_head;
     int rc = 0;
     pthread_mutex_lock(&ring->lock);
     ring->reserved--;
@@ -909,9 +940,10 @@ static int fill_slot(struct afp_server *server, unsigned int generation,
         return rc;
     }
 
-    if (head_slot(server) == NULL) {
+    new_head = head_slot(server) == NULL;
+
+    if (new_head) {
         restart_clock(server);
-        *woke = 1;
     }
 
     *turn = ring->tail++;
@@ -932,6 +964,17 @@ static int fill_slot(struct afp_server *server, unsigned int generation,
     }
 
     slot->state = DSI_SLOT_OUT;
+
+    /* The loop sleeps at most DSI_TICKLE_WAIT past a CONNECTED connection's
+     * last frame, to tickle it: a deadline no nearer needs no wake. */
+    if (new_head) {
+        unsigned int length = deadline_length(ring, generation, slot);
+        *woke = length > 0
+                && (length <= DSI_TICKLE_WAIT
+                    || __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+                    != SERVER_STATE_CONNECTED);
+    }
+
     pthread_mutex_unlock(&ring->lock);
     return 0;
 }
@@ -995,6 +1038,8 @@ static int send_once(struct afp_server *server, struct dsi_call *call,
         call->result = 0;
         call->done = 0;
         call->armed = NULL;
+        call->finish = NULL;
+        call->owner = NULL;
     }
 
     rc = prepare_send(server, &frame, call, out->flags, stage, generation);
@@ -1015,7 +1060,12 @@ static int send_once(struct afp_server *server, struct dsi_call *call,
 
     /* The loop learns the new deadline before a long frame's write. */
     if (woke) {
+        afpc_point(AFPC_POINT_SEND_WAKE, server);
         signal_main_thread();
+    }
+
+    if (rc == 0) {
+        afpc_point(AFPC_POINT_SEND_FILLED, server);
     }
 
     if (rc == 0
@@ -1025,6 +1075,7 @@ static int send_once(struct afp_server *server, struct dsi_call *call,
 
         if (call) {
             struct dsi_slot *slot = &server->ring.slots[turn % DSI_RING_MAX];
+            struct dsi_call *finishes = NULL;
             pthread_mutex_lock(&server->ring.lock);
 
             while (slot->call == call && slot->receiving) {
@@ -1035,8 +1086,9 @@ static int send_once(struct afp_server *server, struct dsi_call *call,
                 slot->call = NULL;
             }
 
-            /* A call is armed only after its send returned 0: no post. */
-            (void) end_call(server, slot, call, AFP_NEVER_LEFT);
+            /* A call is armed only after its send returned 0: no post and
+             * no finish. */
+            (void) end_call(server, slot, call, AFP_NEVER_LEFT, &finishes);
             pthread_mutex_unlock(&server->ring.lock);
         }
     }
@@ -1188,6 +1240,46 @@ void afpc_dsi_call_give_up(struct afp_server *server, struct dsi_call *call)
     }
 
     pthread_mutex_unlock(&ring->lock);
+}
+
+/*!
+ * @brief Arm a finish on a call, run by the thread that ends the call
+ *
+ * The finish runs after the state lock, and owns the call's record, which it
+ * frees.
+ *
+ * @param[in]     server  the server the call went to
+ * @param[in,out] call    the call, whose send returned 0
+ * @param[in]     finish  the owner's work at the call's end
+ * @param[in]     owner   its argument
+ * @returns 0 once armed or run, or -EAGAIN for a connection that is not
+ *          connected, whose call its sender waits for
+ */
+int afpc_dsi_call_arm_finish(struct afp_server *server, struct dsi_call *call,
+                             void (*finish)(void *owner), void *owner)
+{
+    int done;
+    pthread_mutex_lock(&server->ring.lock);
+    done = call->done;
+
+    if (!done && __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+            != SERVER_STATE_CONNECTED) {
+        pthread_mutex_unlock(&server->ring.lock);
+        return -EAGAIN;
+    }
+
+    if (!done) {
+        call->finish = finish;
+        call->owner = owner;
+    }
+
+    pthread_mutex_unlock(&server->ring.lock);
+
+    if (done) {
+        finish(owner);
+    }
+
+    return 0;
 }
 
 /*!
@@ -2215,6 +2307,7 @@ static struct dsi_slot *hold_reply(struct afp_server *server,
 static void release_reply(struct afp_server *server, struct dsi_slot *slot,
                           int last, int result, int *took_reply)
 {
+    struct dsi_call *finishes = NULL;
     int linked = 0;
     pthread_mutex_lock(&server->ring.lock);
     slot->receiving = 0;
@@ -2225,9 +2318,9 @@ static void release_reply(struct afp_server *server, struct dsi_slot *slot,
     }
 
     if (last) {
-        linked = complete_slot(server, slot, result);
+        linked = complete_slot(server, slot, result, &finishes);
     } else if (!newer(slot->generation, server->ring.ended)) {
-        linked = complete_slot(server, slot, -EIO);
+        linked = complete_slot(server, slot, -EIO, &finishes);
     } else if (slot->pass_waiters > 0) {
         afpc_point(AFPC_POINT_SLOT_WAKE, server);
         pthread_cond_broadcast(&slot->done);
@@ -2238,6 +2331,8 @@ static void release_reply(struct afp_server *server, struct dsi_slot *slot,
     if (linked) {
         pthread_cond_broadcast(&server->port.posted);
     }
+
+    run_finishes(finishes);
 }
 
 /* afpc_dsi_read()'s answer for a read that gives the pass no bytes: the
@@ -3008,6 +3103,7 @@ int afpc_dsi_give_up_head(struct afp_server *server, unsigned int generation,
 {
     struct dsi_ring *ring = &server->ring;
     struct dsi_slot *slot = &ring->slots[turn % DSI_RING_MAX];
+    struct dsi_call *finishes = NULL;
     const char *name = NULL;
     unsigned int id = 0;
     unsigned int seconds = 0;
@@ -3020,7 +3116,7 @@ int afpc_dsi_give_up_head(struct afp_server *server, unsigned int generation,
         name = slot_command_name(slot);
         id = slot->requestid;
         seconds = deadline_length(ring, generation, slot);
-        linked = end_call(server, slot, slot->call, ETIMEDOUT);
+        linked = end_call(server, slot, slot->call, ETIMEDOUT, &finishes);
         slot->call = NULL;
         restart_clock(server);
     }
@@ -3030,6 +3126,9 @@ int afpc_dsi_give_up_head(struct afp_server *server, unsigned int generation,
     if (linked) {
         pthread_cond_broadcast(&server->port.posted);
     }
+
+    /* A connecting connection carries no call with a finish; none runs. */
+    run_finishes(finishes);
 
     if (!name) {
         return 0;
@@ -3057,6 +3156,7 @@ int afpc_dsi_end_ring(struct afp_server *server, unsigned int generation,
                       int error)
 {
     struct dsi_ring *ring = &server->ring;
+    struct dsi_call *finishes = NULL;
     const struct dsi_slot *head;
     const char *name = NULL;
     unsigned int id = 0;
@@ -3091,7 +3191,7 @@ int afpc_dsi_end_ring(struct afp_server *server, unsigned int generation,
         }
 
         if (slot->call) {
-            linked |= end_call(server, slot, slot->call, error);
+            linked |= end_call(server, slot, slot->call, error, &finishes);
             slot->call = NULL;
         }
 
@@ -3106,6 +3206,8 @@ int afpc_dsi_end_ring(struct afp_server *server, unsigned int generation,
     if (linked) {
         pthread_cond_broadcast(&server->port.posted);
     }
+
+    run_finishes(finishes);
 
     if (error == ETIMEDOUT && half_closed) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,

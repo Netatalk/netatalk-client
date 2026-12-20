@@ -482,21 +482,26 @@ int main(int argc, char **argv)
         unsigned int volume_size = (unsigned int)(sizeof(struct dsi_header)
                                                   + sizeof(parameters));
         struct afp_volume volume;
+        struct afp_volparms r;
         memcpy(volume_reply + sizeof(struct dsi_header), parameters,
                sizeof(parameters));
         memset(&volume, 0, sizeof(volume));
-        CHECK(afp_getvolparms_reply(NULL, volume_reply, volume_size,
-                                    &volume) == 0);
+        memset(&r, 0, sizeof(r));
+        r.volume = &volume;
+        CHECK(afp_getvolparms_reply(NULL, volume_reply, volume_size, &r) == 0);
         CHECK(volume.attributes == 1 && volume.signature == 2
               && volume.volid == 7);
         CHECK(volume.creation_date == afp_date_to_unix(NULL, htonl(16))
               && volume.modification_date == afp_date_to_unix(NULL, htonl(32))
               && volume.backup_date == afp_date_to_unix(NULL, htonl(48)));
-        CHECK(volume.stat.f_bfree == 0x30000 && volume.stat.f_blocks == 0x40000
-              && volume.stat.f_bsize == 4096);
+        /* The counts go into the ask's record, in blocks. */
+        CHECK(r.stat.f_bfree == 0x30 && r.stat.f_blocks == 0x40
+              && r.stat.f_bsize == 4096 && r.stat.f_frsize == 4096);
+        CHECK(volume.stat.f_bfree == 0 && volume.stat.f_blocks == 0
+              && volume.stat.f_bsize == 0);
         /* A reply a byte short of its block size is refused. */
-        CHECK(afp_getvolparms_reply(NULL, volume_reply, volume_size - 1,
-                                    &volume) != 0);
+        CHECK(afp_getvolparms_reply(NULL, volume_reply, volume_size - 1, &r)
+              != 0);
     }
     {
         /* AFP 2's statfs asks for the 32-bit sizes alone, which then lie
@@ -508,15 +513,18 @@ int main(int argc, char **argv)
         static uint32_t storage[8];
         char *volume_reply = (char *) storage;
         struct afp_volume volume;
+        struct afp_volparms r;
         memcpy(volume_reply + sizeof(struct dsi_header), parameters,
                sizeof(parameters));
         memset(&volume, 0, sizeof(volume));
+        memset(&r, 0, sizeof(r));
+        r.volume = &volume;
         CHECK(afp_getvolparms_reply(NULL, volume_reply,
                                     (unsigned int)(sizeof(struct dsi_header)
                                                    + sizeof(parameters)),
-                                    &volume) == 0);
-        CHECK(volume.stat.f_bfree == 0x100000
-              && volume.stat.f_blocks == 0x200000);
+                                    &r) == 0);
+        CHECK(r.stat.f_bfree == 0x100 && r.stat.f_blocks == 0x200
+              && r.stat.f_bsize == 4096);
     }
     return test_tap_finish();
 }
