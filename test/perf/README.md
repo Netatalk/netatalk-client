@@ -72,6 +72,12 @@ filesystem. A timed write ends with the file's `close`, which sends what
 the kernel or the client still holds. A timed read starts after
 `posix_fadvise(POSIX_FADV_DONTNEED)` has dropped the file's cached pages.
 
+The dashboard raises the AFP mount's read-ahead to 1 MiB as root, from
+`AFP_READ_AHEAD_KB` in `.github/workflows/perf.yml`. A read then reaches
+the client in requests of 1 MiB. Linux before 7.3, which the runners run,
+reads a FUSE file in 128 KiB by default, and only root may raise that. The
+kernel CIFS client sets its mount's read-ahead to twice its 4 MiB `rsize`.
+
 `copy_file_range()` stands in for the server-side copies: an SMB3 server
 runs it as a server-side copy, an NFS 4.2 server as a COPY, a FUSE daemon
 through its `copy_file_range` operation when it has one; without an offload
@@ -86,7 +92,7 @@ and once per pass otherwise.
 | afp_lantest test | POSIX calls in the timed region | Count | Netatalk FUSE client path |
 | --- | --- | --- | --- |
 | Writing one large file | `pwrite` per 1 MiB chunk, `close` | 101 | one `FPWriteExt` per chunk (`max_write` is the server quantum), and `FPCloseFork` at close |
-| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per request of the kernel's read-ahead, 128 KiB each |
+| Reading one large file | `pread` per 1 MiB chunk, `close` | 101 | one `FPReadExt` per request of the kernel's read-ahead: 1 MiB as the dashboard sets it, 128 KiB by default |
 | Creating 2000 files | `mknod`, `stat` | 4,000 | `FPCreateFile`, `FPOpenFork`, `FPSetFileDirParms` for the mode, `FPCloseFork` and about three `FPGetFileDirParms`: libfuse turns `mknod` into create plus release; the `stat` is served by the kernel |
 | Create 2000 dirs tree | `mkdir` | 2,000 | `FPCreateDir` and `FPSetFileDirParms` for the mode, plus a lookup |
 | Open, write 1024 bytes, close | `open`, `pwrite`, `close` | 6,000 | `FPOpenFork`, `FPWriteExt`, `FPCloseFork` |
@@ -151,7 +157,7 @@ docker build -f test/perf/Dockerfile --build-arg BASE_IMAGE=netatalk-client-perf
 mkdir -p results
 docker run --privileged --rm -v "$PWD/results:/results" \
     -e AFP_USER=atalk1 -e AFP_PASS=afptest1 -e AFP_GROUP=afpusers \
-    -e SHARE_NAME=test1 -e INSECURE_AUTH=1 -e AFP_CNID_TMPFS=1 \
+    -e SHARE_NAME=test1 -e INSECURE_AUTH=1 -e AFP_CNID_TMPFS=1 -e AFP_READ_AHEAD_KB=1024 \
     -e TESTSUITE=lan -e MOUNTS="afp smb" -e AFP_TEST_ITERATIONS=2 -e TEST_FLAGS=-c \
     netatalk-client-perf
 perl contrib/scripts/plot_lantest.pl results/lantest-afp.csv -o lantest

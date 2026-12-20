@@ -753,6 +753,71 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_quantum_edges: reads at offsets across a quantum's edge, direct and
+# through the page cache, return their range's bytes; one past the end is short.
+# -----------------------------------------------------------------------
+{
+    my $q    = server_quantum();
+    my $size = 3 * $q + 12345;
+    my $step = int($q / 3) + 7;
+    my $path = "$mnt_dir/edges.bin";
+    # write_bytes()'s pattern, which gives the bytes of any range.
+    my $expected = substr(pack('N*', 0 .. (($size + 3) >> 2) - 1), 0, $size);
+    write_bytes($path, $size);
+
+    # Read the file in order, $step bytes a read, and check each read's bytes,
+    # the total and the read of 0 at the end.
+    my $in_order = sub {
+        my ($flags, $name) = @_;
+        sysopen(my $fh, $path, O_RDONLY | $flags) or BAIL_OUT("Cannot open $path: $!");
+        my ($total, $got, $bytes, @wrong) = (0);
+
+        while ($got = sysread($fh, $bytes, $step)) {
+            push @wrong, $total if $bytes ne substr($expected, $total, $got);
+            $total += $got;
+        }
+
+        close $fh;
+        is($total,   $size, "fuse_quantum_edges: $name read the whole file");
+        is($got,     0,     "fuse_quantum_edges: $name end in a read of 0");
+        is("@wrong", '',    "fuse_quantum_edges: $name each have the bytes of their range");
+    };
+
+  SKIP: {
+        skip 'this Perl has no O_DIRECT', 5 unless $O_DIRECT;
+        $in_order->($O_DIRECT, 'direct reads of a third of a quantum and 7 bytes');
+        my @edges = (
+                     [$q - 1,         2],
+                     [$q - 4096,      8192],
+                     [$q - 1,         $q + 2],
+                     [2 * $q - 100,   200],
+                     [$q >> 1,        2 * $q],
+                     [3 * $q - 1,     12346],
+                     [3 * $q + 12340, 100],
+        );
+        my (@counts, @lengths, @wrong);
+        sysopen(my $fh, $path, O_RDONLY | $O_DIRECT) or BAIL_OUT("Cannot open $path for direct reading: $!");
+
+        for my $edge (@edges) {
+            my ($at, $len) = @$edge;
+            sysseek($fh, $at, 0);
+            my $got = sysread($fh, my $bytes, $len);
+            push @counts,  $got // 'undef';
+            push @lengths, $at + $len < $size ? $len : $size - $at;
+            push @wrong,   $at unless defined $got && $bytes eq substr($expected, $at, $got);
+        }
+
+        close $fh;
+        is("@counts", "@lengths",
+           'fuse_quantum_edges: direct reads across an edge return their lengths, short past the end');
+        is("@wrong", '', 'fuse_quantum_edges: direct reads across an edge each have the bytes of their range');
+    }
+
+    $in_order->(0, 'reads through the page cache');
+    unlink $path;
+}
+
+# -----------------------------------------------------------------------
 # fuse_create_flight: a create sends one each of FPCreateFile, FPOpenFork and
 # FPSetFileDirParms; the read sent with the mode answers libfuse's stat.
 # -----------------------------------------------------------------------

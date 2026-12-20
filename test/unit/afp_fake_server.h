@@ -177,6 +177,10 @@ struct afp_fake_server {
     /*! the bytes one FPReadExt's reply leaves off at kFPNoErr, or 0 */
     uint32_t read_short;
     uint8_t read_short_skip; /*!< the FPReadExt requests answered whole first */
+    /*! whether the FPReadExt request read_empty_skip answers no bytes at
+     * kFPNoErr, short of the file's end */
+    uint8_t read_empty;
+    uint8_t read_empty_skip; /*!< the FPReadExt requests answered whole first */
     /*! the payload bytes one FPReadExt's reply sends before its connection
      * ends, or 0 */
     uint32_t read_cut;

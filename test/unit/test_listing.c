@@ -111,6 +111,7 @@ int main(int argc, char **argv)
     uint32_t capacity, pool_cap;
     const struct afp_dirent *file;
     const struct afp_dirent *dir;
+    struct afp_dirent copy;
     test_tap_init(argc, argv);
     memset(&server, 0, sizeof(server));
     memset(&volume, 0, sizeof(volume));
@@ -280,6 +281,56 @@ int main(int argc, char **argv)
     ts = afp_dirent_time(&volume, &listing.entries[0], kFPModDateBit,
                          INT64_C(-2000000000));
     CHECK(ts.tv_sec == -2 && ts.tv_nsec == 0);
+    /* With a window, a data fork's block is the request unit; else 4,096. */
+    file = &listing.entries[0];
+    CHECK(afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 4096);
+    volume.readahead = 16;
+    server.quantum = 1077248;
+    CHECK(afp_request_cap(&volume) == 1048576
+          && afp_dirent_to_stat(&volume, file, &st) == 0
+          && S_ISREG(st.st_mode) && st.st_blksize == 1048576);
+    CHECK(afp_dirent_to_stat(&volume, &listing.entries[1], &st) == 0
+          && S_ISDIR(st.st_mode) && st.st_blksize == 4096);
+    copy = *file;
+    copy.kind = AFP_META_RESOURCE;
+    CHECK(afp_dirent_to_stat(&volume, &copy, &st) == 0
+          && S_ISREG(st.st_mode) && st.st_blksize == 4096);
+    copy = *file;
+    copy.valid |= kFPUnixPrivsBit;
+    copy.unixprivs.permissions = S_IFLNK | 0777;
+    CHECK(afp_dirent_to_stat(&volume, &copy, &st) == 0
+          && S_ISLNK(st.st_mode) && st.st_blksize == 4096);
+    server.quantum = 1048576;
+    CHECK(afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 1048576);
+    server.quantum = 4194304;
+    CHECK(afp_request_cap(&volume) == 1048576
+          && afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 1048576);
+    server.quantum = 528384;
+    CHECK(afp_request_cap(&volume) == 528384
+          && afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 524288);
+    server.quantum = 1007616;
+    CHECK(afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 524288);
+    /* A 3.1 or 4.5 server's least quantum, 32,000: a power of two below. */
+    server.quantum = 32000;
+    CHECK(afp_request_unit(&volume, 16384) == 16384
+          && afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 16384);
+    /* Below a floor the floor: 16 KiB for iosize=, 4,096 for the block. */
+    server.quantum = 8192;
+    CHECK(afp_request_unit(&volume, 16384) == 16384
+          && afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 8192);
+    server.quantum = 2048;
+    CHECK(afp_dirent_to_stat(&volume, file, &st) == 0
+          && st.st_blksize == 4096);
+    server.quantum = 0;
+    CHECK(afp_request_cap(&volume) == 1048576);
+    volume.readahead = 0;
     afp_listing_free(&listing);
     CHECK(listing.entries == NULL && listing.pool == NULL
           && listing.count == 0 && listing.capacity == 0);
