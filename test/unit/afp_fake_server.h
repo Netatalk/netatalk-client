@@ -32,6 +32,20 @@
 #define AFP_FAKE_SERVER_BUSY_AT_OPEN 2
 /* or every connection's first request, the status's among them. */
 #define AFP_FAKE_SERVER_BUSY_ALWAYS 3
+/* The objects a table holds */
+#define AFP_FAKE_SERVER_OBJECTS 8
+
+/*! @brief An object of the fake server's table */
+struct afp_fake_object {
+    uint32_t did;           /*!< its folder, or 0 for a free entry */
+    char name[32];          /*!< its name as requests carry it */
+    uint32_t cnid;
+    /*! FPGetFileDirParms' attributes; rename-inhibit refuses its move */
+    uint16_t attributes;
+    uint8_t isdir;
+    /*! its contents' tag, which FPCopyFile copies and FPExchangeFiles swaps */
+    uint32_t data;
+};
 
 /* The server end of a session: a socketpair or a loopback listener. */
 struct afp_fake_server {
@@ -73,11 +87,14 @@ struct afp_fake_server {
     pthread_cond_t hold_cond;
     uint8_t read_only;      /*!< whether to answer as a read-only filesystem */
     uint16_t volume_id;     /*!< the ID FPOpenVol answers, or 1 when 0 */
+    /*! whether each FPOpenVol gives a new volume ID, the old ones refused */
+    uint8_t volume_ids_by_session;
     /*! whether FPOpenVol answers a volume without fixed directory IDs */
     uint8_t volume_variable;
     uint8_t second_volume;  /*!< whether FPGetSrvrParms lists vol2 after vol */
     uint8_t name_taken;     /*!< whether a soft create finds the name taken */
-    uint8_t file_params;    /*!< whether FPGetFileDirParms answers an object */
+    /*! whether FPGetFileDirParms, FPResolveID, FPGetForkParms find an object */
+    uint8_t file_params;
     uint8_t params_dir;     /*!< whether it is a directory, not a file */
     /*! the answers that are directories too, bit 0 for the first */
     uint16_t params_dirs;
@@ -85,6 +102,11 @@ struct afp_fake_server {
     uint16_t params_empty;
     unsigned int params_answers; /*!< FPGetFileDirParms answered so far */
     uint32_t params_cnid;   /*!< its node ID, or 0 for none in the answer */
+    /*! the parent ID an answer carries where asked, or 0 for none */
+    uint32_t params_parent;
+    const char *params_name; /*!< and its UTF-8 name, "file" when NULL */
+    /*! the last FPOpenFork's node ID, which FPGetForkParms answers */
+    uint32_t opened_cnid;
     /*! whether node IDs differ by name, the same in either case */
     uint8_t cnid_by_name;
     /*! whether a node ID below the root is its directory's plus one */
@@ -160,7 +182,11 @@ struct afp_fake_server {
     uint32_t read_cut;
     uint8_t read_cut_skip;  /*!< the FPReadExt requests answered whole first */
     unsigned int reads_seen;
-    const char *xattr_value; /*!< FPGetExtAttr's value, or NULL */
+    /*! FPGetExtAttr's value, or NULL; with one, FPListExtAttrs lists "k" */
+    const char *xattr_value;
+    uint64_t volume_free;   /*!< the bytes free FPGetVolParms answers */
+    uint64_t volume_total;  /*!< and the volume's bytes */
+    uint32_t volume_block;  /*!< and its block size, 4096 when 0 */
     int inspected;          /*!< whether listed holds a copy */
     struct afp_file_info listed;
     uint8_t commands[64];   /*!< the first 64 commands received, in order */
@@ -170,6 +196,10 @@ struct afp_fake_server {
     unsigned int tickles;     /*!< the DSITickle requests received */
     /*! atomic: a reconnect's connection answers beside the old one */
     unsigned int forks_open;
+    /*! whether a fork takes the lowest free number from AFP_FAKE_SERVER_FORK */
+    uint8_t forks_numbered;
+    /*! each fork number's node ID, which FPGetForkParms answers; 0 is free */
+    uint32_t fork_cnids[8];
     /*! whether an open asking deny-write is refused while a fork is open */
     uint8_t deny_conflicts;
     uint16_t status_flags;  /*!< the flags of the status reply */
@@ -186,7 +216,7 @@ struct afp_fake_server {
     int listener;           /*!< the listening socket, or -1 */
     struct sockaddr_in listen_addr;
     pthread_t accept_thread;
-    pthread_mutex_t lock;   /*!< guards the commands and the connections */
+    pthread_mutex_t lock;   /*!< guards the commands, connections and table */
     int stopping;           /*!< whether the listener stops accepting */
     int connections[AFP_FAKE_SERVER_MAX_CONNECTIONS];
     /*! whether each connection asked for the status and opened no session */
@@ -201,7 +231,25 @@ struct afp_fake_server {
                                     replay cache */
     /*! a bit for each request ID the session has carried, replay cache on */
     unsigned char session_ids[65536 / 8];
+    /*! whether requests find and change objects, locked once running */
+    uint8_t table;
+    /*! Netatalk 3.1's refusal of a file's own number, or 0 for main's answer */
+    int32_t file_number_refusal;
+    /*! whether names match in either case, a rename to another case allowed */
+    uint8_t table_folds_case;
+    struct afp_fake_object objects[AFP_FAKE_SERVER_OBJECTS];
+    uint32_t next_cnid;     /*!< a create's node ID, 900 on when 0 */
+    /*! the tag of a file the next FPCopyFile finds at its new name, or 0 */
+    uint32_t copy_taken;
+    /*! command whose request drop_nth, from 0, is done, its connection ended */
+    uint8_t drop;
+    uint8_t drop_nth;
+    unsigned int drop_seen; /*!< its requests so far */
 };
+
+struct afp_fake_object *afp_fake_server_object(struct afp_fake_server *fake,
+                                               uint32_t did,
+                                               const char *name);
 
 int afp_fake_server_start(struct afp_fake_server *fake);
 void afp_fake_server_stop(struct afp_fake_server *fake);
@@ -209,6 +257,7 @@ int afp_fake_server_wait_held(struct afp_fake_server *fake);
 void afp_fake_server_release(struct afp_fake_server *fake);
 void afp_fake_server_release_aside(struct afp_fake_server *fake);
 unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake);
+unsigned int afp_fake_server_open_bitmap(const struct afp_fake_server *fake);
 int afp_fake_server_connect_within(int fd, const struct sockaddr_in *addr);
 int afp_fake_server_listen(struct afp_fake_server *fake);
 struct afp_server *afp_fake_server_connect(const struct afp_fake_server *fake);

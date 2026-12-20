@@ -15,7 +15,7 @@
  *
  * Part of the mid level: a volume's .AppleDouble view.
  * Lanes: data, metadata, directory.
- * Northbound: midlevel.c.
+ * Northbound: midlevel.c and the FUSE front end.
  * Southbound: the low level, the protocol layer and the rings.
  */
 
@@ -162,26 +162,71 @@ static int extra_translate(
 }
 
 /*!
- * @brief Whether the AppleDouble view answers for a name in a directory
+ * @brief Find the kind of pseudo-file a name in a directory names
  *
- * The view's folder in every directory and the server icon in the root
- * stand in for an object of that name the server lists.
+ * Reads a name as extra_translate() reads a path's last component.
  *
- * @param[in] volume  volume of the directory
- * @param[in] dir     path of the directory
- * @param[in] name    a name listed in it
- * @returns 1 when the view answers for the name, 0 otherwise
+ * @param[in]  volume       the volume
+ * @param[in]  parent_kind  0 for a folder, AFP_META_APPLEDOUBLE for its
+ *                          .AppleDouble directory
+ * @param[in]  parent_did   the folder's directory ID
+ * @param[in]  name         the name
+ * @param[out] objname      receives the name of the file a pseudo-file
+ *                          stands for, empty for the folder itself
+ * @param[in]  size         bytes of objname
+ * @returns an AFP_META_* kind, or 0 for a name that names no pseudo-file
  */
-int appledouble_shadows(const struct afp_volume *volume, const char *dir,
-                        const char *name)
+int appledouble_kind_of(const struct afp_volume *volume,
+                        unsigned int parent_kind, unsigned int parent_did,
+                        const char *name, char *objname, size_t size)
 {
+    size_t len = strlen(name);
+    size_t info = strlen(finderinfo_string);
+    size_t note = strlen(comment_string);
+    objname[0] = '\0';
+
     if (~volume->extra_flags & VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE) {
         return 0;
     }
 
-    return strcmp(name, appledouble) == 0
-           || (strcmp(dir, "/") == 0
-               && strcmp(name, &servericon_string[1]) == 0);
+    if (parent_kind == 0) {
+        if (strcmp(name, appledouble) == 0) {
+            return AFP_META_APPLEDOUBLE;
+        }
+
+        return parent_did == AFP_ROOT_DID
+               && strcmp(name, &servericon_string[1]) == 0
+               ? AFP_META_SERVER_ICON : 0;
+    }
+
+    if (parent_kind != AFP_META_APPLEDOUBLE) {
+        return 0;
+    }
+
+    if (len >= info && strcmp(name + len - info, finderinfo_string) == 0) {
+        snprintf(objname, size, "%.*s", (int)(len - info), name);
+        return AFP_META_FINDERINFO;
+    }
+
+    if (len >= note && strcmp(name + len - note, comment_string) == 0) {
+        snprintf(objname, size, "%.*s", (int)(len - note), name);
+        return AFP_META_COMMENT;
+    }
+
+    snprintf(objname, size, "%s", name);
+    return AFP_META_RESOURCE;
+}
+
+/*!
+ * @brief Whether a kind of pseudo-file stands for a file's fork or data
+ *
+ * @param[in] kind  an AFP_META_* kind
+ * @returns 1 for a resource fork, Finder information or a comment, else 0
+ */
+static int names_object(int kind)
+{
+    return kind == AFP_META_RESOURCE || kind == AFP_META_FINDERINFO
+           || kind == AFP_META_COMMENT;
 }
 
 /*!
@@ -425,7 +470,7 @@ int appledouble_close(struct afp_volume * volume, struct afp_file_info * fp)
         /* Fork 0: a new session or an open that named fork 0 left no fork;
          * the open leaves its record listed. */
         if (__atomic_load_n(&fp->forkid, __ATOMIC_ACQUIRE) == 0) {
-            remove_opened_fork(volume, fp);
+            fork_closed(volume, fp);
             return 0;
         }
 
@@ -439,7 +484,7 @@ int appledouble_close(struct afp_volume * volume, struct afp_file_info * fp)
         }
 
         rc = close_fork(volume, fp, 0);
-        remove_opened_fork(volume, fp);
+        fork_closed(volume, fp);
 
         /* Netatalk dates a written resource fork at its close. */
         if (__atomic_load_n(&fp->dirty, __ATOMIC_RELAXED)) {
@@ -513,7 +558,7 @@ int appledouble_write(struct afp_volume * volume, struct afp_file_info *fp,
             struct ml_target t;
             fork_names(volume, fp, &t);
 
-            if (behind_drain_path(volume, &t, ml_node_id(volume, &t, 1)) != 0) {
+            if (behind_drain_path(volume, &t, ml_node_id(volume, &t)) != 0) {
                 return -EIO;
             }
         }
@@ -710,47 +755,82 @@ int appledouble_read(struct afp_volume * volume, struct afp_file_info *fp,
 /*!
  * @brief Truncate the AppleDouble pseudo-file at path
  *
- * Sets a resource fork's length. Finder information accepts the call
- * without a request, and a comment's length goes through its open handle.
- *
  * @param[in] volume  volume of the file
  * @param[in] path    UTF-8 path of the pseudo-file
  * @param[in] offset  the new length
- * @returns 1 for a resource fork or Finder information, 0 for another file
- *          or a comment, or a negative errno
+ * @returns 1 for a pseudo-file, 0 for another file, or a negative errno, as
+ *          appledouble_truncate_kind() gives it
  */
 int appledouble_truncate(struct afp_volume * volume, const char *path,
                          off_t offset)
 {
+    struct ml_target t;
     char *newpath;
-    int resource = extra_translate(volume, path, &newpath);
     int ret;
+    int resource = extra_translate(volume, path, &newpath);
 
-    if (resource < 0) {
+    if (resource <= 0) {
+        free(newpath);
         return resource;
     }
 
-    switch (resource) {
+    memset(&t, 0, sizeof(t));
+    ret = names_object(resource) ? ml_resolve(volume, newpath, &t) : 0;
+    ret = ret ? ret : appledouble_truncate_kind(volume, &t, resource, 0,
+                                                offset);
+    free(newpath);
+    return ret < 0 ? ret : 1;
+}
+
+/*!
+ * @brief Truncate a pseudo-file by its kind and its object
+ *
+ * @param[in] volume  volume of the object
+ * @param[in] t       the object's directory and name, for a resource fork,
+ *                    Finder information or a comment
+ * @param[in] kind    the pseudo-file's AFP_META_* kind
+ * @param[in] node    the node ID the object must hold, which a resource
+ *                    fork's open compares, or 0
+ * @param[in] offset  the new length
+ * @returns 0, or a negative errno: -EISDIR for the .AppleDouble directory,
+ *          -EPERM for the server icon, -EINVAL, or -ENOENT for another object
+ */
+int appledouble_truncate_kind(struct afp_volume *volume,
+                              const struct ml_target *t, unsigned int kind,
+                              uint32_t node, off_t offset)
+{
+    struct afp_file_info fp;
+    int close_ret;
+    int ret;
+
+    switch (kind) {
     case AFP_META_RESOURCE:
-        ret = ml_truncateresourcefork(volume, newpath, (uint64_t) offset);
-        free(newpath);
-        return ret < 0 ? ret : 1;
+        return ml_truncateresourcefork_at(volume, t, node, (uint64_t) offset);
 
     case AFP_META_APPLEDOUBLE:
-        free(newpath);
         return -EISDIR;
 
     case AFP_META_FINDERINFO:
-        free(newpath);
-        return 1;
+        return 0;
 
     case AFP_META_SERVER_ICON:
-        free(newpath);
         return -EPERM;
-    }
 
-    free(newpath);
-    return 0;
+    case AFP_META_COMMENT:
+        memset(&fp, 0, sizeof(fp));
+        ret = appledouble_open_kind(volume, t, kind, O_WRONLY, &fp);
+
+        if (ret < 0) {
+            return ret;
+        }
+
+        ret = ml_ftruncate(volume, &fp, offset);
+        close_ret = appledouble_close(volume, &fp);
+        return ret ? ret : close_ret;
+
+    default:
+        return -EINVAL;
+    }
 }
 
 /*!
@@ -803,80 +883,69 @@ int appledouble_ftruncate(struct afp_volume * volume,
 int appledouble_open(struct afp_volume * volume, const char *path, int flags,
                      struct afp_file_info *fp)
 {
+    struct ml_target t;
     char *newpath;
-    int ret = 0;
+    int ret;
     int resource = extra_translate(volume, path, &newpath);
 
-    if (resource < 0) {
+    if (resource <= 0) {
+        free(newpath);
         return resource;
     }
 
-    switch ((fp->resource = resource)) {
+    memset(&t, 0, sizeof(t));
+    ret = names_object(resource) ? ml_resolve(volume, newpath, &t) : 0;
+    ret = ret ? ret : appledouble_open_kind(volume, &t, resource, flags, fp);
+    free(newpath);
+    return ret < 0 ? ret : 1;
+}
+
+/*!
+ * @brief Open a pseudo-file by its kind and its object
+ *
+ * @param[in]     volume  volume of the object
+ * @param[in]     t       the object's directory and name, for a resource
+ *                        fork, Finder information or a comment
+ * @param[in]     kind    the pseudo-file's AFP_META_* kind
+ * @param[in]     flags   open(2) flags
+ * @param[in,out] fp      the record, which receives the pseudo-file's type
+ * @returns 0, or a negative errno: -EISDIR for the .AppleDouble directory,
+ *          -EPERM for a write or O_TRUNC open of the server icon, or -EINVAL
+ */
+int appledouble_open_kind(struct afp_volume *volume,
+                          const struct ml_target *t, unsigned int kind,
+                          int flags, struct afp_file_info *fp)
+{
+    int ret;
+
+    switch ((fp->resource = kind)) {
     case AFP_META_RESOURCE:
-        ret = ml_resolve_fork(volume, newpath, fp);
-
-        if (ret < 0) {
-            goto out;
-        }
-
-        ret = ll_open(volume, newpath, flags, fp);
-
-        if (ret < 0) {
-            goto out;
-        }
-
-        ret = 1;
-        goto out;
+        fork_now_named(fp, t);
+        return ll_open(volume, NULL, flags, fp);
 
     case AFP_META_APPLEDOUBLE:
-        ret = -EISDIR;
-        goto out;
+        return -EISDIR;
 
     case AFP_META_FINDERINFO:
-        ret = ml_resolve_fork(volume, newpath, fp);
-
-        if (ret < 0) {
-            goto out;
-        }
-
-        ret = 1;
-        goto out;
+        fork_now_named(fp, t);
+        return 0;
 
     case AFP_META_COMMENT:
-        ret = ml_resolve_fork(volume, newpath, fp);
-
-        if (ret < 0) {
-            goto out;
-        }
-
+        fork_now_named(fp, t);
         ret = ensure_dt_opened(volume);
 
-        if (ret != 0) {
-            goto out;
-        }
-
-        if (flags & O_TRUNC) {
+        if (ret == 0 && (flags & O_TRUNC)) {
             ret = set_comment_length(volume, fp->basename, fp->did, 0);
-
-            if (ret < 0) {
-                goto out;
-            }
         }
 
-        ret = 1;
-        goto out;
+        return ret < 0 ? ret : 0;
 
     case AFP_META_SERVER_ICON:
-        ret = (flags & (O_ACCMODE | O_TRUNC)) == O_RDONLY ? 1 : -EPERM;
-        goto out;
+        return (flags & (O_ACCMODE | O_TRUNC)) == O_RDONLY ? 0 : -EPERM;
 
     default:
-        break;
+        return -EINVAL;
     }
-
-out:
-    free(newpath);
-    return ret;
 }
 
 /*!
@@ -895,22 +964,52 @@ int appledouble_open_meta(struct afp_volume * volume, const char *path,
                           unsigned int resource, int flags,
                           struct afp_file_info *fp)
 {
+    struct ml_target t;
     int ret;
 
     if (!volume || !path || !fp) {
         return -EINVAL;
     }
 
+    ret = ml_resolve(volume, path, &t);
+    return ret < 0 ? ret
+           : appledouble_open_meta_at(volume, &t, resource, flags, 0, fp);
+}
+
+/*!
+ * @brief Open a file's resource fork or Finder information at its address
+ *
+ * @param[in]  volume    volume of the file
+ * @param[in]  t         the file's directory and name
+ * @param[in]  resource  AFP_META_RESOURCE or AFP_META_FINDERINFO
+ * @param[in]  flags     open(2) flags, for a resource fork
+ * @param[in]  node      the node ID the file must hold, which a resource
+ *                       fork's open compares, or 0
+ * @param[out] fp        receives the open record
+ * @returns 0, or a negative errno: the open's, -ENOENT for another object at
+ *          the address, or -EINVAL
+ */
+int appledouble_open_meta_at(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int resource,
+                             int flags, uint32_t node,
+                             struct afp_file_info *fp)
+{
+    if (!volume || !t || !fp) {
+        return -EINVAL;
+    }
+
     memset(fp, 0, sizeof(*fp));
     fp->resource = resource;
+    fp->cnid = node;
 
     switch (resource) {
     case AFP_META_RESOURCE:
-        ret = ml_resolve_fork(volume, path, fp);
-        return ret < 0 ? ret : ll_open(volume, path, flags, fp);
+        fork_now_named(fp, t);
+        return ll_open(volume, NULL, flags, fp);
 
     case AFP_META_FINDERINFO:
-        return ml_resolve_fork(volume, path, fp);
+        fork_now_named(fp, t);
+        return 0;
 
     default:
         return -EINVAL;
@@ -932,76 +1031,89 @@ int appledouble_open_meta(struct afp_volume * volume, const char *path,
 int appledouble_getattr(struct afp_volume * volume,
                         const char *path, struct stat *stbuf)
 {
-    int resource;
-    char *newpath;
     struct ml_target t;
-    struct afp_dirent e;
-    int how;
+    char *newpath;
     int ret;
-    resource = extra_translate(volume, path, &newpath);
+    int resource = extra_translate(volume, path, &newpath);
 
-    if (resource < 0) {
+    if (resource <= 0) {
+        free(newpath);
         return resource;
     }
 
-    switch (resource) {
+    /* A record the cache holds waits out no reconnect. */
+    memset(&t, 0, sizeof(t));
+    ret = names_object(resource) ? ml_resolve_cached(volume, newpath, &t) : 0;
+    ret = ret ? ret : appledouble_getattr_kind(volume, &t, resource, stbuf);
+    free(newpath);
+    return ret < 0 ? ret : 1;
+}
+
+/*!
+ * @brief Read the attributes of a pseudo-file by its kind and its object
+ *
+ * @param[in]  volume  volume of the object
+ * @param[in]  t       the object's directory and name, for a resource fork,
+ *                     Finder information or a comment
+ * @param[in]  kind    the pseudo-file's AFP_META_* kind
+ * @param[out] stbuf   receives the attributes
+ * @returns 0, or a negative errno: -ENOENT for the resource fork of an
+ *          object that is no file, -EINVAL for no pseudo-file's kind
+ */
+int appledouble_getattr_kind(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int kind,
+                             struct stat *stbuf)
+{
+    struct afp_dirent e;
+    int ret;
+
+    switch (kind) {
     case AFP_META_APPLEDOUBLE:
         stbuf->st_mode = 0700 | S_IFDIR;
-        goto okay;
+        return 0;
 
     case AFP_META_SERVER_ICON:
         stbuf->st_mode = 0444;
         afp_pseudo_file_stat(stbuf, AFP_SERVER_ICON_LEN);
-        goto okay;
+        return 0;
 
     case AFP_META_RESOURCE:
     case AFP_META_FINDERINFO:
     case AFP_META_COMMENT:
-        how = resource == AFP_META_RESOURCE ? ML_ENTRY_FORK : ML_ENTRY_CACHED;
-        /* A comment's FPGetComment waits out a reconnect in ml_entry(). */
-        ret = resource == AFP_META_COMMENT
-              ? ml_entry(volume, newpath, how, &t, &e)
-              : ml_entry_from_cache(volume, newpath, how, &t, &e);
+        break;
 
-        if (ret < 0) {
-            goto error;
-        }
-
-        /* Only a regular file has a resource fork. */
-        if (resource == AFP_META_RESOURCE && !S_ISREG(afp_dirent_mode(&e))) {
-            ret = -ENOENT;
-            goto error;
-        }
-
-        if (resource == AFP_META_COMMENT) {
-            ret = read_comment(volume, t.afp_name, t.did, NULL, 0);
-
-            if (ret < 0) {
-                goto error;
-            }
-
-            e.size = (uint64_t) ret;
-        } else if (resource == AFP_META_FINDERINFO) {
-            e.size = 32;
-        }
-
-        e.kind = (uint8_t) resource;
-        ret = ml_dirent_to_stat(volume, &t, &e, stbuf);
-
-        if (ret < 0) {
-            goto error;
-        }
-
-        goto okay;
+    default:
+        return -EINVAL;
     }
 
-    return 0;
-okay:
-    free(newpath);
-    return 1;
-error:
-    free(newpath);
-    return ret;
+    /* A comment's FPGetComment waits out a reconnect first. */
+    ret = kind == AFP_META_COMMENT ? ll_wait_out_reconnect(volume) : 0;
+    ret = ret ? ret : ml_entry_at(volume, t, kind == AFP_META_RESOURCE
+                                  ? ML_ENTRY_FORK : ML_ENTRY_CACHED, &e);
+
+    if (ret < 0) {
+        return ret;
+    }
+
+    /* Only a regular file has a resource fork. */
+    if (kind == AFP_META_RESOURCE && !S_ISREG(afp_dirent_mode(&e))) {
+        return -ENOENT;
+    }
+
+    if (kind == AFP_META_COMMENT) {
+        ret = read_comment(volume, t->afp_name, t->did, NULL, 0);
+
+        if (ret < 0) {
+            return ret;
+        }
+
+        e.size = (uint64_t) ret;
+    } else if (kind == AFP_META_FINDERINFO) {
+        e.size = 32;
+    }
+
+    e.kind = (uint8_t) kind;
+    return ml_dirent_to_stat(volume, t, &e, stbuf);
 }
 
 /*!
@@ -1020,11 +1132,10 @@ static int names_pseudo_file(const char *name)
            || (len >= note && strcmp(name + len - note, comment_string) == 0);
 }
 
+static int list_view(struct afp_volume *volume, struct afp_listing *l);
+
 /*!
  * @brief List the .AppleDouble directory at path
- *
- * Every entry beside it lists its Finder information and any comment, each
- * file a non-empty resource fork unless its name reads as a pseudo-file.
  *
  * @param[in]     volume  volume of the directory
  * @param[in]     path    UTF-8 path
@@ -1035,81 +1146,101 @@ static int names_pseudo_file(const char *name)
 int appledouble_readdir(struct afp_volume * volume,
                         const char *path, struct afp_listing *l)
 {
-    int resource;
     char *newpath;
-    resource = extra_translate(volume, path, &newpath);
+    int ret;
+    int resource = extra_translate(volume, path, &newpath);
 
-    if (resource < 0) {
+    if (resource <= 0) {
+        free(newpath);
         return resource;
     }
 
-    switch (resource) {
-    case 0:
-        return 0;
+    ret = resource == AFP_META_APPLEDOUBLE
+          ? ml_list_directory(volume, newpath, l) : -ENOTDIR;
+    free(newpath);
+    ret = ret < 0 ? ret : list_view(volume, l);
+    return ret < 0 ? ret : 1;
+}
 
-    case AFP_META_APPLEDOUBLE: {
-        uint32_t real, kept = 0;
-        int ret = ml_list_directory(volume, newpath, l);
+/*!
+ * @brief List a folder's .AppleDouble directory by its kind and its folder
+ *
+ * @param[in]     volume  volume of the folder
+ * @param[in]     t       the folder's parent and name, or its own ID and an
+ *                        empty name
+ * @param[in]     kind    the pseudo-file's AFP_META_* kind
+ * @param[in,out] l       an empty listing, which receives the entries
+ * @returns 0, or a negative errno: -ENOTDIR for a pseudo-file
+ */
+int appledouble_readdir_kind(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int kind,
+                             struct afp_listing *l)
+{
+    int ret = kind == AFP_META_APPLEDOUBLE ? ml_list_directory_at(volume, t, l)
+              : -ENOTDIR;
+    return ret < 0 ? ret : list_view(volume, l);
+}
 
-        if (ret < 0) {
-            free(newpath);
-            return ret;
-        }
+/*!
+ * @brief Make a folder's listing its .AppleDouble directory's
+ *
+ * Every entry beside it lists its Finder information and any comment, each
+ * file a non-empty resource fork unless its name reads as a pseudo-file.
+ *
+ * @param[in]     volume  volume of the folder
+ * @param[in,out] l       the folder's listing, which takes the view's
+ *                        entries in its own place, freed where that fails
+ * @returns 0, or a negative errno
+ */
+static int list_view(struct afp_volume *volume, struct afp_listing *l)
+{
+    uint32_t real = l->count;
+    uint32_t kept = 0;
+    int ret = 0;
 
-        real = l->count;
+    for (uint32_t i = 0; i < real && ret == 0; i++) {
+        /* A copy: the appends may move the array. A listed name is in the
+         * client's form, a request's in the volume's. */
+        struct afp_dirent e = l->entries[i];
+        char afp_name[AFPC_MAX_NAME_BYTES];
+        ret = afp_listing_append(l, &e, finderinfo_string,
+                                 AFP_META_FINDERINFO, 32);
 
-        for (uint32_t i = 0; i < real && ret == 0; i++) {
-            /* A copy: the appends may move the array. A listed name is in
-             * the client's form, a request's in the volume's. */
-            struct afp_dirent e = l->entries[i];
-            char afp_name[AFPC_MAX_NAME_BYTES];
-            ret = afp_listing_append(l, &e, finderinfo_string,
-                                     AFP_META_FINDERINFO, 32);
+        if (ret == 0
+                && convert_path_to_afp(volume->path_encoding, afp_name,
+                                       afp_dirent_name(l, &e),
+                                       (int) sizeof(afp_name)) == 0) {
+            int size = read_comment(volume, afp_name, e.parent_did, NULL, 0);
 
-            if (ret == 0
-                    && convert_path_to_afp(volume->path_encoding, afp_name,
-                                           afp_dirent_name(l, &e),
-                                           (int) sizeof(afp_name)) == 0) {
-                int size = read_comment(volume, afp_name, e.parent_did, NULL,
-                                        0);
-
-                if (size > 0) {
-                    ret = afp_listing_append(l, &e, comment_string,
-                                             AFP_META_COMMENT, (uint64_t) size);
-                }
+            if (size > 0) {
+                ret = afp_listing_append(l, &e, comment_string,
+                                         AFP_META_COMMENT, (uint64_t) size);
             }
-
-            /* A file's resource fork stays listed, but not under a name the
-             * view's lookup reads as another file's pseudo-file. */
-            if (S_ISREG(afp_dirent_mode(&e)) && e.resourcesize != 0
-                    && !names_pseudo_file(afp_dirent_name(l, &e))) {
-                e.kind = AFP_META_RESOURCE;
-                l->entries[kept++] = e;
-            }
         }
 
-        if (ret < 0) {
-            afp_listing_free(l);
-            free(newpath);
-            return ret;
+        /* A file's resource fork stays listed, but not under a name the
+         * view's lookup reads as another file's pseudo-file. */
+        if (S_ISREG(afp_dirent_mode(&e)) && e.resourcesize != 0
+                && !names_pseudo_file(afp_dirent_name(l, &e))) {
+            e.kind = AFP_META_RESOURCE;
+            l->entries[kept++] = e;
         }
-
-        /* The pseudo-files close up behind the entries kept; an empty
-         * listing has no array. */
-        if (l->count > real) {
-            memmove(&l->entries[kept], &l->entries[real],
-                    (l->count - real) * sizeof(*l->entries));
-        }
-
-        l->count -= real - kept;
-        free(newpath);
-        return 1;
     }
 
-    default:
-        free(newpath);
-        return -ENOTDIR;
+    if (ret < 0) {
+        afp_listing_free(l);
+        return ret;
     }
+
+    /* The pseudo-files close up behind the entries kept; an empty listing
+     * has no array. */
+    if (l->count > real) {
+        memmove(&l->entries[kept], &l->entries[real],
+                (l->count - real) * sizeof(*l->entries));
+    }
+
+    l->count -= real - kept;
+    return 0;
 }
 
 /*!
@@ -1174,30 +1305,6 @@ int appledouble_rmdir(struct afp_volume * volume, const char *path)
     int resource;
     char *newpath;
     resource = extra_translate(volume, path, &newpath);
-    free(newpath);
-
-    if (resource <= 0) {
-        return resource;
-    }
-
-    return -EPERM;
-}
-
-/*!
- * @brief Refuse a link at a path of the .AppleDouble view
- *
- * @param[in] vol    volume of the link
- * @param[in] path1  unused: a link's target is any text
- * @param[in] path2  UTF-8 path of the new link
- * @returns 0 for a path that names no pseudo-file, -EPERM for one, or
- *          -ENOMEM
- */
-int appledouble_symlink(struct afp_volume *vol, const char *path1 _U_,
-                        const char *path2)
-{
-    int resource;
-    char *newpath;
-    resource = extra_translate(vol, path2, &newpath);
     free(newpath);
 
     if (resource <= 0) {

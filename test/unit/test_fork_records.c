@@ -24,6 +24,7 @@
 #include "lib/forklist.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
+#include "path_forms.h"
 #include "tap.h"
 
 /*!
@@ -82,27 +83,29 @@ static int utest_refused_truncation_at_open_unlists_its_record(void)
 }
 
 /*!
- * @brief Whether a listed record holds the open's fork number and, of the
- *        fields the open-fork list's walks read, nothing else
+ * @brief Whether a listed record names the link and holds the open's fork alone
+ *
+ * A change's test of the open forks finds the link by its folder and name.
  *
  * @param[in] fp  the record
  * @returns 1 when it does, 0 when not
  */
-static int holds_fork_alone(const struct afp_file_info *fp)
+static int names_link_and_fork(const struct afp_file_info *fp)
 {
     return fp->forkid == AFP_FAKE_SERVER_FORK && !fp->largelist_next
-           && !fp->writable && !fp->dirty && !fp->resource && !fp->did
-           && fp->basename[0] == '\0';
+           && !fp->writable && !fp->dirty && !fp->resource
+           && fp->did == AFP_ROOT_DID && strcmp(fp->basename, "link") == 0
+           && fp->hidden_did == 0;
 }
 
 /*!
- * @brief A link's read lists a record holding its fork alone
+ * @brief A link's read lists a record naming the link and holding its fork
  *
  * It is listed while the read is in flight, whatever the stack held before.
  *
  * @returns 0, or the number of the step that failed
  */
-static int utest_readlink_record_holds_the_fork_alone(void)
+static int utest_readlink_record_names_the_link(void)
 {
     struct afp_fake_server fake;
     char target[64];
@@ -116,7 +119,7 @@ static int utest_readlink_record_holds_the_fork_alone(void)
     }
 
     afp_fake_server_dirty_stack();
-    rc = ml_readlink(&fake.volume, "/link", target, sizeof(target));
+    rc = readlink_path(&fake.volume, "/link", target, sizeof(target));
     afp_fake_server_stop(&fake);
 
     if (rc != 0 || strcmp(target, "target") != 0) {
@@ -127,17 +130,17 @@ static int utest_readlink_record_holds_the_fork_alone(void)
         return 3;
     }
 
-    return holds_fork_alone(&fake.listed) ? 0 : 4;
+    return names_link_and_fork(&fake.listed) ? 0 : 4;
 }
 
 /*!
- * @brief A link's creation lists a record holding its fork alone
+ * @brief A link's creation lists a record naming the link and holding its fork
  *
  * It is listed while the link's target is written.
  *
  * @returns 0, or the number of the step that failed
  */
-static int utest_symlink_record_holds_the_fork_alone(void)
+static int utest_symlink_record_names_the_link(void)
 {
     struct afp_fake_server fake;
     int rc;
@@ -149,7 +152,7 @@ static int utest_symlink_record_holds_the_fork_alone(void)
     }
 
     afp_fake_server_dirty_stack();
-    rc = ml_symlink(&fake.volume, "target", "/link");
+    rc = symlink_path(&fake.volume, "target", "/link");
     afp_fake_server_stop(&fake);
 
     if (rc != 0) {
@@ -160,7 +163,7 @@ static int utest_symlink_record_holds_the_fork_alone(void)
         return 3;
     }
 
-    return holds_fork_alone(&fake.listed) ? 0 : 4;
+    return names_link_and_fork(&fake.listed) ? 0 : 4;
 }
 
 /*!
@@ -223,7 +226,7 @@ static int read_link(const char *data, char *target, size_t size)
         return 1;
     }
 
-    rc = ml_readlink(&fake.volume, "/link", target, size);
+    rc = readlink_path(&fake.volume, "/link", target, size);
     afp_fake_server_stop(&fake);
     return rc;
 }
@@ -344,7 +347,7 @@ static int utest_link_reads_on_a_read_only_volume(void)
         return 1;
     }
 
-    rc = ml_readlink(&fake.volume, "/link", target, sizeof(target));
+    rc = readlink_path(&fake.volume, "/link", target, sizeof(target));
     afp_fake_server_stop(&fake);
 
     if (rc != 0) {
@@ -368,7 +371,7 @@ static int make_link(struct afp_fake_server *fake)
         return 1;
     }
 
-    rc = ml_symlink(&fake->volume, "../target", "/link");
+    rc = symlink_path(&fake->volume, "../target", "/link");
     afp_fake_server_stop(fake);
     return rc;
 }
@@ -522,10 +525,10 @@ int main(int argc, char **argv)
     TEST_int(afp_main_quick_startup(NULL), 0, "the event loop starts");
     TEST_int(utest_refused_truncation_at_open_unlists_its_record(), 0,
              "a truncation refused at open leaves no record listed");
-    TEST_int(utest_readlink_record_holds_the_fork_alone(), 0,
-             "a link's read lists a record holding its fork alone");
-    TEST_int(utest_symlink_record_holds_the_fork_alone(), 0,
-             "a link's creation lists a record holding its fork alone");
+    TEST_int(utest_readlink_record_names_the_link(), 0,
+             "a link's read lists a record naming the link and its fork");
+    TEST_int(utest_symlink_record_names_the_link(), 0,
+             "a link's creation lists a record naming the link and its fork");
     TEST_int(utest_truncate_record_is_the_opens(), 0,
              "a resource fork's truncation lists the open's record");
     TEST_int(utest_target_filling_the_buffer_is_cut(), 0,

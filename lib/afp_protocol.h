@@ -124,6 +124,9 @@ enum {
 #define kUserCanRead 0x02000000U
 #define kUserCanWrite 0x04000000U
 
+/* The invisible bit of the Finder flags, Finder information bytes 8 and 9 */
+#define AFP_FINDERINFO_FLAG_INVISIBLE 0x4000
+
 /* AFP Reference: Constants > AFP Protocol Constants > File and Directory Bitmap */
 enum {
     kFPAttributeBit = 0x1,

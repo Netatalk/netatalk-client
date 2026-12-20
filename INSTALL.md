@@ -24,7 +24,7 @@ The test suite requires Perl with the `Test::More`, `File::Temp`, and
 | libgcrypt  | encrypted UAMs                                            |
 | readline   | afpcmd client                                             |
 | libedit    | alternative to *readline* on f.e. Alpine Linux or FreeBSD |
-| libfuse    | FUSE client; v3 recommended, compatible with v2.9         |
+| libfuse    | FUSE client; version 3.2 or later                         |
 | libbsd     | mandatory on Linux when glibc < 2.38                      |
 
 #### macOS

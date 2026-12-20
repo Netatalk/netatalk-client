@@ -36,15 +36,16 @@ int appledouble_getattr(struct afp_volume * volume,
 int appledouble_readdir(struct afp_volume * volume,
                         const char *path, struct afp_listing *l);
 
-int appledouble_shadows(const struct afp_volume *volume, const char *dir,
-                        const char *name);
-
 int appledouble_open(struct afp_volume * volume, const char *path, int flags,
                      struct afp_file_info *newfp);
 
 int appledouble_open_meta(struct afp_volume * volume, const char *path,
                           unsigned int resource, int flags,
                           struct afp_file_info *fp);
+int appledouble_open_meta_at(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int resource,
+                             int flags, uint32_t node,
+                             struct afp_file_info *fp);
 
 int appledouble_read(struct afp_volume * volume, struct afp_file_info *fp,
                      char *buf, size_t size, off_t offset, size_t *amount_read,
@@ -67,11 +68,26 @@ int appledouble_readlink(struct afp_volume * volume, const char *path,
 
 int appledouble_rmdir(struct afp_volume * volume, const char *path);
 
-int appledouble_symlink(struct afp_volume *vol, const char *path1,
-                        const char *path2);
-
 int appledouble_rename(struct afp_volume * volume, const char *path_from,
                        const char *path_to);
+
+/* The view by a pseudo-file's kind and the target of the object it stands
+ * for, and the kind a name has */
+int appledouble_kind_of(const struct afp_volume *volume,
+                        unsigned int parent_kind, unsigned int parent_did,
+                        const char *name, char *objname, size_t size);
+int appledouble_getattr_kind(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int kind,
+                             struct stat *stbuf);
+int appledouble_open_kind(struct afp_volume *volume,
+                          const struct ml_target *t, unsigned int kind,
+                          int flags, struct afp_file_info *fp);
+int appledouble_readdir_kind(struct afp_volume *volume,
+                             const struct ml_target *t, unsigned int kind,
+                             struct afp_listing *l);
+int appledouble_truncate_kind(struct afp_volume *volume,
+                              const struct ml_target *t, unsigned int kind,
+                              uint32_t node, off_t offset);
 
 
 

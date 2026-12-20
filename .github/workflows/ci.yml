@@ -35,44 +35,6 @@ env:
   SMARTOS_BOOTSTRAP_SHA256: 4842f72b610d44cf98560253b6bf16ff4056016e5fe2c6932bc195156ac75772
 
 jobs:
-  build-alpine-fuse2:
-    name: Alpine Linux (with FUSE v2)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 24
-    container:
-      image: alpine:3.22.1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install dependencies
-        run: |
-          apk add --no-cache \
-            avahi-dev \
-            build-base \
-            fuse-dev \
-            libedit-dev \
-            libgcrypt-dev \
-            meson \
-            ninja \
-            perl
-      - name: Setup
-        run: meson setup build --prefix=/usr -Dwith-testsuite=true
-      - name: Compile
-        run: meson compile -C build
-      - name: Test
-        run: meson test -C build
-      - name: Install
-        run: meson install -C build
-      - name: Run
-        run: afpcmd -h
-      - name: Upload meson logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meson-logs-${{ github.job }}
-          path: build/meson-logs
-
   build-alpine-fuse3:
     name: Alpine Linux (with FUSE v3)
     runs-on: ubuntu-26.04
@@ -109,54 +71,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: meson-logs-${{ github.job }}
-          path: build/meson-logs
-
-  build-fedora-fuse2:
-    name: Fedora Linux (with FUSE v2) (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-26.04
-          - arch: arm64
-            runner: ubuntu-26.04-arm
-    timeout-minutes: 24
-    container:
-      image: fedora:42
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install dependencies
-        run: |
-          dnf --setopt=install_weak_deps=False --assumeyes install \
-            avahi-devel \
-            fuse-devel \
-            gcc \
-            libgcrypt-devel \
-            meson \
-            ninja-build \
-            perl-File-Temp \
-            perl-Test-Simple \
-            perl-interpreter \
-            readline-devel
-      - name: Setup
-        run: meson setup build --prefix=/usr -Dwith-testsuite=true
-      - name: Compile
-        run: meson compile -C build
-      - name: Test
-        run: meson test -C build
-      - name: Install
-        run: sudo meson install -C build
-      - name: Run
-        run: afpcmd -h
-      - name: Upload meson logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meson-logs-${{ github.job }}-${{ matrix.arch }}
           path: build/meson-logs
 
   build-fedora-fuse3:
@@ -207,8 +121,8 @@ jobs:
           name: meson-logs-${{ github.job }}-${{ matrix.arch }}
           path: build/meson-logs
 
-  build-ubuntu-fuse2:
-    name: Ubuntu 22.04 (with FUSE v2) (${{ matrix.arch }})
+  build-ubuntu-2204:
+    name: Ubuntu 22.04 (with FUSE v3) (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -231,7 +145,7 @@ jobs:
             libavahi-core-dev \
             libbsd-dev \
             libgcrypt-dev \
-            libfuse-dev \
+            libfuse3-dev \
             libreadline-dev \
             ninja-build \
             perl \
@@ -338,41 +252,11 @@ jobs:
             "the FUSE manager's exit and its forwards" \
             'reconnect into the session' \
             'create, truncate and metadata requests' \
-            'copy limit'
-      - name: Upload meson logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meson-logs-${{ github.job }}
-          path: build/meson-logs
-
-  build-macos-fuse2:
-    name: macOS 26 / Homebrew (Apple Silicon, with FUSE v2)
-    runs-on: macos-26
-    timeout-minutes: 24
-    env:
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-      HOMEBREW_NO_AUTO_UPDATE: 1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install dependencies
-        run: |
-          brew update
-          brew install \
-            macfuse \
-            meson
-      - name: Setup
-        run: meson setup build -Dforce-fuse-v2=true
-      - name: Compile
-        run: meson compile -C build
-      - name: Test
-        run: meson test -C build
-      - name: Install
-        run: sudo meson install -C build
-      - name: Run
-        run: afpcmd -h
+            'copy limit' \
+            "a call's finish" \
+            "the mid level's asks" \
+            "the FUSE front end's answers over a session" \
+            'changes that move node IDs'
       - name: Upload meson logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -415,17 +299,13 @@ jobs:
           path: build/meson-logs
 
   build-macos-intel:
-    name: macOS 15 / MacPorts (Intel, with FUSE v${{ matrix.fuse }})
+    name: macOS 15 / MacPorts (Intel, with FUSE v3)
     runs-on: macos-15-intel
     timeout-minutes: 24
-    strategy:
-      fail-fast: false
-      matrix:
-        fuse: [2, 3]
     env:
       PKG_CONFIG_PATH: /opt/local/lib/pkgconfig:/opt/local/share/pkgconfig
-      # Keep the selected FUSE headers ahead of the top-level FUSE 2 shim.
-      CFLAGS: -I/opt/local/include/fuse${{ matrix.fuse == 3 && '3' || '' }} -I/opt/local/include
+      # Keep the FUSE 3 headers ahead of the top-level FUSE 2 shim.
+      CFLAGS: -I/opt/local/include/fuse3 -I/opt/local/include
       LDFLAGS: -L/opt/local/lib
       AR: /usr/bin/ar
     steps:
@@ -453,9 +333,8 @@ jobs:
             pkgconfig
       - name: Setup
         run: |
-          pkg-config --modversion fuse${{ matrix.fuse == 3 && '3' || '' }}
-          meson setup build --prefix=/opt/local \
-            -Dforce-fuse-v2=${{ matrix.fuse == 2 && 'true' || 'false' }}
+          pkg-config --modversion fuse3
+          meson setup build --prefix=/opt/local
       - name: Compile
         run: meson compile -C build
       - name: Test
@@ -467,46 +346,6 @@ jobs:
       - name: Upload meson logs
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meson-logs-${{ github.job }}-fuse${{ matrix.fuse }}
-          path: build/meson-logs
-
-  build-freebsd-fuse2:
-    name: FreeBSD (with FUSE v2)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 24
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build on VM
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
-        with:
-          copyback: true
-          sync: sshfs
-          prepare: |
-            set -e
-            pkg remove -y fusefs-libs3
-            pkg install -y \
-              avahi \
-              fusefs-libs \
-              libedit \
-              libgcrypt \
-              meson \
-              perl5 \
-              pkgconf
-          run: |
-            set -e
-            meson setup build \
-              -Dpkg_config_path=/usr/local/libdata/pkgconfig
-            meson compile -C build
-            meson test -C build
-            meson install -C build
-            afpcmd -h
-      - name: Upload meson logs
-        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: meson-logs-${{ github.job }}
@@ -552,7 +391,7 @@ jobs:
           path: build/meson-logs
 
   build-netbsd:
-    name: NetBSD (with FUSE v2)
+    name: NetBSD
     runs-on: ubuntu-26.04
     timeout-minutes: 24
     steps:
@@ -568,7 +407,6 @@ jobs:
             set -e
             export PKG_PATH="https://ftp.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/$(uname -r|cut -f '1 2' -d.)/All"
             pkg_add \
-              fuse \
               gcc13 \
               libgcrypt \
               meson \

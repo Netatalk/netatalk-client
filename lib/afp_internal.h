@@ -121,6 +121,8 @@ struct afp_listing {
     uint32_t pool_cap;
     /*! The bytes of the reply its last page came in */
     uint32_t reply_size;
+    /*! dir_cache_changes() before its first page's request */
+    uint64_t sent;
 };
 
 /*! @brief A file's modification date and length, as a window keeps them */
@@ -131,6 +133,10 @@ struct afp_stamp {
 
 struct afp_behind;
 struct afp_window;
+
+/* A hidden file's name, ".fuse_hidden" and two 8-digit hexadecimal numbers,
+ * within AFP 2's 31 bytes, with its terminator */
+#define AFP_HIDDEN_NAME_SIZE 29U
 
 /*! @brief An open fork: the file it names and the open's client state */
 struct afp_file_info {
@@ -185,6 +191,12 @@ struct afp_file_info {
     /*! Its first write's failure, a positive errno, stored with release under
      * its send turn */
     int failure;
+    /*! The hidden file a change moved its file to, 0 for none, which the file's
+     * last listed fork deletes at its close; under the open-fork list's lock */
+    unsigned int hidden_did;
+    unsigned int hidden_cnid;
+    char hidden_name[AFP_HIDDEN_NAME_SIZE];
+    char hidden_afp_name[AFP_HIDDEN_NAME_SIZE];
 };
 
 /* A resolved path: parent ID, last component in UNIX and wire form */
@@ -303,11 +315,14 @@ struct afp_volume {
     /* Our journal of open forks, and how many of them are writable */
     struct afp_file_info *open_forks;
     unsigned int writable_forks;
+    /* Records with a hidden file's mark, changed under open_forks_mutex */
+    unsigned int hidden_forks;
     /* Records a new session left without their fork, until a close or the
      * unmount frees them */
     struct afp_file_info *forgotten_forks;
     pthread_mutex_t open_forks_mutex;
-    /* Read-locked by an open; write-locked by a copy, rename or exchange */
+    /* Read-locked by an open; write-locked by a copy, a rename, a swap, an
+     * unlink and a hidden file's delete */
     pthread_rwlock_t open_lock;
 
     /* The start of the volume's FUSE thread; made with the volume list */
@@ -998,6 +1013,10 @@ struct afp_call {
 int afp_call_wait(struct afp_call *call);
 void afp_call_give_up(struct afp_call *call);
 
+/* A call's finish, run by the thread that ends it */
+int afp_call_arm_finish(struct afp_call *call, void (*finish)(void *owner),
+                        void *owner);
+
 /* Things you want to do to a server */
 
 int afp_getsrvrmsg(struct afp_server *server, unsigned short messagetype,
@@ -1068,13 +1087,64 @@ void afp_getfiledirparms_all(struct afp_volume *volume,
 int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
                         unsigned int filebitmap, unsigned int dirbitmap, const char *pathname,
                         struct afp_dirent *e);
+int afp_getfiledirparms_named(struct afp_volume *volume, unsigned int did,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_dirent *e,
+                              char *name, size_t size);
+int afp_resolveid(struct afp_volume *volume, unsigned int fileid,
+                  unsigned int filebitmap, struct afp_dirent *e, char *name,
+                  size_t size);
+
+int afp_openfork_ask(struct afp_volume *volume, unsigned char forktype,
+                     unsigned int dirid, unsigned short accessmode,
+                     unsigned short bitmap, const char *filename,
+                     struct afp_call *call, struct afp_file_info *fp);
+int afp_delete_ask(struct afp_volume *volume, unsigned int dirid,
+                   const char *pathname, struct afp_call *call);
+void afp_calls_wait(struct afp_call *calls, unsigned int sent, int *results);
+
+/* The most requests of one change sent together */
+#define AFP_ASKS_TOGETHER 4
+
+/*! @brief One FPMoveAndRename of a change, its names in wire form */
+struct afp_move {
+    unsigned int from_did;
+    const char *from_name;
+    unsigned int to_did;
+    const char *to_name;
+};
+
+/*! @brief One FPGetFileDirParms behind a change's moves, by wire name */
+struct afp_read {
+    unsigned int did;
+    const char *name;
+    struct afp_dirent *e;
+};
+
+void afp_moves_read(struct afp_volume *volume, const struct afp_move *moves,
+                    unsigned int count, const struct afp_read *reads,
+                    unsigned int nreads, int *results);
+int afp_send_again(struct afp_volume *volume,
+                   int (*send)(struct afp_volume *volume, void *arg),
+                   void *arg);
+void afp_copy_exchange(struct afp_volume *volume, unsigned int srcdid,
+                       const char *srcname, unsigned int dstdid,
+                       const char *tmpname, const char *dstname,
+                       int results[2]);
+void afp_closefork_delete(struct afp_volume *volume, unsigned short forkid,
+                          unsigned int session, unsigned int did,
+                          const char *name, int results[2]);
 
 /* Requests in order, each needing the effect of the one before, for a server
  * that runs a session's requests in order */
-void afp_createfile_open(struct afp_volume *volume, unsigned int did,
-                         const char *basename, unsigned char forktype,
-                         unsigned short accessmode, unsigned short bitmap,
-                         struct afp_file_info *fp, int results[2]);
+unsigned int afp_createfile_open_ask(struct afp_volume *volume,
+                                     unsigned int did, const char *basename,
+                                     unsigned char forktype,
+                                     unsigned short accessmode,
+                                     unsigned short bitmap,
+                                     struct afp_file_info *fp,
+                                     struct afp_call calls[2],
+                                     int results[2]);
 void afp_setfiledirparms_read(struct afp_volume *volume, unsigned int did,
                               const char *pathname, unsigned short bitmap,
                               const struct afp_dirent *set,
@@ -1121,7 +1191,9 @@ int afp_enumerateext2(struct afp_volume * volume,
 struct afp_listing_queue;
 int afp_enumerateext2_counted(struct afp_volume *volume, unsigned int dirid,
                               unsigned int filebitmap, unsigned int dirbitmap,
+                              unsigned int folderbitmap,
                               const char *pathname, struct afp_listing *l,
+                              struct afp_dirent *folder,
                               unsigned int *entries);
 struct afp_listing_queue *afp_enumerateext2_queue(struct afp_volume *volume,
                                                   unsigned int dirid,
@@ -1151,7 +1223,16 @@ int afp_readext(struct afp_volume * volume, unsigned short forkid,
                 uint64_t offset,
                 uint64_t count, struct afp_rx_buffer * rx);
 
-int afp_getvolparms(struct afp_volume * volume, unsigned short bitmap);
+/*! @brief An FPGetVolParms ask's record: its volume and its counts in blocks */
+struct afp_volparms {
+    struct afp_volume *volume;
+    struct statvfs stat;
+};
+
+int afp_getvolparms_request(struct afp_volume *volume, unsigned short bitmap,
+                            char *frame, size_t size);
+int afp_getvolparms_ask(struct afp_volume *volume, unsigned short bitmap,
+                        struct afp_call *call, struct afp_volparms *r);
 
 
 int afp_createdir(struct afp_volume * volume, unsigned int dirid,
@@ -1184,6 +1265,17 @@ int afp_syncfork(struct afp_volume *volume, unsigned short forkid,
 
 int afp_closefork(struct afp_server *server, unsigned short forkid,
                   unsigned char flags);
+int afp_getforkparms(struct afp_server *server, unsigned short forkid,
+                     unsigned short bitmap, struct afp_dirent *e);
+/* An FPGetForkParms request's bytes: the DSI header's 16 and its own 6 */
+#define AFP_FORKPARMS_REQUEST 22
+void afp_getforkparms_request(struct afp_server *server, unsigned short forkid,
+                              unsigned short bitmap, char *frame);
+int afp_getforkparms_reply(struct afp_server *server, char *buf,
+                           unsigned int size, void *other);
+int afp_getforkparms_ask(struct afp_server *server, unsigned short forkid,
+                         unsigned short bitmap, struct afp_call *call,
+                         struct afp_dirent *e);
 int afp_setfiledirparms(struct afp_volume * volume,
                         unsigned int dirid, const char *pathname, unsigned short bitmap,
                         const struct afp_dirent *e);
@@ -1213,12 +1305,13 @@ int afp_byterangelockext(struct afp_volume * volume,
 int afp_exchangefiles(struct afp_volume *volume,
                       unsigned int src_did,
                       unsigned int dst_did,
-                      char *src_path, char *dst_path);
+                      const char *src_path, const char *dst_path);
 
 int afp_moveandrename(struct afp_volume *volume,
                       unsigned int src_did,
                       unsigned int dst_did,
-                      char *src_path, char *dst_path, char *new_name);
+                      const char *src_path, const char *dst_path,
+                      const char *new_name);
 
 int afp_rename(struct afp_volume * volume,
                unsigned int dirid,
@@ -1226,12 +1319,26 @@ int afp_rename(struct afp_volume * volume,
 
 int afp_listextattr(struct afp_volume * volume,
                     unsigned int dirid, unsigned short bitmap,
-                    char *pathname, struct afp_extattr_info * info);
+                    const char *pathname, struct afp_extattr_info * info);
 
 int afp_getextattr(struct afp_volume * volume, unsigned int dirid,
                    unsigned short bitmap, unsigned int replysize,
                    const char *pathname, unsigned short namelen, const char *name,
                    struct afp_extattr_info * info);
+int afp_listextattr_request(struct afp_volume *volume, unsigned int dirid,
+                            unsigned short bitmap, const char *pathname,
+                            unsigned int maxsize, char *frame, size_t size);
+int afp_getextattr_request(struct afp_volume *volume, unsigned int dirid,
+                           unsigned short bitmap, unsigned int replysize,
+                           const char *pathname, unsigned short namelen,
+                           const char *name, char *frame, size_t size);
+int afp_listextattr_ask(struct afp_volume *volume, unsigned int dirid,
+                        const char *pathname, struct afp_call *call,
+                        struct afp_extattr_info *info);
+int afp_getextattr_ask(struct afp_volume *volume, unsigned int dirid,
+                       unsigned int replysize, const char *pathname,
+                       unsigned short namelen, const char *name,
+                       struct afp_call *call, struct afp_extattr_info *info);
 
 int afp_setextattr(struct afp_volume * volume, unsigned int dirid,
                    unsigned short bitmap, uint64_t offset, const char *pathname,

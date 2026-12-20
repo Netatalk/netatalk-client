@@ -35,6 +35,7 @@
 #include "lib/afp_protocol.h"
 #include "lib/afp_replies.h"
 #include "lib/client.h"
+#include "lib/did.h"
 #include "lib/dsi.h"
 #include "lib/dsi_protocol.h"
 #include "lib/forklist.h"
@@ -44,6 +45,7 @@
 #include "lib/rings.h"
 #include "lib/uam_registry.h"
 #include "login_password.h"
+#include "path_forms.h"
 #include "ring_helpers.h"
 #include "tap.h"
 
@@ -318,6 +320,7 @@ static int point_refusal;
 static const void *point_refusing;
 static int point_failing_arrays;
 static int point_holding_acts;
+static unsigned int point_unconnected_sends;
 static _Thread_local int case_thread;
 
 /*!
@@ -345,6 +348,13 @@ static int case_points(enum afpc_point point, void *object)
 
     if (point == AFPC_POINT_PORT_TAKE) {
         note_port_take(object);
+    }
+
+    if (point == AFPC_POINT_SEND_RESERVED
+            && __atomic_load_n(&((const struct afp_server *) object)
+                               ->connect_state, __ATOMIC_ACQUIRE)
+            != SERVER_STATE_CONNECTED) {
+        point_unconnected_sends++;
     }
 
     if ((case_thread && point_armed[point]) || point_armed_any[point]) {
@@ -410,6 +420,7 @@ static void points_reset(void)
     point_refusing = NULL;
     point_failing_arrays = 0;
     point_holding_acts = 0;
+    point_unconnected_sends = 0;
     pthread_cond_broadcast(&points_cond);
     pthread_mutex_unlock(&points_lock);
 }
@@ -462,6 +473,20 @@ static unsigned int point_count(enum afpc_point point)
     unsigned int count;
     pthread_mutex_lock(&points_lock);
     count = point_counts[point];
+    pthread_mutex_unlock(&points_lock);
+    return count;
+}
+
+/*!
+ * @brief The sends that took a place while their server was not CONNECTED
+ *
+ * @returns their count since the case's reset
+ */
+static unsigned int unconnected_sends(void)
+{
+    unsigned int count;
+    pthread_mutex_lock(&points_lock);
+    count = point_unconnected_sends;
     pthread_mutex_unlock(&points_lock);
     return count;
 }
@@ -631,13 +656,37 @@ static int read_16(struct case_call *c)
  * @brief Read the attributes of the call's path
  *
  * @param[in] c  the call
- * @returns the length the attributes show, or ml_getattr()'s negative errno
+ * @returns the length the attributes show, or getattr_path()'s negative errno
  */
 static int stat_path(struct case_call *c)
 {
     struct stat st;
-    int ret = ml_getattr(c->volume, c->path, &st);
+    int ret = getattr_path(c->volume, c->path, &st);
     return ret == 0 ? (int) st.st_size : ret;
+}
+
+/*!
+ * @brief Set the modification time by the node ID the call's size holds
+ *
+ * @param[in] c  the call
+ * @returns ml_setattr_node()'s result
+ */
+static int set_time_by_node(struct case_call *c)
+{
+    return ml_setattr_node(c->volume, (uint32_t) c->size, ML_SET_MTIME, 0, 0,
+                           0, 1000000000);
+}
+
+/*!
+ * @brief Read the attributes by the node ID the call's size holds
+ *
+ * @param[in] c  the call
+ * @returns ml_getattr_node()'s result
+ */
+static int getattr_by_node(struct case_call *c)
+{
+    struct stat st;
+    return ml_getattr_node(c->volume, (uint32_t) c->size, 0, NULL, &st);
 }
 
 /*!
@@ -850,6 +899,8 @@ static char case_log[8192];
 static int unmount_answer;
 static int unmount_awaits_exit;
 static int unmount_saw_exit;
+/* Atomic; while set, the case's log keeps INFO lines too */
+static int case_log_info;
 
 /*!
  * @brief Keep a warning or an error of the library for the case to read
@@ -866,7 +917,8 @@ static void keep_log_line(void *priv, enum logtypes logtype, int loglevel,
     (void) priv;
     (void) logtype;
 
-    if (loglevel > LOG_WARNING
+    if (loglevel > (__atomic_load_n(&case_log_info, __ATOMIC_ACQUIRE)
+                    ? LOG_INFO : LOG_WARNING)
             || __atomic_load_n(&front_end_unmounts, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -4561,7 +4613,7 @@ static void utest_a_cached_stat_beside_a_reconnect_waits_for_no_other_file(
     fake.hold_skip = 1;
     server = mount_two(&fake, "/other", &volume, &fp, &other);
     volume->mapping = AFP_MAPPING_COMMON;
-    CHECK(ml_getattr(volume, "/file", &st) == 0);
+    CHECK(getattr_path(volume, "/file", &st) == 0);
     CHECK(hold_bytes(volume, other, 0, 39) == (int) HELD_BYTES);
     memset(&reconnecter, 0, sizeof(reconnecter));
     reconnecter.server = server;
@@ -4575,6 +4627,172 @@ static void utest_a_cached_stat_beside_a_reconnect_waits_for_no_other_file(
     afp_fake_server_release(&fake);
     CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result == 0);
     CHECK(ml_flush(other) == 0 && held_bytes_landed(0, 39));
+    ml_close(volume, other);
+    fork_record_put(other);
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    end_case_session(&fake, server);
+}
+
+/*!
+ * @brief A getattr by node ID the cache answers, of a file no fork holds,
+ *        answers at once beside another thread's reconnect held at its login
+ */
+static void utest_a_cached_getattr_by_node_waits_out_no_reconnect(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_file_info *other;
+    struct case_call reconnecter;
+    struct case_call cached;
+    struct stat st;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpLogin;
+    fake.hold_skip = 1;
+    server = mount_two(&fake, "/other", &volume, &fp, &other);
+    volume->mapping = AFP_MAPPING_COMMON;
+    CHECK(getattr_path(volume, "/third", &st) == 0);
+    memset(&reconnecter, 0, sizeof(reconnecter));
+    reconnecter.server = server;
+    CHECK(start_held_reconnect(&fake, &reconnecter) == 0);
+    cached = reconnecter;
+    cached.volume = volume;
+    cached.size = dir_cache_node_id(volume, AFP_ROOT_DID, "third");
+    CHECK(cached.size != 0);
+    CHECK(start_case_call(&cached, getattr_by_node) == 0);
+    CHECK(join_case_call(&cached) == 0 && cached.result == 0);
+    CHECK(point_count(AFPC_POINT_AWAIT_WAIT) == 0);
+    afp_fake_server_release(&fake);
+    CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result == 0);
+    ml_close(volume, other);
+    fork_record_put(other);
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    end_case_session(&fake, server);
+}
+
+/*!
+ * @brief Rename "/a" over "/b"
+ *
+ * @param[in] c  the call
+ * @returns ml_rename()'s answer
+ */
+static int rename_a_over_b(struct case_call *c)
+{
+    return ml_rename(c->volume, "/a", "/b");
+}
+
+/*!
+ * @brief A rename whose move met the connection's end reads nothing back beside
+ *        a reconnect that fails, and logs the hidden name it leaves
+ */
+static void utest_a_read_back_beside_a_failed_reconnect_reads_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct case_call reconnecter;
+    struct case_call change;
+    unsigned int reads;
+    unsigned int waits;
+    const char *names[] = { "file", "a", "b" };
+    memset(&fake, 0, sizeof(fake));
+
+    for (unsigned int i = 0; i < 3; i++) {
+        fake.objects[i].did = AFP_ROOT_DID;
+        snprintf(fake.objects[i].name, sizeof(fake.objects[i].name), "%s",
+                 names[i]);
+        fake.objects[i].cnid = 59 + i;
+    }
+
+    /* The root, which the volume's connect reads by its own ID */
+    fake.objects[3].did = 1;
+    snprintf(fake.objects[3].name, sizeof(fake.objects[3].name), "vol");
+    fake.objects[3].cnid = AFP_ROOT_DID;
+    fake.objects[3].isdir = 1;
+    fake.file_params = 1;
+    fake.table = 1;
+    fake.status_flags |= FAKE_FLAGS;
+    /* The reconnect's login is held, then refused. */
+    fake.hold = afpLogin;
+    fake.hold_skip = 1;
+    fake.refuse = afpLogin;
+    fake.refuse_skip = 1;
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = afp_fake_server_mount(&fake, 0, 0, 0, "/file", &volume, &fp);
+    CHECK(server != NULL);
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    afp_server_hold(server);
+    points_reset();
+    set_unmount_answer(0, 0);
+    __atomic_store_n(&case_log_info, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&fake.lock);
+    fake.drop = afpMoveAndRename;
+    fake.drop_nth = 1;
+    pthread_mutex_unlock(&fake.lock);
+    memset(&change, 0, sizeof(change));
+    change.server = server;
+    change.volume = volume;
+    reconnecter = change;
+    point_arm(AFPC_POINT_READ_BACK);
+    CHECK(start_case_call(&change, rename_a_over_b) == 0);
+    CHECK(point_await(AFPC_POINT_READ_BACK, 0) == 0);
+    /* The change's calls end before the loop stores the connection's end,
+     * and a reconnect begun between the two finds it connected. */
+    CHECK(point_await(AFPC_POINT_END_WOKE, 1) == 0);
+    CHECK(start_case_call(&reconnecter, reconnect) == 0);
+    CHECK(afp_fake_server_wait_held(&fake) == 0);
+    reads = afp_fake_server_count(&fake, afpGetFileDirParms);
+    waits = point_count(AFPC_POINT_AWAIT_WAIT);
+    point_release(AFPC_POINT_READ_BACK);
+    CHECK(point_await(AFPC_POINT_AWAIT_WAIT, waits + 1) == 0);
+    afp_fake_server_release(&fake);
+    CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result != 0);
+    CHECK(join_case_call(&change) == 0 && change.result == -EIO);
+    CHECK(afp_fake_server_count(&fake, afpGetFileDirParms) == reads);
+    CHECK(was_logged("may be left on the server"));
+    __atomic_store_n(&case_log_info, 0, __ATOMIC_RELEASE);
+    end_case_session(&fake, server);
+}
+
+/*!
+ * @brief A change by node ID at an address the cache holds, beside another
+ *        thread's reconnect held at its login, waits it out and then goes
+ */
+static void utest_a_change_by_node_waits_out_a_reconnect(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_file_info *other;
+    struct case_call reconnecter;
+    struct case_call change;
+    struct stat st;
+    unsigned int waits;
+    memset(&fake, 0, sizeof(fake));
+    fake.hold = afpLogin;
+    fake.hold_skip = 1;
+    server = mount_two(&fake, "/other", &volume, &fp, &other);
+    volume->mapping = AFP_MAPPING_COMMON;
+    CHECK(getattr_path(volume, "/file", &st) == 0);
+    memset(&reconnecter, 0, sizeof(reconnecter));
+    reconnecter.server = server;
+    CHECK(start_held_reconnect(&fake, &reconnecter) == 0);
+    change = reconnecter;
+    change.volume = volume;
+    change.size = dir_cache_node_id(volume, AFP_ROOT_DID, "file");
+    CHECK(change.size != 0);
+    waits = point_count(AFPC_POINT_AWAIT_WAIT);
+    CHECK(start_case_call(&change, set_time_by_node) == 0);
+    CHECK(point_await(AFPC_POINT_AWAIT_WAIT, waits + 1) == 0);
+    afp_fake_server_release(&fake);
+    CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result == 0);
+    CHECK(join_case_call(&change) == 0 && change.result == 0);
     ml_close(volume, other);
     fork_record_put(other);
     ml_close(volume, fp);
@@ -4848,11 +5066,12 @@ static void utest_the_fakes_drop_spares_a_later_status(void)
  * @brief Create /new for reading and writing, with a mode
  *
  * @param[in,out] c  the call, whose out receives the open's record
- * @returns ml_create_open()'s result
+ * @returns create_open_path()'s result
  */
 static int create_new(struct case_call *c)
 {
-    return ml_create_open(c->volume, "/new", O_RDWR | O_CREAT, 0640, &c->out);
+    return create_open_path(c->volume, "/new", O_RDWR | O_CREAT, 0640,
+                            &c->out);
 }
 
 /*!
@@ -5059,6 +5278,7 @@ static void utest_a_copys_unsent_close_is_kept(void)
     fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
     fake.file_params = 1;
     fake.params_cnid = 7;
+    fake.cnid_by_name = 1;
     fake.data_length = SERVER_COPY;
     CHECK(afp_fake_server_listen(&fake) == 0);
     server = open_session(&fake, &volume, &fp);
@@ -5154,6 +5374,7 @@ int main(int argc, char **argv)
     struct afp_file_info *again;
     char data[16] = "";
     size_t written;
+    unsigned int wakes;
     test_tap_init(argc, argv);
     afpc_set_test_point(case_points);
     /* A write to a server end that has gone must fail, not end the test. */
@@ -5172,9 +5393,13 @@ int main(int argc, char **argv)
         /* The desktop reference the session opened stays its own too. */
         volume->dtrefnum = 1;
         drop_session(&fake, server);
+        points_reset();
         written = 0;
         CHECK(ll_write(volume, data, sizeof(data), 0, 0, fp, &written) == 0);
         CHECK(written == sizeof(data));
+        /* A send before CONNECTED wakes the loop, which no tickle bounds. */
+        CHECK(point_count(AFPC_POINT_SEND_WAKE) > 0);
+        CHECK(point_count(AFPC_POINT_SEND_WAKE) == unconnected_sends());
         CHECK(fp->forkid == AFP_FAKE_SERVER_FORK);
         CHECK(volume->dtrefnum == 1);
         CHECK(server->connect_state == SERVER_STATE_CONNECTED);
@@ -5184,13 +5409,15 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_count(&fake, afpOpenVol) == 1);
         CHECK(afp_fake_server_count(&fake, afpOpenFork) == 1);
         CHECK(afp_fake_server_count(&fake, afpWriteExt) == 1);
-
         /* The connect restarted the request IDs below the one the write took
          * before it; the requests after pass that one. */
+        wakes = point_count(AFPC_POINT_SEND_WAKE);
+
         for (int i = 0; i < 16; i++) {
             CHECK(afp_getsrvrparms(server) == 0);
         }
 
+        CHECK(point_count(AFPC_POINT_SEND_WAKE) == wakes);
         close_session(&fake, server, volume, fp);
         CHECK(fake.repeated_ids == 0);
     }
@@ -5836,6 +6063,8 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
         fake.file_params = 1;
         fake.params_cnid = 7;
+        /* The source and the target are two files, of two node IDs. */
+        fake.cnid_by_name = 1;
         fake.data_length = SERVER_COPY;
         CHECK(afp_fake_server_listen(&fake) == 0);
         server = open_session(&fake, &volume, &fp);
@@ -6429,7 +6658,7 @@ int main(int argc, char **argv)
         volume->mapping = AFP_MAPPING_COMMON;
         volume->extra_flags |= VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
         volume->dtrefnum = 1;
-        CHECK(ml_getattr(volume, "/file", &st) == 0);
+        CHECK(getattr_path(volume, "/file", &st) == 0);
         points_reset();
         memset(&reconnecter, 0, sizeof(reconnecter));
         reconnecter.server = server;
@@ -6488,7 +6717,7 @@ int main(int argc, char **argv)
         CHECK(afp_fake_server_listen(&fake) == 0);
         server = open_session(&fake, &volume, &fp);
         volume->mapping = AFP_MAPPING_COMMON;
-        CHECK(ml_getattr(volume, "/gone", &st) == 0);
+        CHECK(getattr_path(volume, "/gone", &st) == 0);
         points_reset();
         memset(&reconnecter, 0, sizeof(reconnecter));
         reconnecter.server = server;
@@ -6985,6 +7214,7 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
         fake.file_params = 1;
         fake.params_cnid = 7;
+        fake.cnid_by_name = 1;
         fake.data_length = SERVER_COPY;
         fake.hold = afpLogin;
         fake.hold_skip = 1;
@@ -7121,6 +7351,9 @@ int main(int argc, char **argv)
     utest_a_write_beside_an_empty_resume_lands();
     utest_two_senders_under_the_suspends_name_are_not_gated();
     utest_a_cached_stat_beside_a_reconnect_waits_for_no_other_file();
+    utest_a_change_by_node_waits_out_a_reconnect();
+    utest_a_cached_getattr_by_node_waits_out_no_reconnect();
+    utest_a_read_back_beside_a_failed_reconnect_reads_nothing();
     utest_a_set_beside_an_empty_resume_lands();
     utest_an_exits_drain_behind_a_held_copy_ends();
     utest_a_drains_send_at_its_new_connections_end_fails_at_once();

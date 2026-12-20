@@ -102,9 +102,32 @@ if [ "${AFP_TEST_FUSE:-0}" = 1 ]; then
         chmod 0644 "$AFP_FUSE_DEBUG_LOG"
     fi
     cd "$fuse_workdir"
-    setpriv --bounding-set=-all,+sys_admin \
+    # afpd's sessions keep real and saved uid 0, which the test user cannot
+    # signal: this helper stops or continues an afpd at the suite's request.
+    signal_fifo="$fuse_workdir/afpd-signal"
+    mkfifo -m 0600 "$signal_fifo"
+    chown "$TEST_USR:$TEST_USR" "$signal_fifo"
+    (
+        while :; do
+            read -r sig pid < "$signal_fifo" || continue
+            case "$pid" in
+                '' | *[!0-9]*) continue ;;
+                *) ;;
+            esac
+            case "$sig" in
+                STOP | CONT)
+                    [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = afpd ] \
+                        && kill -s "$sig" "$pid" || true
+                    ;;
+                *) ;;
+            esac
+        done
+    ) &
+    signal_helper=$!
+    AFP_TEST_SIGNAL_FIFO="$signal_fifo" setpriv --bounding-set=-all,+sys_admin \
         --reuid="$TEST_USR" --regid="$TEST_USR" --clear-groups \
         prove -v /test/test_fuse.t
+    kill "$signal_helper"
     # A container's parent opens /dev/fuse and mounts it for a client that
     # may not mount, which serves the mount as /dev/fd/N.
     fd_mnt=$(mktemp -d /tmp/afp-fuse-fd.XXXXXX)

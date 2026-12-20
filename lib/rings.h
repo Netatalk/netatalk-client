@@ -164,8 +164,6 @@ void rings_close_written(struct afp_server *server, uint32_t cnid,
                          uint64_t from, uint64_t to, uint64_t grown,
                          rings_window_rule reached, uint64_t *set);
 void rings_close_every(struct afp_server *server, uint64_t *set);
-void rings_exchange_windows(struct afp_server *server, uint32_t a, uint32_t b,
-                            int swap, uint64_t *set);
 unsigned int rings_copy_windows(struct afp_server *server,
                                 struct afp_ring_key *copy);
 /* The caller holds the cache's write lock, which excludes every take */

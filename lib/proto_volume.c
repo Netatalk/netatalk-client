@@ -19,6 +19,7 @@
  * Southbound: the DSI layer.
  */
 
+#include <errno.h>
 #include <string.h>
 
 #include "afp_internal.h"
@@ -62,7 +63,10 @@ static int take_parameter(const char **p, const char *end, void *field,
  * offset that leaves it.
  *
  * @param[in]     server  the server, whose AFP 2 dates are its local time
- * @param[in,out] tmpvol  the volume, which receives the parameters
+ * @param[in,out] tmpvol  the volume, which receives the parameters but the
+ *                        byte counts and the block size
+ * @param[out]    stat    receives the byte counts in blocks, and the block
+ *                        size, 4096 where the reply gives none
  * @param[in]     bitmap  the parameters the reply carries
  * @param[in]     msg     the reply's parameters, after its bitmap
  * @param[in]     size    bytes of msg
@@ -70,11 +74,15 @@ static int take_parameter(const char **p, const char *end, void *field,
  */
 static int parse_volbitmap_reply(struct afp_server *server,
                                  struct afp_volume *tmpvol,
+                                 struct statvfs *stat,
                                  unsigned short bitmap, const char *msg,
                                  unsigned int size)
 {
     const char *p = msg;
     const char *end = msg + size;
+    uint64_t bytes_free = 0;
+    uint64_t bytes_total = 0;
+    uint32_t block_size = 0;
     uint16_t u16;
     uint32_t u32;
     uint64_t u64;
@@ -132,7 +140,7 @@ static int parse_volbitmap_reply(struct afp_server *server,
             return -1;
         }
 
-        tmpvol->stat.f_bfree = ntohl(u32);
+        bytes_free = ntohl(u32);
     }
 
     if (bitmap & kFPVolBytesTotalBit) {
@@ -140,7 +148,7 @@ static int parse_volbitmap_reply(struct afp_server *server,
             return -1;
         }
 
-        tmpvol->stat.f_blocks = ntohl(u32);
+        bytes_total = ntohl(u32);
     }
 
     /* The caller has set the name, so only its offset is stepped over: the
@@ -155,7 +163,7 @@ static int parse_volbitmap_reply(struct afp_server *server,
             return -1;
         }
 
-        tmpvol->stat.f_bfree = ntoh64(u64);
+        bytes_free = ntoh64(u64);
     }
 
     if (bitmap & kFPVolExtBytesTotalBit) {
@@ -163,7 +171,7 @@ static int parse_volbitmap_reply(struct afp_server *server,
             return -1;
         }
 
-        tmpvol->stat.f_blocks = ntoh64(u64);
+        bytes_total = ntoh64(u64);
     }
 
     if (bitmap & kFPVolBlockSizeBit) {
@@ -171,9 +179,18 @@ static int parse_volbitmap_reply(struct afp_server *server,
             return -1;
         }
 
-        tmpvol->stat.f_bsize = ntohl(u32);
+        block_size = ntohl(u32);
     }
 
+    /* The counts go in as blocks: statvfs's are 32 bits wide on macOS. */
+    if (block_size == 0) {
+        block_size = 4096;
+    }
+
+    stat->f_bsize = block_size;
+    stat->f_frsize = block_size;
+    stat->f_blocks = bytes_total / block_size;
+    stat->f_bfree = bytes_free / block_size;
     return 0;
 }
 
@@ -219,7 +236,7 @@ int afp_volopen_reply(struct afp_server *server, char *buf, unsigned int size,
 
     bitmap = ntohs(afp_volopen_reply_packet->bitmap);
 
-    if (parse_volbitmap_reply(server, volume,
+    if (parse_volbitmap_reply(server, volume, &volume->stat,
                               bitmap, buf + sizeof(*afp_volopen_reply_packet),
                               size - sizeof(*afp_volopen_reply_packet)) != 0) {
         return -1;
@@ -306,48 +323,45 @@ int afp_volopen(struct afp_volume * volume,
 }
 
 
+/*!
+ * @brief Read an FPGetVolParms reply into its ask's record
+ *
+ * @param[in]     server  the server
+ * @param[in]     buf     the reply
+ * @param[in]     size    bytes of buf
+ * @param[in,out] other   the ask's struct afp_volparms
+ * @returns 0, or -1 for a reply too short for its bitmap's parameters
+ */
 int afp_getvolparms_reply(struct afp_server *server, char *buf,
                           unsigned int size, void *other)
 {
-    unsigned int bitmap;
-    struct afp_volume *volume = (void *) other;
+    unsigned short bitmap;
+    struct afp_volparms *r = other;
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
         uint16_t bitmap;
     }  __attribute__((__packed__)) * reply = (void *) buf;
 
-    if (size < sizeof(*reply)) {
+    if (size < sizeof(*reply) || !r) {
         return -1;
     }
 
     bitmap = ntohs(reply->bitmap);
-
-    if (!volume) {
-        log_for_client(NULL, AFPFSD, LOG_WARNING, "I don't know what volume this is");
-        return -1;
-    }
-
-    /* Go find the correct volume */
-
-    if (parse_volbitmap_reply(server, volume,
-                              bitmap, buf + sizeof(*reply),
-                              size - sizeof(*reply)) != 0) {
-        return -1;
-    }
-
-    return 0;
+    return parse_volbitmap_reply(server, r->volume, &r->stat, bitmap,
+                                 buf + sizeof(*reply), size - sizeof(*reply));
 }
 
 /*!
- * @brief Read a volume's parameters with FPGetVolParms
+ * @brief Build an FPGetVolParms request in a caller's frame
  *
- * @param[in,out] volume  the volume, which receives the parameters the reply
- *                        carries
- * @param[in]     bitmap  the volume parameters to read
- * @returns the server's AFP result, -1 for a malformed reply, or
- *          afpc_dsi_send()'s error
+ * @param[in]  volume  the volume
+ * @param[in]  bitmap  the volume parameters to read
+ * @param[out] frame   receives the request
+ * @param[in]  size    bytes of frame
+ * @returns the request's length, or -EINVAL for a frame too small
  */
-int afp_getvolparms(struct afp_volume * volume, unsigned short bitmap)
+int afp_getvolparms_request(struct afp_volume *volume, unsigned short bitmap,
+                            char *frame, size_t size)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -355,17 +369,19 @@ int afp_getvolparms(struct afp_volume * volume, unsigned short bitmap)
         uint8_t pad;
         uint16_t volid __attribute__((__packed__));
         uint16_t bitmap __attribute__((__packed__));
-    }  __attribute__((__packed__)) afp_getvolparms_request;
-    int ret;
+    }  __attribute__((__packed__)) request;
     struct dsi_header hdr;
+
+    if (size < sizeof(request)) {
+        return -EINVAL;
+    }
+
     afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
-    memcpy(&afp_getvolparms_request.dsi_header, &hdr, sizeof(hdr));
-    afp_getvolparms_request.command = afpGetVolParms;
-    afp_getvolparms_request.pad = 0;
-    afp_getvolparms_request.volid = htons(volume->volid);
-    afp_getvolparms_request.bitmap = htons(bitmap);
-    ret = afpc_dsi_send(volume->server, (char *) &afp_getvolparms_request,
-                        sizeof(afp_getvolparms_request), afpGetVolParms,
-                        (void *) volume);
-    return ret;
+    memcpy(&request.dsi_header, &hdr, sizeof(hdr));
+    request.command = afpGetVolParms;
+    request.pad = 0;
+    request.volid = htons(volume->volid);
+    request.bitmap = htons(bitmap);
+    memcpy(frame, &request, sizeof(request));
+    return (int) sizeof(request);
 }

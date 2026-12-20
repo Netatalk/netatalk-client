@@ -39,6 +39,13 @@ int afp_openfork_request(struct afp_volume *volume, unsigned char forktype,
                          char *frame, size_t size);
 int afp_delete_request(struct afp_volume *volume, unsigned int dirid,
                        const char *pathname, char *frame, size_t size);
+int afp_moveandrename_request(struct afp_volume *volume, unsigned int src_did,
+                              unsigned int dst_did, const char *src_path,
+                              const char *dst_path, const char *new_name,
+                              char *frame, size_t size);
+int afp_exchangefiles_request(struct afp_volume *volume, unsigned int src_did,
+                              unsigned int dst_did, const char *src_path,
+                              const char *dst_path, char *frame, size_t size);
 int afp_copyfile_request(struct afp_volume *volume, unsigned int srcdid,
                          const char *srcname, unsigned int dstdid,
                          const char *dstname, char *frame, size_t size);
@@ -51,6 +58,9 @@ int parse_reply_block(struct afp_server *server, const char *buf,
                       size_t size, unsigned char isdir,
                       unsigned int filebitmap, unsigned int dirbitmap,
                       struct afp_dirent *e, char *name, size_t name_len);
+int afp_file_params_reply(struct afp_server *server, char *buf,
+                          unsigned int size, struct afp_dirent *e, char *name,
+                          size_t name_size);
 
 int afp_reply(unsigned short subcommand, struct afp_server * server,
               void *other);
