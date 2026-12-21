@@ -42,6 +42,7 @@ int afpc_dsi_getstatus(int fd, struct afp_server_status *status);
 void afpc_dsi_sendtickle(struct afp_server *server);
 void afpc_dsi_end_sends(struct afp_server *server, int fd);
 int afpc_dsi_failed_send_ends_connection(size_t counted, int err);
+int afpc_dsi_may_hold(int fd);
 
 /* The loop's walk of a connection, and the ring's part of its end */
 void afpc_dsi_watch(struct afp_server *server, struct dsi_watch *watch);

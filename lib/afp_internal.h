@@ -523,6 +523,7 @@ struct afp_server {
     //the address we successfully connected to
     struct addrinfo *used_address;
     int fd;
+    int hold_frames;    /*!< afpc_dsi_may_hold() of fd, at its connect */
 
     /* Some stats, for information only */
     struct {

@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -59,6 +61,31 @@ struct dsi_frame {
 /* The largest send of a frame: the reply clock restarts as the socket takes
  * each piece of the head request's frame */
 #define DSI_PIECE (64U * 1024U)
+
+/* What holds a frame's partial segments back, its value while it holds, and
+ * whether ending it sends them; where not, it ends before the last send */
+#if (defined(__linux__) || defined(__sun)) && defined(TCP_CORK)
+#define DSI_HOLD TCP_CORK
+#define DSI_HOLDING 1
+#define DSI_RELEASE_SENDS 1
+#elif defined(__APPLE__) && defined(TCP_NOPUSH)
+#define DSI_HOLD TCP_NOPUSH
+#define DSI_HOLDING 1
+#define DSI_RELEASE_SENDS 0
+#define DSI_HOLD_NEEDS_ROOM 1
+#elif defined(__NetBSD__) || defined(__DragonFly__)
+/* Nagle's rule: no partial segment leaves while sent data is unanswered */
+#define DSI_HOLD TCP_NODELAY
+#define DSI_HOLDING 0
+#define DSI_RELEASE_SENDS 0
+#elif (defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(TCP_NOPUSH)
+#define DSI_HOLD TCP_NOPUSH
+#define DSI_HOLDING 1
+#define DSI_RELEASE_SENDS 1
+#define DSI_HOLD_NEEDS_ROOM 1
+#else
+#define DSI_RELEASE_SENDS 1
+#endif
 
 static int afpc_dsi_write_frame(struct afp_server *server, int fd,
                                 const struct dsi_frame *frame,
@@ -561,6 +588,72 @@ int afpc_dsi_failed_send_ends_connection(size_t counted, int err)
     return counted > 0 || !(err == EAGAIN || err == EWOULDBLOCK);
 }
 
+#ifdef DSI_HOLD_NEEDS_ROOM
+/*!
+ * @brief A socket option's value
+ *
+ * @param[in] fd     the socket
+ * @param[in] level  the option's level
+ * @param[in] name   the option
+ * @returns the value, or -1
+ */
+static int option_value(int fd, int level, int name)
+{
+    int value;
+    socklen_t len = sizeof(value);
+    return getsockopt(fd, level, name, &value, &len) == 0 ? value : -1;
+}
+#endif
+
+/*!
+ * @brief Whether a connection's frames of more than one piece hold their
+ *        partial segments
+ *
+ * Under TCP_NOPUSH a blocking send waits for room of the low-water mark, so
+ * a held tail, shorter than a segment, must leave that room in the buffer.
+ *
+ * @param[in] fd  the connected socket
+ * @returns 1 where they hold, else 0
+ */
+int afpc_dsi_may_hold(int fd)
+{
+#ifdef DSI_HOLD_NEEDS_ROOM
+    int buffer = option_value(fd, SOL_SOCKET, SO_SNDBUF);
+    int lowat = option_value(fd, SOL_SOCKET, SO_SNDLOWAT);
+    int mss = option_value(fd, IPPROTO_TCP, TCP_MAXSEG);
+#ifdef __OpenBSD__
+    /* OpenBSD sends segments of at most half the buffer */
+    mss = mss < buffer / 2 ? mss : buffer / 2;
+#endif
+    return mss > 0 && lowat > 0 && buffer >= mss + lowat - 1;
+#elif defined(DSI_HOLD)
+    (void) fd;
+    return 1;
+#else
+    (void) fd;
+    return 0;
+#endif
+}
+
+/*!
+ * @brief Hold a frame's partial segments back, or end the hold
+ *
+ * A failed call changes only how the frame's bytes are packed.
+ *
+ * @param[in] fd  the connection
+ * @param[in] on  1 to hold, 0 to end the hold
+ */
+static void hold_segments(int fd, int on)
+{
+#ifdef DSI_HOLD
+    int value = on ? DSI_HOLDING : !DSI_HOLDING;
+    (void) setsockopt(fd, IPPROTO_TCP, DSI_HOLD, &value, sizeof(value));
+#else
+    (void) fd;
+    (void) on;
+#endif
+}
+
 /*!
  * @brief Write one DSI frame to the server's socket
  *
@@ -594,6 +687,14 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
     };
     ssize_t ret;
     size_t sent = 0;
+    size_t total = frame->head_len + frame->data_len;
+    /* A frame of one send has no piece's end inside it. */
+    int held = total > DSI_PIECE
+               && __atomic_load_n(&server->hold_frames, __ATOMIC_RELAXED);
+
+    if (held) {
+        hold_segments(fd, 1);
+    }
 
     while (msg.msg_iovlen > 0) {
         struct iovec piece[2];
@@ -608,6 +709,12 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
             part.msg_iovlen++;
         }
 
+        if (!DSI_RELEASE_SENDS && held && total - sent <= DSI_PIECE) {
+            hold_segments(fd, 0);
+            held = 0;
+        }
+
+        afpc_point(AFPC_POINT_FRAME_PIECE, &fd);
         /* A part on its own goes by send(): FreeBSD's sendmsg() allocates
          * in the kernel for the iovec it copies in. */
         ret = part.msg_iovlen == 1
@@ -627,12 +734,15 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
                 perror("writing to server");
             }
 
+            if (held) {
+                hold_segments(fd, 0);
+            }
+
             if (afpc_dsi_failed_send_ends_connection(sent, err)) {
                 log_for_client(NULL, AFPFSD, LOG_ERR,
                                "dsi_send: ending the connection on fd=%d: a frame of DSI command %u failed with %zu of %zu bytes counted: %s (errno=%d)",
-                               fd, dsi_command, sent,
-                               frame->head_len + frame->data_len,
-                               strerror(err), err);
+                               fd, dsi_command, sent, total, strerror(err),
+                               err);
                 shut_both_ways(fd);
             }
 
@@ -666,8 +776,11 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
         }
     }
 
-    __atomic_add_fetch(&server->stats.tx_bytes,
-                       frame->head_len + frame->data_len, __ATOMIC_RELAXED);
+    if (held) {
+        hold_segments(fd, 0);
+    }
+
+    __atomic_add_fetch(&server->stats.tx_bytes, total, __ATOMIC_RELAXED);
 
     /* DSICommand frames carry AFP requests, and DSIWrite frames carry
      * writes. Status, session, and tickle exchanges are DSI's own. */
