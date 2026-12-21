@@ -212,6 +212,19 @@ length field. `afpc_dsi_unanswered()` counts `AFP_NEVER_LEFT` as no answer, as i
 the AFP results from -5000 down, and `close_fork()` keeps a close that never left. A request sent and not
 answered ends with -EIO when its connection ends, or ETIMEDOUT at the connection's deadline.
 
+A frame leaves in pieces of at most 64 KiB. A frame of several pieces holds its partial segments until its last
+send, and only its last segment leaves short:
+
+| System | Holds with | Ends the hold |
+| --- | --- | --- |
+| Linux, illumos, Solaris | `TCP_CORK` | after the last send |
+| FreeBSD, OpenBSD | `TCP_NOPUSH` | after the last send |
+| macOS | `TCP_NOPUSH` | before the last send, as ending it sends nothing |
+| NetBSD, DragonFly | Nagle, `TCP_NODELAY` cleared | before the last send, as ending it sends nothing |
+
+Under `TCP_NOPUSH`, `afpc_dsi_may_hold()` refuses a connection whose send buffer is too small to hold without
+stalling a blocking send.
+
 A connection has one deadline, which the event loop derives at each walk and never stores: the time of its
 reply clock's last restart, plus a length. Once the session end has shut the connection's write side after its
 logout, the length is `DSI_REPLY_WAIT` (120 seconds), whatever the ring holds. Otherwise a ring with no request

@@ -2533,6 +2533,7 @@ int afp_server_connect(struct afp_server *server, int full)
         return -EMFILE;
     }
 
+    int hold_frames = afpc_dsi_may_hold(fd);
     server->exit_flag = 0;
     /* A server removed while this connect ran stays removed: its state,
      * its list entry and its published descriptor change under the list
@@ -2546,6 +2547,7 @@ int afp_server_connect(struct afp_server *server, int full)
         return -ENOENT;
     }
 
+    __atomic_store_n(&server->hold_frames, hold_frames, __ATOMIC_RELAXED);
     __atomic_store_n(&server->fd, fd, __ATOMIC_RELEASE);
     __atomic_store_n(&server->connect_state, SERVER_STATE_CONNECTING,
                      __ATOMIC_RELEASE);
