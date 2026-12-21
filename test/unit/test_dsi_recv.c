@@ -4270,6 +4270,68 @@ static unsigned int point_counts[128];
 static int read_pass_armed;
 static int read_pass_holding;
 
+/* The option that holds a frame's partial segments, its value while it holds,
+ * and whether the hold lasts through the frame's last send */
+#if (defined(__linux__) || defined(__sun)) && defined(TCP_CORK)
+#define FRAME_HOLD TCP_CORK
+#define FRAME_HOLDING 1
+#define FRAME_HELD_TO_LAST 1
+#elif defined(__APPLE__) && defined(TCP_NOPUSH)
+#define FRAME_HOLD TCP_NOPUSH
+#define FRAME_HOLDING 1
+#define FRAME_HELD_TO_LAST 0
+#define FRAME_HOLD_NEEDS_ROOM 1
+#elif defined(__NetBSD__) || defined(__DragonFly__)
+#define FRAME_HOLD TCP_NODELAY
+#define FRAME_HOLDING 0
+#define FRAME_HELD_TO_LAST 0
+#elif (defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(TCP_NOPUSH)
+#define FRAME_HOLD TCP_NOPUSH
+#define FRAME_HOLDING 1
+#define FRAME_HELD_TO_LAST 1
+#define FRAME_HOLD_NEEDS_ROOM 1
+#endif
+
+/* Whether each send of a recorded frame ran held */
+static int pieces_recorded;
+static unsigned int piece_count;
+static int piece_held[32];
+
+/*!
+ * @brief Whether a socket holds its partial segments back
+ *
+ * @param[in] fd  the socket
+ * @returns 1 where it holds, else 0
+ */
+static int holding(int fd)
+{
+#ifdef FRAME_HOLD
+    int value = 0;
+    socklen_t len = sizeof(value);
+
+    if (getsockopt(fd, IPPROTO_TCP, FRAME_HOLD, &value, &len) != 0) {
+        return 0;
+    }
+
+    return (value != 0) == FRAME_HOLDING;
+#else
+    (void) fd;
+    return 0;
+#endif
+}
+
+/*!
+ * @brief Turn Nagle's algorithm off on a socket, as a connect does
+ *
+ * @param[in] fd  the socket
+ * @returns 0, or -1
+ */
+static int nodelay_on(int fd)
+{
+    int on = 1;
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+}
+
 /*!
  * @brief The program's test points
  *
@@ -4285,6 +4347,11 @@ static int test_points(enum afpc_point point, void *object)
 
     pthread_mutex_lock(&points_lock);
     point_counts[point]++;
+
+    if (point == AFPC_POINT_FRAME_PIECE && pieces_recorded
+            && piece_count < sizeof(piece_held) / sizeof(piece_held[0])) {
+        piece_held[piece_count++] = holding(*(const int *) object);
+    }
 
     if (point == AFPC_POINT_READ_PASS && read_pass_armed) {
         read_pass_armed = 0;
@@ -4588,6 +4655,20 @@ static void interrupt(int signal_number)
 }
 
 /*!
+ * @brief Fill data with its words' own indexes, so that no stretch repeats
+ *
+ * @param[out] data  the data
+ * @param[in]  len   its bytes, a multiple of 4
+ */
+static void fill_indexed(char *data, size_t len)
+{
+    for (size_t i = 0; i < len; i += 4) {
+        uint32_t word = htonl((uint32_t)(i / 4));
+        memcpy(data + i, &word, sizeof(word));
+    }
+}
+
+/*!
  * @brief A write a signal cuts short again and again goes on where it stopped
  *
  * Before each 64 KiB the peer reads, the writer has filled the connection
@@ -4617,13 +4698,7 @@ static int utest_interrupted_write_goes_on(void)
         return 1;
     }
 
-    /* Each four-byte word holds its own index, so no stretch of the data
-     * repeats another. */
-    for (size_t i = 0; i < sizeof(data); i += 4) {
-        uint32_t word = htonl((uint32_t)(i / 4));
-        memcpy(data + i, &word, sizeof(word));
-    }
-
+    fill_indexed(data, sizeof(data));
     memset(&action, 0, sizeof(action));
     action.sa_handler = interrupt;
 
@@ -6014,7 +6089,7 @@ static int utest_user_info_reads_the_ids(void)
 }
 
 /*!
- * @brief A frame the write cuts short ends its connection
+ * @brief A frame the write cuts short ends its hold and its connection
  *
  * A send timeout on the client's socket stops a write the peer does not
  * read, partway through its frame. The log tells of the end, and the
@@ -6039,9 +6114,11 @@ static int utest_cut_frame_ends_the_connection(void)
     }
 
     __atomic_store_n(&logged_send_end, 0, __ATOMIC_RELAXED);
+    s.server->hold_frames = 1;
 
-    if (setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &small,
-                   sizeof(small)) != 0
+    if (nodelay_on(s.server->fd) != 0
+            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &small,
+                          sizeof(small)) != 0
             || setsockopt(s.peer, SOL_SOCKET, SO_RCVBUF, &small,
                           sizeof(small)) != 0
             || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDTIMEO,
@@ -6062,10 +6139,12 @@ static int utest_cut_frame_ends_the_connection(void)
         ret = 3;
     } else if (w.result != AFP_NEVER_LEFT) {
         ret = 4;
-    } else if (!__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
+    } else if (holding(s.server->fd)) {
         ret = 5;
-    } else if (afpc_dsi_recv(s.server) != -1) {
+    } else if (!__atomic_load_n(&logged_send_end, __ATOMIC_ACQUIRE)) {
         ret = 6;
+    } else if (afpc_dsi_recv(s.server) != -1) {
+        ret = 7;
     }
 
     /* The peer reads what the write sent, then the connection's end. */
@@ -6074,11 +6153,257 @@ static int utest_cut_frame_ends_the_connection(void)
     } while (ret == 0 && n > 0);
 
     if (ret == 0 && n != 0) {
-        ret = 7;
+        ret = 8;
     }
 
     end_write(&s, &w, ret != 0);
     session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief Start or stop recording whether each send of a frame runs held
+ *
+ * @param[in] on  1 to start afresh, 0 to stop
+ */
+static void record_pieces(int on)
+{
+    pthread_mutex_lock(&points_lock);
+
+    if (on) {
+        piece_count = 0;
+    }
+
+    pieces_recorded = on;
+    pthread_mutex_unlock(&points_lock);
+}
+
+/*!
+ * @brief Write data through a session's volume, the test answering as the
+ *        server
+ *
+ * @param[in]  s     the session
+ * @param[in]  data  the data
+ * @param[in]  len   its bytes
+ * @param[out] got   receives the frame's parameters and data, 64 bytes
+ *                   more than the data
+ * @returns 0, or the number of the step that failed
+ */
+static int write_whole(const struct session *s, char *data, size_t len,
+                       char *got)
+{
+    struct volume_write w;
+    struct dsi_header head;
+    uint64_t written = hton64(len);
+    int ret = 0;
+
+    if (start_write(s, &w, data, len) != 0) {
+        return 1;
+    }
+
+    if (recv(s->peer, &head, sizeof(head), MSG_WAITALL)
+            != (ssize_t) sizeof(head)
+            || ntohl(head.length) > len + 64
+            || recv_whole(s->peer, got, ntohl(head.length)) != 0) {
+        ret = 2;
+    } else if (send_frame(s->peer, DSI_REPLY, DSI_DSIWrite,
+                          ntohs(head.requestid), &written,
+                          sizeof(written)) != 0
+               || receive_until_done(s, &w) != 0) {
+        ret = 3;
+    }
+
+    if (!end_write(s, &w, ret != 0) && ret == 0) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Write a 1 MiB frame and check each send's hold and the peer's bytes
+ *
+ * @param[in]  s     the session
+ * @param[in]  data  1 MiB of data
+ * @param[out] got   receives the frame's parameters and data
+ * @param[in]  held  1 where the frame holds
+ * @returns 0, or the number of the step that failed
+ */
+static int write_recorded(const struct session *s, char *data, char *got,
+                          int held)
+{
+    /* 16 pieces of 64 KiB, the head inside the first, and the last 36 bytes */
+    const unsigned int pieces = 17;
+    int ret;
+    record_pieces(1);
+    ret = write_whole(s, data, 1U << 20, got) != 0 ? 1 : 0;
+    record_pieces(0);
+
+    if (ret == 0 && piece_count != pieces) {
+        ret = 2;
+    }
+
+    for (unsigned int i = 0; ret == 0 && i < pieces; i++) {
+#ifdef FRAME_HOLD
+        int want = held && (FRAME_HELD_TO_LAST || i + 1 < pieces);
+#else
+        int want = 0;
+        (void) held;
+#endif
+
+        if (piece_held[i] != want) {
+            ret = 3;
+        }
+    }
+
+    if (ret == 0 && holding(s->server->fd)) {
+        ret = 4;
+    } else if (ret == 0 && memcmp(got + 20, data, 1U << 20) != 0) {
+        ret = 5;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A frame of several pieces holds to its end, where its connection may
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_long_frame_holds_to_its_end(void)
+{
+    static char data[1U << 20];
+    static char got[sizeof(data) + 64];
+    /* Room beside a held tail for TCP_NOPUSH, below NetBSD amd64's cap of
+     * 209,715 bytes */
+    int buffer = 196608;
+    struct session s;
+    int ret = 0;
+
+    if (tcp_session_open(&s) != 0) {
+        return 1;
+    }
+
+    fill_indexed(data, sizeof(data));
+
+    if (nodelay_on(s.server->fd) != 0
+            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &buffer,
+                          sizeof(buffer)) != 0) {
+        ret = 2;
+    } else {
+        s.server->hold_frames = afpc_dsi_may_hold(s.server->fd);
+#ifdef FRAME_HOLD
+        ret = s.server->hold_frames ? 0 : 3;
+#endif
+    }
+
+    if (ret == 0) {
+        int rc = write_recorded(&s, data, got, 1);
+        ret = rc != 0 ? 10 + rc : 0;
+    }
+
+    if (ret == 0) {
+        int rc;
+        s.server->hold_frames = 0;
+        rc = write_recorded(&s, data, got, 0);
+        ret = rc != 0 ? 20 + rc : 0;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A frame of one send holds nothing
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_short_frame_holds_nothing(void)
+{
+    static char data[4096];
+    static char got[sizeof(data) + 64];
+    struct session s;
+    int ret = 0;
+
+    if (tcp_session_open(&s) != 0) {
+        return 1;
+    }
+
+    s.server->hold_frames = 1;
+    record_pieces(1);
+
+    if (nodelay_on(s.server->fd) != 0
+            || write_whole(&s, data, sizeof(data), got) != 0) {
+        ret = 2;
+    }
+
+    record_pieces(0);
+
+    if (ret == 0 && (piece_count != 1 || piece_held[0]
+                     || holding(s.server->fd))) {
+        ret = 3;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A small send buffer stops the hold only under TCP_NOPUSH
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_hold_follows_send_buffer_room(void)
+{
+    int small = 2048;
+#if defined(FRAME_HOLD_NEEDS_ROOM) || !defined(FRAME_HOLD)
+    const int holds = 0;
+#else
+    const int holds = 1;
+#endif
+    struct session s;
+    int ret = 0;
+
+    if (tcp_session_open(&s) != 0) {
+        return 1;
+    }
+
+    if (setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &small,
+                   sizeof(small)) != 0) {
+        ret = 2;
+    } else if (afpc_dsi_may_hold(s.server->fd) != holds) {
+        ret = 3;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A connect stores whether its connection's frames hold
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_connect_stores_its_hold(void)
+{
+#ifdef FRAME_HOLD
+    const int holds = 1;
+#else
+    const int holds = 0;
+#endif
+    struct listener l;
+    struct session s;
+    int ret = 0;
+
+    if (listed_session_open(&s, &l) != 0) {
+        return 1;
+    }
+
+    if (__atomic_load_n(&s.server->hold_frames, __ATOMIC_RELAXED) != holds) {
+        ret = 2;
+    }
+
+    listed_session_close(&s, &l);
     return ret;
 }
 
@@ -8878,7 +9203,15 @@ int main(int argc, char **argv)
     TEST_int(utest_interrupted_write_goes_on(), 0,
              "a write a signal cuts short goes on where it stopped");
     TEST_int(utest_cut_frame_ends_the_connection(), 0,
-             "a frame the write cuts short ends its connection");
+             "a frame the write cuts short ends its hold and its connection");
+    TEST_int(utest_long_frame_holds_to_its_end(), 0,
+             "a frame past 64 KiB holds its partial segments to its end");
+    TEST_int(utest_short_frame_holds_nothing(), 0,
+             "a frame of one send holds nothing");
+    TEST_int(utest_hold_follows_send_buffer_room(), 0,
+             "a small send buffer stops the hold only under TCP_NOPUSH");
+    TEST_int(utest_connect_stores_its_hold(), 0,
+             "a connect stores whether its frames hold");
     TEST_int(utest_failed_send_ends_where_part_may_be_queued(), 0,
              "a failed send ends its connection wherever part of the frame "
              "may be queued");
