@@ -38,6 +38,15 @@ answer different questions. FUSE asks "how do I make this remote volume look
 like a local filesystem?" `afpcmd` asks "how do I copy this remote object to
 or from a regular local path?"
 
+Use the [OKF knowledge graph](https://github.com/Netatalk/netatalk-client/blob/main/docs/okf-knowledge-graph.md)
+for callers, dependencies and hotspots, and confirm its findings in the
+current source.
+
+When a change adds a feature macro to a `meson.build`, or a macro that an
+`#if` tests by value, check whether the `PREDEFINED` list in
+`docs/Doxyfile.in` should name it: the file's comment says which macros the
+graph needs.
+
 Images for this page go in `docs/developer/images/`. Link each by a relative
 path with the alt text that markdownlint requires, as in
 `![Request ring](developer/images/request-ring.svg)`. If a build folder
