@@ -1,0 +1,43 @@
+# .github/scripts/okf_from_doxygen.pl fills in the @...@ values and adds the
+# input and XML settings.
+#
+# PREDEFINED is a Linux build with every optional feature and discovery backend
+# on. A macro that selects an alternative to a listed one (HAVE_LIBEDIT) stays
+# out. A macro that a source file defines is listed when an #if tests its value
+# (AFP_READDIRPLUS) or Doxygen cannot evaluate the test around its definition
+# (AFP_FUSE_COPY_FILE_RANGE).
+
+PROJECT_NAME           = @PACKAGE@
+PROJECT_NUMBER         = @VERSION@
+OUTPUT_DIRECTORY       = @OUTPUT_DIR@
+WARN_AS_ERROR          = @WARN_AS_ERROR@
+OPTIMIZE_OUTPUT_FOR_C  = YES
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = YES
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+RECURSIVE              = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = "FUSE_MAKE_VERSION(maj,min)=((maj)*100+(min))" \
+                         "_U_=" \
+                         "__attribute__(x)=" \
+                         AFP_FUSE_COPY_FILE_RANGE=1 \
+                         AFP_READDIRPLUS=1 \
+                         FUSE_NEW_API=1 \
+                         FUSE_USE_VERSION=35 \
+                         FUSE_VERSION=318 \
+                         HAVE_AFPC_FS=1 \
+                         HAVE_DNSSD_GETADDRINFO=1 \
+                         HAVE_EXPLICIT_BZERO=1 \
+                         HAVE_FUSE_COPY_FILE_RANGE=1 \
+                         HAVE_FUSE_INVALIDATE_PATH=1 \
+                         HAVE_LIBBSD=1 \
+                         HAVE_LIBFUSE=1 \
+                         HAVE_LIBGCRYPT=1 \
+                         HAVE_LIBREADLINE=1 \
+                         HAVE_SYS_XATTR_H=1 \
+                         __GLIBC__=2 \
+                         __linux__=1

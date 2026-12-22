@@ -1,0 +1,163 @@
+name: OKF Knowledge Bundle
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cmdline/**'
+      - 'common/**'
+      - 'control/**'
+      - 'daemon/**'
+      - 'discovery/**'
+      - 'fuse/**'
+      - 'include/**'
+      - 'lib/**'
+      - 'docs/Doxyfile.in'
+      - 'docs/okf-knowledge-graph.md'
+      - '.github/scripts/okf_from_doxygen.pl'
+      - '.github/workflows/okf.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'docs/Doxyfile.in'
+      - 'docs/okf-knowledge-graph.md'
+      - '.github/scripts/okf_from_doxygen.pl'
+      - '.github/workflows/okf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The default queue replaces a pending run with a newer one.
+concurrency:
+  group: okf-${{ github.ref }}
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bundle:
+    name: OKF bundle
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      is_main: ${{ steps.ref.outputs.is_main }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Doxygen and XML::LibXML
+        run: |
+          sudo apt-get update
+          sudo apt-get install --assume-yes --no-install-recommends doxygen libxml-libxml-perl
+      - name: Note whether the run is on main
+        id: ref
+        # Workflow expressions ignore case when they compare strings.
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "is_main=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "is_main=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+      - name: Fetch the published bundle
+        if: steps.ref.outputs.is_main == 'true' && github.event_name != 'pull_request' && github.repository == 'Netatalk/netatalk-client'
+        run: |
+          # Unchanged concepts keep the published copy's timestamp.
+          git clone --depth 1 --branch gh-pages "https://github.com/${GITHUB_REPOSITORY}.git" gh-pages
+      - name: Generate bundle
+        run: |
+          previous=()
+          if [ -d gh-pages/okf ]; then
+            previous=(--previous gh-pages/okf)
+          fi
+          perl .github/scripts/okf_from_doxygen.pl \
+            --source . \
+            --out out/okf \
+            --commit "${GITHUB_SHA}" \
+            --commit-date "$(git show -s --format=%cI HEAD)" \
+            "${previous[@]}"
+      - name: Upload bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: okf-bundle
+          path: out/okf
+
+  publish:
+    name: Publish to gh-pages
+    needs: bundle
+    if: needs.bundle.outputs.is_main == 'true' && github.event_name != 'pull_request' && github.repository == 'Netatalk/netatalk-client'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # With a write token, the job runs no code from the tree.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: okf-bundle
+          path: out/okf
+      - name: Publish bundle to gh-pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The dashboard jobs push gh-pages too, never under okf/, so a rejected
+          # push is retried with the same bundle on the fresh head.
+          git clone --depth 1 --branch gh-pages \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" gh-pages
+          cd gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          commit_date() {
+            sed -n 's/^\* Commit: .*, committed //p' "$1" 2>/dev/null || true
+          }
+          # Returns 0: a commit to push, 1: no change, 2: a newer bundle is there, 3: failed.
+          # A tested call turns errexit off inside, so each step checks its own status.
+          publish() {
+            published=$(commit_date okf/build.md)
+            built=$(commit_date ../out/okf/build.md)
+            if [ -n "$published" ] && [ -n "$built" ] &&
+               [ "$(date -d "$built" +%s)" -lt "$(date -d "$published" +%s)" ]; then
+              echo "gh-pages holds the bundle of a newer commit (${published}); keeping it"
+              return 2
+            fi
+            rm -rf okf && cp -R ../out/okf okf && git add -A okf || return 3
+            if git diff --cached --quiet; then
+              echo "No bundle change to commit"
+              return 1
+            fi
+            git commit -m "okf: knowledge bundle for ${GITHUB_SHA::12}" || return 3
+          }
+          status=0
+          publish || status=$?
+          case $status in
+            0) ;;
+            1 | 2) exit 0 ;;
+            *) echo "ERROR: could not prepare the gh-pages commit" >&2; exit 1 ;;
+          esac
+          pushed=0
+          for attempt in 1 2 3; do
+            if git push origin gh-pages; then
+              pushed=1
+              break
+            fi
+            echo "gh-pages push rejected (attempt ${attempt}); regenerating on fresh head..."
+            sleep $((attempt * 3))
+            if ! git fetch origin gh-pages; then
+              echo "fetch failed (attempt ${attempt}); retrying push..."
+              continue
+            fi
+            git reset --hard origin/gh-pages
+            status=0
+            publish || status=$?
+            case $status in
+              0) ;;
+              1 | 2) pushed=1; break ;;
+              *) echo "ERROR: could not prepare the gh-pages commit" >&2; exit 1 ;;
+            esac
+          done
+          [ "$pushed" = "1" ] || { echo "ERROR: gh-pages push failed after retries" >&2; exit 1; }
