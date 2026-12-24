@@ -1,6 +1,6 @@
 /*!
  * @file
- * @brief String, path and log level helpers
+ * @brief String, path, log level and aligned memory helpers
  *
  * The helpers' interface, outside the layers.
  * Lane: shared.
@@ -52,6 +52,8 @@ void copy_path(const struct afp_volume *volume, char *dest,
                size_t len);
 
 int invalid_filename(const struct afp_volume *volume, const char *filename);
+
+void *afpc_line_calloc(size_t size);
 
 void trigger_exit(void);
 void afp_set_auto_shutdown_on_unmount(int enabled);

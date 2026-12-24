@@ -11,7 +11,8 @@
 
 /*!
  * @file
- * @brief String, path and log level helpers, and the test points' pointer
+ * @brief String, path, log level and aligned memory helpers, and the test
+ *        points' pointer
  *
  * Helpers outside libafpclient's layers.
  * Lane: shared.
@@ -336,6 +337,23 @@ int invalid_filename(const struct afp_volume *volume, const char *filename)
     }
 
     return 0;
+}
+
+/*!
+ * @brief Allocate zeroed memory that starts a cache line
+ *
+ * @param[in] size  how many bytes
+ * @returns the memory, which free() takes, or NULL
+ */
+void *afpc_line_calloc(size_t size)
+{
+    void *p;
+
+    if (posix_memalign(&p, AFP_LINE, size) != 0) {
+        return NULL;
+    }
+
+    return memset(p, 0, size);
 }
 
 void sanitize_text(const char *text, char *sanitized, size_t size)

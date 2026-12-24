@@ -57,6 +57,7 @@
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "lib/testpoint.h"
+#include "lib/utils.h"
 #include "lib/xattr.h"
 
 #include "fuse_error.h"
@@ -1470,13 +1471,11 @@ int afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
     b = pthread_getspecific(read_key);
 
     if (!b) {
-        void *p;
+        b = afpc_line_calloc(sizeof(*b));
 
-        if (posix_memalign(&p, AFP_LINE, sizeof(*b)) != 0) {
+        if (!b) {
             return answer(arg, NULL, 0, 0, -ENOMEM);
         }
-
-        b = memset(p, 0, sizeof(*b));
 
         if (pthread_setspecific(read_key, b) != 0) {
             free(b);
@@ -2712,14 +2711,13 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
     struct fuse_session *se = NULL;
     struct afp_fuse_mount *m;
     int ret = 1;
-    void *p;
     memset(&opts, 0, sizeof(opts));
+    m = afpc_line_calloc(sizeof(*m));
 
-    if (posix_memalign(&p, AFP_LINE, sizeof(*m)) != 0) {
+    if (!m) {
         return 1;
     }
 
-    m = memset(p, 0, sizeof(*m));
     m->volume = volume;
     m->entry_timeout = 1.0;
     m->attr_timeout = 1.0;

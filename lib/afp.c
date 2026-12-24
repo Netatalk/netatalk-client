@@ -1246,14 +1246,12 @@ struct afp_server *afp_server_init(struct addrinfo * address)
 {
     struct afp_server * s;
     struct passwd *pw;
-    void *p;
+    s = afpc_line_calloc(sizeof(*s));
 
-    if (posix_memalign(&p, AFP_LINE, sizeof(*s)) != 0) {
+    if (!s) {
         return NULL;
     }
 
-    s = p;
-    memset((void *) s, 0, sizeof(*s));
     s->exit_flag = 0;
     s->next = NULL;
     s->bufsize = 128 * 1024;
