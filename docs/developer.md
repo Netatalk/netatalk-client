@@ -212,12 +212,16 @@ length field. `afpc_dsi_unanswered()` counts `AFP_NEVER_LEFT` as no answer, as i
 the AFP results from -5000 down, and `close_fork()` keeps a close that never left. A request sent and not
 answered ends with -EIO when its connection ends, or ETIMEDOUT at the connection's deadline.
 
-A frame leaves in pieces of 64 KiB at most, and one of more than one piece holds its partial segments back
-until its last send, so that only its last segment leaves short. Linux, illumos and Solaris set `TCP_CORK`, and
-FreeBSD and OpenBSD `TCP_NOPUSH`, each cleared after the last send, as the clear sends what it held; macOS sets
-`TCP_NOPUSH`, and NetBSD and DragonFly clear `TCP_NODELAY` for Nagle's rule, each undone before the last send,
-which sends it all. Under `TCP_NOPUSH` a blocking send waits for room of the send low-water mark, so a
-connection whose send buffer, read at its connect, lacks that room beside a held tail holds no frame.
+A frame of up to 1 MiB and its head leaves in one send, or two where ending its hold sends nothing; a longer frame
+takes a send for each MiB past the head, so the oldest request's frame of a larger quantum restarts the reply clock
+at least every MiB; and any frame takes more where the socket takes it in parts. One of more than 64 KiB holds back
+the partial segment each of its sends leaves at its end, until the hold ends. Linux, illumos and Solaris set
+`TCP_CORK`, and FreeBSD and OpenBSD `TCP_NOPUSH`, each cleared after the frame's last send, as the clear sends what
+it held; macOS sets `TCP_NOPUSH`, and NetBSD and DragonFly clear `TCP_NODELAY` for Nagle's rule, each undone before
+the frame's last piece, its 1 to 65,536 bytes past the last 64 KiB boundary short of its end, counted from its
+start, which then leave in a send of their own and send it all. Under `TCP_NOPUSH` a blocking send waits for room
+of the send low-water mark, so a connection whose send buffer, read at its connect, lacks that room beside a held
+tail holds no frame.
 
 A connection has one deadline, which the event loop derives at each walk and never stores: the time of its
 reply clock's last restart, plus a length. Once the session end has shut the connection's write side after its
@@ -225,11 +229,11 @@ logout, the length is `DSI_REPLY_WAIT` (120 seconds), whatever the ring holds. O
 out has no deadline, and the length is the oldest request's own wait: `DSI_REPLY_WAIT`, or none for FPCopyFile,
 FPSyncFork, FPFlushFork and FPMoveAndRename, whose work on the server's disks takes as long as it takes; once
 the server's session end or suspend has begun, `DSI_REPLY_WAIT` whatever the oldest request is. The clock
-restarts at a request written into a ring with none out, at each piece, of 64 KiB at most, that the socket takes
-of the oldest request's frame, at the end of every receive pass that took bytes of a reply, when a session end or
-a suspend begins, at the logout's half-close, and when a connecting connection gives a request up. The server's
-own frames, its tickles and attentions, restart nothing, and neither does a frame written behind the oldest. A
-thread that waits for a reply waits with no timer.
+restarts at a request written into a ring with none out, at each return of a send that took bytes of the oldest
+request's frame, at the end of every receive pass that took bytes of a reply, when a session end or a suspend
+begins, at the logout's half-close, and when a connecting connection gives a request up. The server's own frames,
+its tickles and attentions, restart nothing, and neither does a frame written behind the oldest. A thread that
+waits for a reply waits with no timer.
 
 At its deadline, a connection that is connecting gives its oldest request up with ETIMEDOUT, while that
 request's caller still waits for it, and restarts the clock. Every other expiry ends the connection, and every

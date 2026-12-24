@@ -11,8 +11,8 @@
 
 /*!
  * @file
- * @brief String, path, log level and aligned memory helpers, and the test
- *        points' pointer
+ * @brief String, path, log level, aligned memory and scatter list helpers,
+ *        and the test points' pointer
  *
  * Helpers outside libafpclient's layers.
  * Lane: shared.
@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
@@ -476,6 +477,26 @@ int loglevel_to_rank(int loglevel)
 
     default:
         return 4; /* Treat unknown as error-level to avoid dropping */
+    }
+}
+
+/*!
+ * @brief Move a message's scatter list on past the bytes a send took
+ *
+ * @param[in,out] msg    the message
+ * @param[in]     taken  the send's count, no more than the list holds
+ */
+void afpc_msg_advance(struct msghdr *msg, size_t taken)
+{
+    while (msg->msg_iovlen > 0 && taken >= msg->msg_iov->iov_len) {
+        taken -= msg->msg_iov->iov_len;
+        msg->msg_iov++;
+        msg->msg_iovlen--;
+    }
+
+    if (msg->msg_iovlen > 0) {
+        msg->msg_iov->iov_base = (char *) msg->msg_iov->iov_base + taken;
+        msg->msg_iov->iov_len -= taken;
     }
 }
 

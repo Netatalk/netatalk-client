@@ -4513,10 +4513,14 @@ static int read_pass_holding;  /*!< a read's pass is held */
 #define FRAME_HOLD_NEEDS_ROOM 1
 #endif
 
-/* Whether each send of a frame ran held, while a case records them */
+/* Each send's hold and bytes, while a case records them */
 static int pieces_recorded;
 static unsigned int piece_count;
-static int piece_held[32];
+static int piece_held[256];
+static size_t piece_len[256];
+/* The monotonic time at the next send's point, while a case arms it */
+static int piece_clock_armed;
+static struct timespec piece_clock;
 
 /*!
  * @brief Whether a socket holds its partial segments back
@@ -4571,7 +4575,14 @@ static int test_points(enum afpc_point point, void *object)
 
     if (point == AFPC_POINT_FRAME_PIECE && pieces_recorded
             && piece_count < sizeof(piece_held) / sizeof(piece_held[0])) {
-        piece_held[piece_count++] = holding(*(const int *) object);
+        const struct afpc_frame_piece *p = object;
+        piece_held[piece_count] = holding(p->fd);
+        piece_len[piece_count++] = p->len;
+    }
+
+    if (point == AFPC_POINT_FRAME_PIECE && piece_clock_armed) {
+        piece_clock_armed = 0;
+        clock_gettime(CLOCK_MONOTONIC, &piece_clock);
     }
 
     if (point == AFPC_POINT_READ_PASS && read_pass_armed) {
@@ -4876,6 +4887,51 @@ static void interrupt(int signal_number)
 }
 
 /*!
+ * @brief Start or stop recording each send of a frame: its bytes and whether
+ *        it runs held
+ *
+ * @param[in] on  1 to start afresh, 0 to stop
+ */
+static void record_pieces(int on)
+{
+    pthread_mutex_lock(&points_lock);
+
+    if (on) {
+        piece_count = 0;
+    }
+
+    pieces_recorded = on;
+    pthread_mutex_unlock(&points_lock);
+}
+
+/*!
+ * @brief Take the monotonic time at the next send of a frame, before the
+ *        send, so that a restart after it is the send path's own
+ */
+static void arm_piece_clock(void)
+{
+    pthread_mutex_lock(&points_lock);
+    piece_clock_armed = 1;
+    pthread_mutex_unlock(&points_lock);
+}
+
+/*!
+ * @brief The armed reading of the monotonic time, once its send has come
+ *
+ * @param[out] at  receives it
+ * @returns 0, or -1 where no send has come
+ */
+static int piece_clock_reading(struct timespec *at)
+{
+    int ret;
+    pthread_mutex_lock(&points_lock);
+    ret = piece_clock_armed ? -1 : 0;
+    *at = piece_clock;
+    pthread_mutex_unlock(&points_lock);
+    return ret;
+}
+
+/*!
  * @brief Fill data whose four-byte words hold their own index, so no
  *        stretch of it repeats another
  *
@@ -4891,10 +4947,38 @@ static void fill_indexed(char *data, size_t len)
 }
 
 /*!
+ * @brief Set a session's connection to hold its frames, as a connect does
+ *        where its send buffer keeps room beside a held tail
+ *
+ * @param[in,out] s  the session
+ * @returns 0, or -1 where the setup fails or the system holds and the
+ *          connection does not
+ */
+static int hold_ready(struct session *s)
+{
+    /* Room beside a held tail for TCP_NOPUSH, below NetBSD amd64's cap of
+     * 209,715 bytes */
+    int buffer = 196608;
+
+    if (nodelay_on(s->server->fd) != 0
+            || setsockopt(s->server->fd, SOL_SOCKET, SO_SNDBUF, &buffer,
+                          sizeof(buffer)) != 0) {
+        return -1;
+    }
+
+    s->server->hold_frames = afpc_dsi_may_hold(s->server->fd);
+#ifdef FRAME_HOLD
+    return s->server->hold_frames ? 0 : -1;
+#else
+    return 0;
+#endif
+}
+
+/*!
  * @brief A write a signal cuts short again and again goes on where it stopped
  *
- * Before each 64 KiB the peer reads, the writer has filled the connection
- * and blocks in its write, which the signal cuts short.
+ * Until the frame's last bytes are in the buffer, the writer blocks in its
+ * write before each 64 KiB the peer reads, and the signal cuts it short.
  *
  * @returns 0, or the number of the step that failed
  */
@@ -4914,6 +4998,12 @@ static int utest_interrupted_write_goes_on(void)
     struct sigaction before;
     struct dsi_header head;
     uint64_t written = hton64(sizeof(data));
+#if defined(FRAME_HOLD) && !FRAME_HELD_TO_LAST
+    /* Ending the hold sends nothing: all but the last piece, then the piece */
+    const unsigned int own = 2;
+#else
+    const unsigned int own = 1;
+#endif
     int ret = 0;
 
     if (tcp_session_open(&s) != 0) {
@@ -4930,7 +5020,16 @@ static int utest_interrupted_write_goes_on(void)
         return 2;
     }
 
+    if (hold_ready(&s) != 0) {
+        sigaction(SIGUSR1, &before, NULL);
+        session_close(&s);
+        return 10;
+    }
+
+    record_pieces(1);
+
     if (start_write(&s, &w, data, sizeof(data)) != 0) {
+        record_pieces(0);
         sigaction(SIGUSR1, &before, NULL);
         session_close(&s);
         return 3;
@@ -4968,6 +5067,32 @@ static int utest_interrupted_write_goes_on(void)
         ret = 8;
     }
 
+    record_pieces(0);
+
+    /* A signal cut a send short, so the frame took a send more than its own */
+    if (ret == 0 && piece_count <= own) {
+        ret = 11;
+    }
+
+#ifdef FRAME_HOLD
+    int unheld = 0;
+
+    /* Every send the signals cut short goes on held; where ending the hold
+     * sends nothing, from the first unheld send on, the last piece's 36 bytes */
+    for (unsigned int i = 0; ret == 0 && i < piece_count; i++) {
+        unheld |= !piece_held[i];
+
+        if (unheld && (FRAME_HELD_TO_LAST || piece_held[i]
+                       || piece_len[i] != 36)) {
+            ret = 9;
+        }
+    }
+
+    if (ret == 0 && !FRAME_HELD_TO_LAST && !unheld) {
+        ret = 9;
+    }
+
+#endif
     sigaction(SIGUSR1, &before, NULL);
     session_close(&s);
     return ret;
@@ -6309,7 +6434,8 @@ static int utest_user_info_reads_the_ids(void)
 }
 
 /*!
- * @brief A frame the write cuts short ends its hold and its connection
+ * @brief A frame the write cuts short restarts the clock at the short return,
+ *        goes on held, then ends its hold and its connection
  *
  * A send timeout on the client's socket stops a write the peer does not
  * read, partway through its frame. The log tells of the end, and the
@@ -6335,6 +6461,8 @@ static int utest_cut_frame_ends_the_connection(void)
 
     __atomic_store_n(&logged_send_end, 0, __ATOMIC_RELAXED);
     s.server->hold_frames = 1;
+    record_pieces(1);
+    arm_piece_clock();
 
     if (nodelay_on(s.server->fd) != 0
             || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &small,
@@ -6346,6 +6474,7 @@ static int utest_cut_frame_ends_the_connection(void)
             || setsockopt(s.peer, SOL_SOCKET, SO_RCVTIMEO, &read_limit,
                           sizeof(read_limit)) != 0
             || start_write(&s, &w, data, sizeof(data)) != 0) {
+        record_pieces(0);
         session_close(&s);
         return 2;
     }
@@ -6354,6 +6483,8 @@ static int utest_cut_frame_ends_the_connection(void)
             i++) {
         sleep_ms(10);
     }
+
+    record_pieces(0);
 
     if (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
         ret = 3;
@@ -6365,6 +6496,26 @@ static int utest_cut_frame_ends_the_connection(void)
         ret = 6;
     } else if (afpc_dsi_recv(s.server) != -1) {
         ret = 7;
+    } else {
+        struct timespec first;
+        struct timespec restarted;
+#ifdef FRAME_HOLD
+        const int want = 1;
+#else
+        const int want = 0;
+#endif
+        ring_restarted(s.server, &restarted);
+        /* The sends after the short return ran held, the last one failing. */
+        ret = piece_count < 2 ? 9 : 0;
+
+        for (unsigned int i = 1; ret == 0 && i < piece_count; i++) {
+            ret = piece_held[i] != want ? 9 : 0;
+        }
+
+        if (ret == 0 && (piece_clock_reading(&first) != 0
+                         || !later_than(&restarted, &first))) {
+            ret = 10;
+        }
     }
 
     /* The peer reads what the write sent, then the connection's end. */
@@ -6379,23 +6530,6 @@ static int utest_cut_frame_ends_the_connection(void)
     end_write(&s, &w, ret != 0);
     session_close(&s);
     return ret;
-}
-
-/*!
- * @brief Start or stop recording whether each send of a frame runs held
- *
- * @param[in] on  1 to start afresh, 0 to stop
- */
-static void record_pieces(int on)
-{
-    pthread_mutex_lock(&points_lock);
-
-    if (on) {
-        piece_count = 0;
-    }
-
-    pieces_recorded = on;
-    pthread_mutex_unlock(&points_lock);
 }
 
 /*!
@@ -6441,45 +6575,50 @@ static int write_whole(const struct session *s, char *data, size_t len,
 }
 
 /*!
- * @brief Write a 1 MiB frame, recording whether each send runs held, and
- *        check the record and the bytes the peer got
+ * @brief Write a frame, recording whether each send runs held and its bytes,
+ *        and check the record and the bytes the peer got
  *
- * @param[in]  s     the session
- * @param[in]  data  1 MiB of data
- * @param[out] got   receives the frame's parameters and data
- * @param[in]  held  1 where the frame holds
+ * A held frame holds every send, or where ending the hold sends nothing all
+ * but the last.
+ *
+ * @param[in]  s      the session
+ * @param[in]  data   the data
+ * @param[in]  len    its bytes
+ * @param[out] got    receives the frame's parameters and data
+ * @param[in]  held   1 where the frame holds
+ * @param[in]  lens   each send's bytes
+ * @param[in]  sends  the sends the frame takes
  * @returns 0, or the number of the step that failed
  */
-static int write_recorded(const struct session *s, char *data, char *got,
-                          int held)
+static int write_recorded(const struct session *s, char *data, size_t len,
+                          char *got, int held, const size_t *lens,
+                          unsigned int sends)
 {
-    /* 16 pieces of 64 KiB, the head inside the first, and the last 36 bytes */
-    const unsigned int pieces = 17;
     int ret;
     record_pieces(1);
-    ret = write_whole(s, data, 1U << 20, got) != 0 ? 1 : 0;
+    ret = write_whole(s, data, len, got) != 0 ? 1 : 0;
     record_pieces(0);
 
-    if (ret == 0 && piece_count != pieces) {
+    if (ret == 0 && piece_count != sends) {
         ret = 2;
     }
 
-    for (unsigned int i = 0; ret == 0 && i < pieces; i++) {
+    for (unsigned int i = 0; ret == 0 && i < sends; i++) {
 #ifdef FRAME_HOLD
-        int want = held && (FRAME_HELD_TO_LAST || i + 1 < pieces);
+        int want = held && (FRAME_HELD_TO_LAST || i + 1 < sends);
 #else
         int want = 0;
         (void) held;
 #endif
 
-        if (piece_held[i] != want) {
+        if (piece_held[i] != want || piece_len[i] != lens[i]) {
             ret = 3;
         }
     }
 
     if (ret == 0 && holding(s->server->fd)) {
         ret = 4;
-    } else if (ret == 0 && memcmp(got + 20, data, 1U << 20) != 0) {
+    } else if (ret == 0 && memcmp(got + 20, data, len) != 0) {
         ret = 5;
     }
 
@@ -6487,18 +6626,27 @@ static int write_recorded(const struct session *s, char *data, char *got,
 }
 
 /*!
- * @brief A frame of more than one piece holds its partial segments to its
- *        end, where its connection holds
+ * @brief A frame past 64 KiB holds its partial segments to its end where its
+ *        connection holds, in sends of a MiB past the head at most
  *
  * @returns 0, or the number of the step that failed
  */
 static int utest_long_frame_holds_to_its_end(void)
 {
-    static char data[1U << 20];
+    static char data[3U << 20];
     static char got[sizeof(data) + 64];
-    /* Room beside a held tail for TCP_NOPUSH, below NetBSD amd64's cap of
-     * 209,715 bytes */
-    int buffer = 196608;
+    /* The DSI header and FPWriteExt's 20 bytes; whole MiBs of data leave
+     * those 36 bytes past the frame's last 64 KiB boundary */
+    const size_t head = 16 + 20;
+    const size_t mib = 1U << 20;
+#if defined(FRAME_HOLD) && !FRAME_HELD_TO_LAST
+    const size_t one[] = { mib, head };
+    const size_t three[] = { head + mib, mib, mib - head, head };
+#else
+    const size_t one[] = { head + mib };
+    const size_t three[] = { head + mib, mib, mib };
+#endif
+    const size_t unheld[] = { head + mib };
     struct session s;
     int ret = 0;
 
@@ -6508,28 +6656,27 @@ static int utest_long_frame_holds_to_its_end(void)
 
     fill_indexed(data, sizeof(data));
 
-    if (nodelay_on(s.server->fd) != 0
-            || setsockopt(s.server->fd, SOL_SOCKET, SO_SNDBUF, &buffer,
-                          sizeof(buffer)) != 0) {
+    if (hold_ready(&s) != 0) {
         ret = 2;
-    } else {
-        s.server->hold_frames = afpc_dsi_may_hold(s.server->fd);
-#ifdef FRAME_HOLD
-        ret = s.server->hold_frames ? 0 : 3;
-#endif
     }
 
     if (ret == 0) {
-        int rc = write_recorded(&s, data, got, 1);
+        int rc = write_recorded(&s, data, mib, got, 1, one,
+                                sizeof(one) / sizeof(one[0]));
         ret = rc != 0 ? 10 + rc : 0;
     }
 
-    /* The same frame on a connection that does not hold */
+    if (ret == 0) {
+        int rc = write_recorded(&s, data, 3 * mib, got, 1, three,
+                                sizeof(three) / sizeof(three[0]));
+        ret = rc != 0 ? 20 + rc : 0;
+    }
+
     if (ret == 0) {
         int rc;
         s.server->hold_frames = 0;
-        rc = write_recorded(&s, data, got, 0);
-        ret = rc != 0 ? 20 + rc : 0;
+        rc = write_recorded(&s, data, mib, got, 0, unheld, 1);
+        ret = rc != 0 ? 30 + rc : 0;
     }
 
     session_close(&s);
@@ -6537,7 +6684,7 @@ static int utest_long_frame_holds_to_its_end(void)
 }
 
 /*!
- * @brief A frame of one send holds nothing
+ * @brief A frame of one piece holds nothing
  *
  * @returns 0, or the number of the step that failed
  */
@@ -7772,60 +7919,6 @@ static int await_long_write(const struct long_write *w)
 }
 
 /*!
- * @brief Wait for the clock's next restart while a long write's send goes on
- *
- * @param[in] w      the write
- * @param[in] since  a reading of the clock's last restart
- * @returns 1 at a later restart before the send returns, 0 once it returned
- *          with its frame whole, or -1 when it fails or after 10 s of neither
- */
-static int await_piece_restart(const struct long_write *w,
-                               const struct timespec *since)
-{
-    for (int ms = 0; ms < 10000; ms++) {
-        struct timespec restarted;
-        int sent;
-        ring_restarted(w->server, &restarted);
-        sent = __atomic_load_n(&w->sent, __ATOMIC_ACQUIRE);
-
-        if (sent != 1) {
-            return sent == 0 ? 0 : -1;
-        }
-
-        if (later_than(&restarted, since)) {
-            return 1;
-        }
-
-        sleep_ms(1);
-    }
-
-    return -1;
-}
-
-/*!
- * @brief Read a long write's bytes at the server's end, and await the restart
- *
- * @param[in] peer   the server's end
- * @param[in] w      the write, whose send has not returned
- * @param[in] bytes  bytes to read, enough for a piece to leave
- * @returns 1 at the restart, 0 where the send returned with its frame whole,
- *          or -1 when the send fails or the bytes or the restart do not come
- */
-static int piece_restarts_the_clock(int peer, const struct long_write *w,
-                                    size_t bytes)
-{
-    struct timespec before;
-    ring_restarted(w->server, &before);
-    await_time_after(&before);
-
-    if (take_bytes(peer, bytes) != 0) {
-        return -1;
-    }
-
-    return await_piece_restart(w, &before);
-}
-
-/*!
  * @brief A frame past 64 KiB restarts the clock only while it leads the ring
  *
  * @returns 0, or the number of the step that failed
@@ -7834,8 +7927,6 @@ static int utest_long_frame_restarts_the_clock_at_the_head(void)
 {
     /* The frame that waits behind the head. */
     const size_t behind = 256U * 1024U;
-    /* A frame past 64 KiB leaves in pieces of 64 KiB. */
-    const size_t piece = 64U * 1024U;
     struct session s;
     struct dsi_call head;
     struct long_write first;
@@ -7843,12 +7934,10 @@ static int utest_long_frame_restarts_the_clock_at_the_head(void)
     struct dsi_header sent;
     struct timespec head_restart;
     struct timespec restarted;
-    struct pollfd begun;
     pthread_t first_thread;
     pthread_t second_thread;
     unsigned short head_id = 0;
     int started = 0;
-    int restart;
     int ret = 0;
 
     if (tcp_session_open(&s) != 0) {
@@ -7907,7 +7996,10 @@ static int utest_long_frame_restarts_the_clock_at_the_head(void)
         goto out;
     }
 
-    /* The next write leads an empty ring, and blocks part way. */
+    /* An empty ring's slot restarts the clock as the frame starts, so only
+     * the send path restarts it after the reading at the first send. */
+    arm_piece_clock();
+
     if (start_long_write(&second, &second_thread, s.server, long_frame,
                          sizeof(long_frame)) != 0) {
         ret = 9;
@@ -7915,27 +8007,17 @@ static int utest_long_frame_restarts_the_clock_at_the_head(void)
     }
 
     started = 2;
-    begun.fd = s.peer;
-    begun.events = POLLIN;
 
-    if (poll(&begun, 1, 10000) != 1
-            || recv_whole(s.peer, &sent, sizeof(sent)) != 0) {
+    if (take_request(s.peer, &sent) != 0 || await_long_write(&second) != 0) {
         ret = 10;
         goto out;
     }
 
-    /* Three pieces' bytes read let a piece leave, whatever part of one the
-     * kernel still held back; it restarts the clock, the send still blocked. */
-    restart = piece_restarts_the_clock(s.peer, &second, 3 * piece);
+    ring_restarted(s.server, &restarted);
 
-    if (restart > 0) {
-        restart = piece_restarts_the_clock(s.peer, &second, 3 * piece);
-    }
-
-    if (restart < 0) {
+    if (piece_clock_reading(&head_restart) != 0
+            || !later_than(&restarted, &head_restart)) {
         ret = 11;
-    } else if (restart == 0) {
-        say_nothing_to_check("the kernel took the whole frame");
     }
 
 out:
@@ -8535,7 +8617,7 @@ static int utest_idle_ring_request_restarts_the_clock(void)
 }
 
 /*!
- * @brief A frame holds the wire lock while a piece waits, and leaves whole
+ * @brief A frame holds the wire lock while its send waits, and leaves whole
  *
  * @returns 0, or the number of the step that failed
  */
@@ -8562,7 +8644,7 @@ static int utest_frame_holds_the_wire_lock_to_its_end(void)
     begun.fd = s.peer;
     begun.events = POLLIN;
 
-    /* Two pieces on, the frame still leaves. */
+    /* 128 KiB read, the frame's send still waits. */
     if (poll(&begun, 1, 10000) != 1
             || recv_whole(s.peer, &sent, sizeof(sent)) != 0
             || take_bytes(s.peer, 2U * 64U * 1024U) != 0) {
@@ -9442,13 +9524,19 @@ int main(int argc, char **argv)
              "a request held at the wire lock as a reconnect replaced its "
              "connection fails unsent");
     TEST_int(utest_interrupted_write_goes_on(), 0,
-             "a write a signal cuts short goes on where it stopped");
+             "a write a signal cuts short goes on where it stopped, held "
+             "until the frame's last piece where ending the hold sends "
+             "nothing");
     TEST_int(utest_cut_frame_ends_the_connection(), 0,
-             "a frame the write cuts short ends its hold and its connection");
+             "a frame the write cuts short restarts the clock at the short "
+             "return, goes on held, then ends its hold and its connection");
     TEST_int(utest_long_frame_holds_to_its_end(), 0,
-             "a frame past 64 KiB holds its partial segments to its end");
+             "a frame past 64 KiB leaves in one send, or two where ending the "
+             "hold sends nothing, holding its partial segments to its end, "
+             "in sends of a MiB past the head at most, and in one unheld send "
+             "where its connection does not hold");
     TEST_int(utest_short_frame_holds_nothing(), 0,
-             "a frame of one send holds nothing");
+             "a frame of one piece holds nothing");
     TEST_int(utest_hold_follows_send_buffer_room(), 0,
              "a small send buffer stops the hold only under TCP_NOPUSH");
     TEST_int(utest_connect_stores_its_hold(), 0,
@@ -9507,7 +9595,8 @@ int main(int argc, char **argv)
     TEST_int(utest_any_reply_restarts_the_clock(), 0,
              "any reply restarts the connection's clock, a tickle does not");
     TEST_int(utest_long_frame_restarts_the_clock_at_the_head(), 0,
-             "a frame past 64 KiB restarts the clock only at the ring's head");
+             "a frame past 64 KiB restarts the clock only at the ring's head, "
+             "at its sends' returns");
     TEST_int(utest_generation_step_takes_both_locks(), 0,
              "a connection generation's step takes the wire lock and the "
              "state lock");
@@ -9527,8 +9616,8 @@ int main(int argc, char **argv)
              "a request into an idle ring restarts the clock as it takes its "
              "slot");
     TEST_int(utest_frame_holds_the_wire_lock_to_its_end(), 0,
-             "a frame holds the wire lock while a piece waits in the send, "
-             "and leaves whole");
+             "a frame holds the wire lock while its send waits, and leaves "
+             "whole");
     TEST_int(utest_attention_message_is_read_off_the_loop(), 0,
              "an attention's message is read off the loop's thread");
     TEST_int(utest_give_up_waits_through_the_end(), 0,

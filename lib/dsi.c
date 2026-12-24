@@ -58,9 +58,12 @@ struct dsi_frame {
     size_t data_len;   /*!< bytes of data */
 };
 
-/* The largest send of a frame: the reply clock restarts as the socket takes
- * each piece of the head request's frame */
+/* A frame of more than one piece holds its partial segments; where ending the
+ * hold sends nothing, its last piece leaves in a send of its own */
 #define DSI_PIECE (64U * 1024U)
+/* A send takes at most 1 MiB and a frame's head, so the oldest request's
+ * frame of a larger quantum restarts the reply clock at least every MiB */
+#define DSI_SEND_DATA (1024U * 1024U)
 
 /* What holds a frame's partial segments back, its value while it holds, and
  * whether ending it sends them; where not, it ends before the last send */
@@ -688,9 +691,10 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
     ssize_t ret;
     size_t sent = 0;
     size_t total = frame->head_len + frame->data_len;
-    /* A frame of one send has no piece's end inside it. */
     int held = total > DSI_PIECE
                && __atomic_load_n(&server->hold_frames, __ATOMIC_RELAXED);
+    /* Where the last piece starts, the pieces cut from the frame's start */
+    size_t split = total - ((total - 1) % DSI_PIECE + 1); //NOSONAR c:S1854: read where ending the hold sends nothing
 
     if (held) {
         hold_segments(fd, 1);
@@ -699,22 +703,28 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
     while (msg.msg_iovlen > 0) {
         struct iovec piece[2];
         struct msghdr part = { .msg_iov = piece };
-        size_t room = DSI_PIECE;
+        struct afpc_frame_piece point = { .fd = fd };
+        size_t room;
+
+        if (!DSI_RELEASE_SENDS && held && sent >= split) {
+            hold_segments(fd, 0);
+            held = 0;
+        }
+
+        room = !DSI_RELEASE_SENDS && held ? split - sent : total - sent;
+        room = min(room, DSI_SEND_DATA + (sent < frame->head_len
+                                          ? frame->head_len - sent : 0));
 
         while (part.msg_iovlen < msg.msg_iovlen && room > 0) {
             piece[part.msg_iovlen] = msg.msg_iov[part.msg_iovlen];
             piece[part.msg_iovlen].iov_len =
                 min(piece[part.msg_iovlen].iov_len, room);
             room -= piece[part.msg_iovlen].iov_len;
+            point.len += piece[part.msg_iovlen].iov_len;
             part.msg_iovlen++;
         }
 
-        if (!DSI_RELEASE_SENDS && held && total - sent <= DSI_PIECE) {
-            hold_segments(fd, 0);
-            held = 0;
-        }
-
-        afpc_point(AFPC_POINT_FRAME_PIECE, &fd);
+        afpc_point(AFPC_POINT_FRAME_PIECE, &point);
         /* A part on its own goes by send(): FreeBSD's sendmsg() allocates
          * in the kernel for the iovec it copies in. */
         ret = part.msg_iovlen == 1
@@ -763,17 +773,7 @@ static int afpc_dsi_write_frame(struct afp_server *server, int fd,
             pthread_mutex_unlock(&server->ring.lock);
         }
 
-        while (msg.msg_iovlen > 0
-                && (size_t) ret >= msg.msg_iov->iov_len) {
-            ret -= (ssize_t) msg.msg_iov->iov_len;
-            msg.msg_iov++;
-            msg.msg_iovlen--;
-        }
-
-        if (msg.msg_iovlen > 0) {
-            msg.msg_iov->iov_base = (char *) msg.msg_iov->iov_base + ret;
-            msg.msg_iov->iov_len -= (size_t) ret;
-        }
+        afpc_msg_advance(&msg, (size_t) ret);
     }
 
     if (held) {
