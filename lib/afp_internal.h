@@ -365,6 +365,14 @@ struct afpc_server_version {
 
 extern struct afp_versions afp_versions[];
 
+/* The cache line hot data starts on: Apple's arm64 cores have 128 bytes */
+#if defined(__aarch64__) || defined(__arm64__)
+#define AFP_LINE 128
+#else
+#define AFP_LINE 64
+#endif
+_Static_assert((AFP_LINE & (AFP_LINE - 1)) == 0, "AFP_LINE is a power of two");
+
 /* A connection never has more requests out than afpd's replay cache covers */
 #define DSI_RING_MAX 128U
 
@@ -445,9 +453,6 @@ struct dsi_port {
     uint64_t pops;          /*!< the posts taken off the list */
 };
 
-/* The line each block of the rings and the spare list starts on, and the
- * server's allocation's alignment */
-#define AFP_LINE 64
 /* The entries a ring of windows or of write-behind entries holds at most */
 #define AFP_RING_ENTRIES 128U
 /* The spare quanta a server keeps at most, readahead's bound */

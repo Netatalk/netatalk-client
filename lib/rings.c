@@ -42,6 +42,11 @@
 #define ASAN_UNPOISON_MEMORY_REGION(addr, size) ((void) (addr), (void) (size))
 #endif
 
+#if defined(__FreeBSD__) && (defined(__amd64__) || defined(__aarch64__))
+#include <sys/param.h>
+_Static_assert(AFP_LINE == CACHE_LINE_SIZE, "AFP_LINE is FreeBSD's line");
+#endif
+
 /*!
  * @brief Make a server's rings, spare list and post
  *
