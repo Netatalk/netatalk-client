@@ -220,6 +220,16 @@ loads on the runner. The workflow also raises the runner's receive backlog
 (`net.core.netdev_max_backlog`), where the packets queue past netem, from
 1,000 to 100,000 packets.
 
+One netem queue serves both directions, and each end's CPU releases the
+packets that are due, either end's, and receives those it releases. A burst
+the two CPUs release together reaches TCP out of order; a wire delivers in
+the order sent. `AFP_LINK_CPU` names one CPU, 0 to 31, to receive every
+packet of the delayed link (receive packet steering on `lo`). The workflow
+pins the servers to CPU 1 and the client to CPU 2 and names CPU 1: an
+end's own CPU adds no hop between CPUs to most packets, a third one adds a
+hop to every packet. The job's log ends with the count of segments TCP
+received out of order (`TcpExtTCPOFOQueue`).
+
 ## Repository settings the dashboard needs
 
 - A `gh-pages` branch and GitHub Pages serving it from `/`; the charts are
