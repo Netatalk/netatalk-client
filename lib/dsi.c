@@ -2708,8 +2708,8 @@ static int afpc_dsi_recv_frame(struct afp_server *server, int fd,
         server->data_read += ret;
         *took_reply = header->flags == DSI_REPLY;
 
-        if ((server->data_read == sizeof(struct dsi_header)) &&
-                (ntohl(header->length) == 0)) {
+        /* Its payload mostly came with it, and that read never waits. */
+        if (server->data_read == sizeof(struct dsi_header)) {
             goto gotenough;
         }
 
@@ -2848,7 +2848,7 @@ gotenough:
 
         server->stream_read = 0;
 
-        /* The header's pass reads no byte past the header. */
+        /* The header's read takes no byte past the header. */
         if (server->data_read != sizeof(struct dsi_header)) {
             status = -1;
             goto release;

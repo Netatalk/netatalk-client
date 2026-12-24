@@ -815,6 +815,223 @@ static int record_reply(struct afp_server *server, char *buffer,
 }
 
 /*!
+ * @brief A reply's header and payload, waiting together, take one pass
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_reply_and_its_payload_take_one_pass(void)
+{
+    struct session s;
+    struct dsi_call pending;
+    unsigned short id = 0;
+    int replies = 0;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (ask(&s, &pending, afpGetVolParms, &replies, record_reply, &id) != 0) {
+        ret = 2;
+    } else if (send_frame(s.peer, DSI_REPLY, DSI_DSICommand, id, "abcdefgh", 8)
+               != 0) {
+        ret = 3;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 4;
+    } else if (replies != 1 || afpc_dsi_call_done(s.server, &pending) != 1
+               || s.server->data_read != 0) {
+        ret = 5;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A read reply's header and payload, waiting together, take one pass
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_read_reply_takes_one_pass(void)
+{
+    static char payload[4096];
+    static char got[sizeof(payload)];
+    struct session s;
+    struct dsi_call pending;
+    struct afp_rx_buffer rx;
+    unsigned short id = 0;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    for (size_t i = 0; i < sizeof(payload); i++) {
+        payload[i] = (char)(i * 3 + 7);
+    }
+
+    memset(&rx, 0, sizeof(rx));
+    rx.data = got;
+    rx.maxsize = sizeof(got);
+
+    if (ask(&s, &pending, afpReadExt, &rx, NULL, &id) != 0) {
+        ret = 2;
+    } else if (send_frame(s.peer, DSI_REPLY, DSI_DSICommand, id, payload,
+                          sizeof(payload)) != 0) {
+        ret = 3;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 4;
+    } else if (afpc_dsi_call_done(s.server, &pending) != 1
+               || rx.size != sizeof(payload)
+               || memcmp(got, payload, sizeof(payload)) != 0) {
+        ret = 5;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief An attention's header and flags, waiting together, take one pass
+ *
+ * A volume's change asks no message and starts no shutdown.
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_attention_takes_one_pass(void)
+{
+    uint16_t flags = htons(AFPATTN_VOLCHANGED);
+    struct session s;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_frame(s.peer, DSI_REQUEST, DSI_DSIAttention, 1, &flags,
+                   sizeof(flags)) != 0) {
+        ret = 2;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 3;
+    } else if (s.server->data_read != 0 || s.server->discard_remaining != 0
+               || recv(s.server->fd, &flags, 1, MSG_PEEK | MSG_DONTWAIT)
+               != -1) {
+        ret = 4;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A tickle, which has no payload, takes one pass
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_tickle_takes_one_pass(void)
+{
+    struct dsi_header head;
+    struct session s;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (send_frame(s.peer, DSI_REQUEST, DSI_DSITickle, 1, NULL, 0) != 0) {
+        ret = 2;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 3;
+    } else if (s.server->data_read != 0) {
+        ret = 4;
+    } else if (recv(s.peer, &head, sizeof(head), MSG_DONTWAIT)
+               != (ssize_t) sizeof(head) || head.command != DSI_DSITickle) {
+        ret = 5;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A dropped frame's header pass takes no byte of its payload, and the
+ *        next pass discards it
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_dropped_frames_payload_goes_on_the_next_pass(void)
+{
+    char payload[100];
+    struct session s;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    memset(payload, 'd', sizeof(payload));
+    forget_log();
+
+    /* A reply no request waits for */
+    if (send_frame(s.peer, DSI_REPLY, DSI_DSICommand, 5, payload,
+                   sizeof(payload)) != 0) {
+        ret = 2;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 3;
+    } else if (s.server->data_read != 0
+               || s.server->discard_remaining != sizeof(payload)) {
+        ret = 4;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 5;
+    } else if (s.server->discard_remaining != 0
+               || s.server->data_read != 0 || warning_lines() != 0) {
+        ret = 6;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
+ * @brief A header whose payload is not there yet ends its pass with no
+ *        wait, and the payload's arrival completes the reply
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_payload_not_there_yet_ends_the_pass(void)
+{
+    struct session s;
+    struct dsi_call pending;
+    unsigned short id = 0;
+    int replies = 0;
+    int ret = 0;
+
+    if (session_open(&s, 4096) != 0) {
+        return 1;
+    }
+
+    if (ask(&s, &pending, afpGetVolParms, &replies, record_reply, &id) != 0) {
+        ret = 2;
+    } else if (send_header(s.peer, DSI_REPLY, DSI_DSICommand, id, 8) != 0) {
+        ret = 3;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 4;
+    } else if (replies != 0
+               || s.server->data_read != (int) sizeof(struct dsi_header)) {
+        ret = 5;
+    } else if (write(s.peer, "abcdefgh", 8) != 8) {
+        ret = 6;
+    } else if (afpc_dsi_recv(s.server) != 0) {
+        ret = 7;
+    } else if (replies != 1 || afpc_dsi_call_done(s.server, &pending) != 1) {
+        ret = 8;
+    }
+
+    session_close(&s);
+    return ret;
+}
+
+/*!
  * @brief An orphan reply larger than the buffer is drained, with no warning
  *
  * The frame after it is served.
@@ -5787,9 +6004,8 @@ static int utest_mark_stays_within_half_the_buffer(void)
         return 3;
     }
 
-    /* The header and some of the payload wait before the first pass. */
     if (!bytes_wait(s.server->fd, 1016) || afpc_dsi_recv(s.server) != 0
-            || afpc_dsi_recv(s.server) != 0 || rx.size == 0) {
+            || rx.size == 0) {
         ret = 4;
     } else if (socket_option(s.server->fd, SO_RCVBUF) != size) {
         /* macOS still sizes a buffer it was given, while bytes arrive. */
@@ -5989,8 +6205,7 @@ static int utest_pass_of_two_batches_holds_nothing_back(void)
 
     /* The header and two batches wait before the first pass. */
     if (bytes_wait(s.server->fd, (size_t) two_batches + 16)) {
-        /* The header's pass, then the pass that takes what waits. */
-        if (afpc_dsi_recv(s.server) != 0 || afpc_dsi_recv(s.server) != 0) {
+        if (afpc_dsi_recv(s.server) != 0) {
             ret = 3;
         } else if (rx.size < (unsigned int) two_batches) {
             ret = 4;
@@ -9098,6 +9313,22 @@ int main(int argc, char **argv)
              "the loop's wake-up keeps its handler through a delivery");
     TEST_int(utest_tickle_with_pending_id_is_a_request(), 0,
              "a tickle carrying a pending request's id is not its reply");
+    TEST_int(utest_a_reply_and_its_payload_take_one_pass(), 0,
+             "a reply's header and payload, waiting together, take one pass");
+    TEST_int(utest_a_read_reply_takes_one_pass(), 0,
+             "a read reply's header and payload, waiting together, take one "
+             "pass");
+    TEST_int(utest_an_attention_takes_one_pass(), 0,
+             "an attention's header and flags, waiting together, take one "
+             "pass");
+    TEST_int(utest_a_tickle_takes_one_pass(), 0,
+             "a tickle takes one pass");
+    TEST_int(utest_a_dropped_frames_payload_goes_on_the_next_pass(), 0,
+             "a dropped frame's header pass takes no payload byte, and the "
+             "next pass discards the payload");
+    TEST_int(utest_a_payload_not_there_yet_ends_the_pass(), 0,
+             "a header whose payload is not there yet ends its pass with no "
+             "wait, and the payload completes the reply");
     TEST_int(utest_request_flag_command_is_dropped(), 0,
              "a command frame with request flags is read and dropped, with "
              "no warning");
