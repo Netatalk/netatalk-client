@@ -211,6 +211,23 @@ test(
     verbose: true,
 )
 
+daemon_client_test = executable(
+    'test_daemon_client',
+    sources: ['test_daemon_client.c', '../../daemon/daemon_client.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'afpsld answers',
+    daemon_client_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
 discovery_test = executable(
     'test_discovery',
     sources: discovery_core_sources
