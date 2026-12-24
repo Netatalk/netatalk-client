@@ -1205,6 +1205,55 @@ static void put_fork(struct afp_server *server, struct afp_file_info *fp)
 }
 
 /*!
+ * @brief Every write record of a full ring's entries starts a line
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_every_write_starts_a_line(void)
+{
+    struct afp_file_info *forks[AFP_RING_ENTRIES] = { 0 };
+    struct afp_volume volume;
+    int ret = 0;
+
+    if (bare_volume(&volume, 3) != 0) {
+        return 1;
+    }
+
+    for (unsigned int n = 0; ret == 0 && n < AFP_RING_ENTRIES; n++) {
+        const struct afp_behind *e = NULL;
+        char name[16];
+        snprintf(name, sizeof(name), "f%u", n);
+        forks[n] = named_fork(2, name, 10 + n);
+
+        if (forks[n]) {
+            e = fork_behind_take(&volume, forks[n]);
+        }
+
+        if (!e) {
+            ret = 2;
+        }
+
+        for (unsigned int i = 0; ret == 0 && i < 3; i++) {
+            if ((uintptr_t) &e->writes[i] % AFP_LINE != 0) {
+                ret = 3;
+            }
+        }
+    }
+
+    for (unsigned int n = 0; n < AFP_RING_ENTRIES; n++) {
+        if (forks[n]) {
+            put_fork(volume.server, forks[n]);
+        }
+    }
+
+    if (ret == 0) {
+        bare_volume_free(&volume);
+    }
+
+    return ret;
+}
+
+/*!
  * @brief A failed make gives the fork no entry, and its next take makes one
  *
  * @returns 0, or the number of the step that failed
@@ -10730,6 +10779,8 @@ int main(int argc, char **argv)
     TEST_int(utest_a_refused_suspend_queues_no_post(), 0,
              "a suspend whose FPZzzzz is refused, nothing written, queues no "
              "post at its clear");
+    TEST_int(utest_every_write_starts_a_line(), 0,
+             "every write record of a full ring's entries starts a line");
     TEST_int(utest_a_failed_make_gives_the_fork_no_entry(), 0,
              "a write-behind entry's failed make gives none, and the next "
              "take makes it");

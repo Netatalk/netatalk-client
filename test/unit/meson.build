@@ -831,9 +831,12 @@ test(
     verbose: true,
 )
 
+# Its own behind.c takes the trap flags. The library's calls reach it on ELF;
+# macOS binds them to the library's own.
 write_behind_test = executable(
     'test_write_behind',
     sources: files(
+        '../../lib/behind.c',
         'afp_fake_server.c',
         'ring_helpers.c',
         'test_write_behind.c',
@@ -841,7 +844,7 @@ write_behind_test = executable(
     include_directories: incdir,
     link_with: libafpclient,
     dependencies: [root_dependencies, pthread_dep],
-    c_args: cflags,
+    c_args: traps ? cflags + trap_args : cflags,
 )
 
 test(

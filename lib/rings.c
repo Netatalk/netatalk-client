@@ -26,6 +26,7 @@
 #include "afp_internal.h"
 #include "forklist.h"
 #include "rings.h"
+#include "utils.h"
 
 #if defined(__SANITIZE_ADDRESS__)
 #define RINGS_POISON 1
@@ -195,13 +196,15 @@ static struct afp_window *make_window(struct afp_server *server,
                                       unsigned int number)
 {
     unsigned int places = server->spares.readahead;
+    size_t size = sizeof(struct afp_window)
+                  + places * sizeof(struct afp_place);
     struct afp_window *w;
 
     if (afpc_point(AFPC_POINT_ENTRY_MAKE, &server->ahead_ring) != 0) {
         return NULL;
     }
 
-    w = calloc(1, sizeof(*w) + places * sizeof(w->places[0]));
+    w = afpc_line_calloc(size);
 
     if (!w) {
         return NULL;
@@ -241,13 +244,15 @@ static struct afp_behind *make_behind(struct afp_server *server,
                                       unsigned int number)
 {
     unsigned int writes = server->spares.writebehind;
+    size_t size = sizeof(struct afp_behind)
+                  + writes * sizeof(struct afp_write);
     struct afp_behind *e;
 
     if (afpc_point(AFPC_POINT_ENTRY_MAKE, &server->behind_ring) != 0) {
         return NULL;
     }
 
-    e = calloc(1, sizeof(*e) + writes * sizeof(e->writes[0]));
+    e = afpc_line_calloc(size);
 
     if (e) {
         e->number = number;

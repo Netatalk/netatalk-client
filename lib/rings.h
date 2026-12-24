@@ -26,12 +26,13 @@
 #define AFP_PLACE_CLAIMED 1
 #define AFP_PLACE_ASKED 2
 
-/*! @brief A window's place: one quantum's ask and its reply */
+/*! @brief A window's place: one quantum's ask and its reply, on lines of
+ *         their own, and the readers' fields on the next */
 struct afp_place {
     struct afp_call call;
     struct afp_rx_buffer rx;    /*!< its take hook set at the window's make */
     /* The read-ahead policy's, under the window's lock */
-    unsigned char state;        /*!< AFP_PLACE_* */
+    alignas(AFP_LINE) unsigned char state;      /*!< AFP_PLACE_* */
     unsigned char read;         /*!< a reader has met its reply */
     unsigned int readers;       /*!< the readers' references */
     uint64_t at;                /*!< its first byte's offset */
@@ -98,9 +99,9 @@ static inline int rings_window_open(const struct afp_window *w)
     return __atomic_load_n(&w->gate, __ATOMIC_ACQUIRE) == DSI_GATE_OPEN;
 }
 
-/*! @brief A fork's write behind and its reply */
+/*! @brief A fork's write behind and its reply, on lines of their own */
 struct afp_write {
-    struct afp_call call;
+    alignas(AFP_LINE) struct afp_call call;
     uint64_t at;                /*!< its first byte's offset */
     uint64_t len;
     uint64_t reply;             /*!< the fork offset its reply carries */
@@ -124,6 +125,11 @@ struct afp_behind {
     uint64_t sent;              /*!< the writes sent, which order them */
     struct afp_write writes[];  /*!< the mount's writebehind */
 };
+
+_Static_assert(alignof(struct afp_place) == AFP_LINE, "a place starts a line");
+_Static_assert(offsetof(struct afp_place, state) % AFP_LINE == 0,
+               "a place's policy fields start a line");
+_Static_assert(alignof(struct afp_write) == AFP_LINE, "a write starts a line");
 
 /*! @brief A drain's file: by node ID, else by its directory and name's hash */
 struct afp_behind_file {
