@@ -113,6 +113,26 @@ if ($build eq 'fuse') {
                 "$directory/mountpoint", '--locking'
     );
     afpc_expect(
+                'mount_keepcache_value', 2, 'Unknown keepcache value 2',
+                $afpc, 'fs', 'mount', '--keepcache', '2',
+                'localhost:volume', "$directory/mountpoint"
+    );
+    afpc_expect(
+                'mount_keepcache_missing', 2, 'requires an argument',
+                $afpc, 'fs', 'mount', 'localhost:volume',
+                "$directory/mountpoint", '--keepcache'
+    );
+    afpc_expect(
+                'mount_afpfs_keepcache_value', 2, 'Unknown keepcache value yes',
+                $url, '-o', 'keepcache=yes', 'afp://localhost/volume',
+                "$directory/mountpoint"
+    );
+    afpc_expect(
+                'mount_afpfs_keepcache_missing', 2, 'keepcache option needs 1 or 0',
+                $url, '-o', 'keepcache', 'afp://localhost/volume',
+                "$directory/mountpoint"
+    );
+    afpc_expect(
                 'mount_long_volume', 2, 'Incorrect server:volume specification',
                 $afpc, 'fs', 'mount', 'localhost:' . ('v' x 300),
                 "$directory/mountpoint"

@@ -48,7 +48,11 @@ reconnect_dependencies = [root_dependencies, pthread_dep]
 
 # FUSE's destroy callback, where the build has FUSE, is the program's too.
 if with_fuse
-    reconnect_sources += files('../../fuse/fuse_error.c', '../../fuse/fuse_fs.c')
+    reconnect_sources += files(
+        '../../fuse/fuse_error.c',
+        '../../fuse/fuse_fs.c',
+        '../../fuse/fuse_kept.c',
+    )
     reconnect_dependencies += fuse_dep
 endif
 
@@ -488,6 +492,23 @@ test(
     verbose: true,
 )
 
+fuse_kept_test = executable(
+    'test_fuse_kept',
+    sources: ['test_fuse_kept.c', '../../fuse/fuse_kept.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'pages kept across opens',
+    fuse_kept_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
 fuse_ipc_test = executable(
     'test_fuse_ipc',
     sources: ['test_fuse_ipc.c', '../../fuse/fuse_ipc.c'],
@@ -532,6 +553,7 @@ if with_fuse
         sources: files(
             '../../fuse/fuse_error.c',
             '../../fuse/fuse_fs.c',
+            '../../fuse/fuse_kept.c',
             'afp_fake_server.c',
             'test_fuse_read.c',
         ),
@@ -554,6 +576,7 @@ if with_fuse
         sources: files(
             '../../fuse/fuse_error.c',
             '../../fuse/fuse_fs.c',
+            '../../fuse/fuse_kept.c',
             'afp_fake_server.c',
             'test_fuse_session.c',
         ),

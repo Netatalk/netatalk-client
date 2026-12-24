@@ -180,6 +180,17 @@ struct afp_file_info {
     uint64_t run;           /*!< the bytes read in a row up to run_next */
     struct afp_stamp stamp;
     unsigned char stamped;  /*!< whether stamp holds */
+
+    /*! The open's reply's stamp, which no window replaces, set with stamp */
+    struct afp_stamp open_stamp;
+    /*! The server's clock had passed open_stamp's second at the open's ask */
+    unsigned char open_settled;
+    /*! fuse's mark of the open in its record of pages kept across opens */
+    struct afp_kept_mark {
+        unsigned int gen;       /*!< its slot's generation at the open */
+        unsigned char alone;    /*!< its slot held its inode, no fork counted */
+        unsigned char counted;  /*!< it counts in its slot */
+    } kept;
     /*! The references held; the last put frees the record */
     unsigned int refs;
     /*! Its write-behind entry, written under its send turn and the ring's
@@ -274,6 +285,7 @@ struct dir_cache {
 #define VOLUME_EXTRA_FLAGS_READONLY 0x40
 #define VOLUME_EXTRA_FLAGS_FLUSH_ON_CLOSE 0x80
 #define VOLUME_EXTRA_FLAGS_DENY_WRITE 0x100
+#define VOLUME_EXTRA_FLAGS_KEEPCACHE 0x200
 
 #define AFP_VOLUME_UNMOUNTED 0
 #define AFP_VOLUME_MOUNTED 1
@@ -562,6 +574,11 @@ struct afp_server {
 
     /* This is the time we connected */
     time_t connect_time;
+    /*! FPGetSrvrParms' Unix second in the high half, its arrival's monotonic
+     * time in sixteenths, rounded up, in the low; 0 for none */
+    uint64_t time_sample;
+    /*! The monotonic clock in nanoseconds, which a test may replace */
+    uint64_t (*monotonic)(void);
 
     /* AFP 2.x timestamps use the server's local clock.  This is the
      * server-minus-client offset calculated from FPGetSrvrParms. */
@@ -1398,6 +1415,11 @@ char *afp_get_command_name(unsigned char code);
 /* AFP dates are signed, network-order, seconds from 2000-01-01. */
 time_t afp_date_to_unix(const struct afp_server *server, uint32_t date);
 uint32_t afp_date_from_unix(const struct afp_server *server, time_t date);
+
+/* A server's time counts sixteenths of a second */
+#define AFP_SIXTEENTHS 16
+#define AFP_SIXTEENTH_NS ((uint64_t) AFP_NS_PER_SEC / AFP_SIXTEENTHS)
+int64_t afp_server_time_passed(const struct afp_server *s, uint64_t sample);
 
 /* The listing's records and pool (listing.c) */
 int afp_listing_reserve(struct afp_listing *l, uint32_t entries,

@@ -63,6 +63,7 @@
 #include "fuse_error.h"
 #include "fuse_fs.h"
 #include "fuse_ino.h"
+#include "fuse_kept.h"
 
 /* Define xattr constants if not provided by system headers */
 #ifndef XATTR_CREATE
@@ -119,6 +120,8 @@ struct afp_fuse_mount {
     alignas(AFP_LINE) pthread_mutex_t count_lock;
     pthread_cond_t count_zero;
     unsigned int count;
+    /*! the kernel's pages of each file kept across opens */
+    struct afp_kept kept;
 };
 
 /* max_threads=, which fuse_parse_cmdline() takes at version 35 and drops */
@@ -944,6 +947,14 @@ static void set_attributes(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
     log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** setattr %llu to_set=0x%x",
                    (unsigned long long) ino, to_set);
     count_rise(m);
+
+    /* An access time alone, which FreeBSD sets at a read's close, sends the
+     * server nothing. */
+    if ((volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)
+            && (to_set & ~(FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW))) {
+        afp_kept_change(&m->kept, ino);
+    }
+
 #ifdef __APPLE__
 
     /* A pseudo-file has no Finder flags of its own. */
@@ -1336,6 +1347,12 @@ static void fs_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 
     fi->fh = (uint64_t)(uintptr_t) fp;
     flush_at_close(fi, fp);
+
+    if (!fp->resource
+            && (m->volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)) {
+        fi->keep_cache = afp_kept_open(&m->kept, ino, fp);
+    }
+
 #ifndef __FreeBSD__
 
     if (fp->stale) {
@@ -1350,6 +1367,7 @@ static void fs_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
                    fp->writable, fp->resource);
 
     if (fuse_reply_open(req, fi) != 0) {
+        afp_kept_failed(&m->kept, ino, fp);
         ml_close(m->volume, fp);
         fork_record_put(fp);
     }
@@ -1407,7 +1425,12 @@ static void fs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     fi->fh = (uint64_t)(uintptr_t) fp;
     flush_at_close(fi, fp);
 
+    if (volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE) {
+        (void) afp_kept_open(&m->kept, e.ino, fp);
+    }
+
     if (send_create(req, &e, fi) != 0) {
+        afp_kept_failed(&m->kept, e.ino, fp);
         ml_close(volume, fp);
         fork_record_put(fp);
     }
@@ -1654,7 +1677,18 @@ static void fs_release(fuse_req_t req, fuse_ino_t ino,
                    fp ? __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED) : -1);
 
     if (fp) {
+        /* A reader records before its close leaves, for an open sent at once;
+         * a writer forgets the record once its close sent what it held. */
+        if (!fp->writable) {
+            afp_kept_release(&m->kept, ino, fp);
+        }
+
         ml_close(m->volume, fp);
+
+        if (fp->writable) {
+            afp_kept_release(&m->kept, ino, fp);
+        }
+
         fork_record_put(fp);
     }
 
@@ -2723,6 +2757,7 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
     m->attr_timeout = 1.0;
     pthread_mutex_init(&m->count_lock, NULL);
     pthread_cond_init(&m->count_zero, NULL);
+    afp_kept_init(&m->kept);
     /* FinderInfo and ResourceFork use the xattr members on macOS even
      * when the AFP volume does not support generic extended attributes. */
 #ifndef __APPLE__
@@ -2827,6 +2862,7 @@ out:
     fuse_opt_free_args(&args);
     pthread_cond_destroy(&m->count_zero);
     pthread_mutex_destroy(&m->count_lock);
+    afp_kept_destroy(&m->kept);
     free(m);
     return ret;
 }

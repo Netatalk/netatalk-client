@@ -759,6 +759,9 @@ static void usage(void)
         "         -F, --flush-on-close       : flush a written file at its last close\n"
         "             --locking <yes|no>     : refuse a second open for\n"
         "                                      writing (default no)\n"
+        "             --keepcache <1|0>      : keep a file's pages across\n"
+        "                                      opens while it is unchanged\n"
+        "                                      (default 1)\n"
         "             --readahead <count>    : requests a file's reads keep\n"
         "                                      on their way, 0 (off) to 64\n"
         "                                      (default 32)\n"
@@ -1055,20 +1058,24 @@ static int do_unmount(int argc, char **argv)
 }
 
 /*!
- * @brief Read the value of the locking option
+ * @brief Read the value of a mount option that takes one of two words
  *
- * @param[in]  value    yes or no
- * @param[out] enabled  1 for yes, 0 for no
+ * @param[in]  what   the value's name in the message, as "locking mode"
+ * @param[in]  value  the value
+ * @param[in]  yes    the word for on
+ * @param[in]  no     the word for off
+ * @param[out] on     1 for yes, 0 for no
  * @returns 0, or -1 after saying so for any other value
  */
-static int parse_locking(const char *value, int *enabled)
+static int parse_switch(const char *what, const char *value, const char *yes,
+                        const char *no, int *on)
 {
-    if (strcmp(value, "yes") == 0) {
-        *enabled = 1;
-    } else if (strcmp(value, "no") == 0) {
-        *enabled = 0;
+    if (strcmp(value, yes) == 0) {
+        *on = 1;
+    } else if (strcmp(value, no) == 0) {
+        *on = 0;
     } else {
-        printf("Unknown locking mode %s, use yes or no\n", value);
+        printf("Unknown %s %s, use %s or %s\n", what, value, yes, no);
         return -1;
     }
 
@@ -1151,14 +1158,15 @@ static int do_mount(int argc, char **argv)
     int port_override = 0;
     int flush_on_close = 0;
     int locking = 0;
+    int keepcache = 1;
     int spec_end = 0;
     unsigned int counts = 0;
     unsigned int uam_mask = default_uams_mask();
     const char *service_name = NULL;
     const char *volume_name = NULL;
     enum {
-        OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND, OPT_READAHEAD,
-        OPT_WRITEBEHIND, OPT_PREFETCH
+        OPT_VOLUME = 256, OPT_LOCKING, OPT_KEEPCACHE, OPT_FOREGROUND,
+        OPT_READAHEAD, OPT_WRITEBEHIND, OPT_PREFETCH
     };
     struct option long_options[] = {
         {"afpversion", 1, 0, 'f'},
@@ -1172,6 +1180,7 @@ static int do_mount(int argc, char **argv)
         {"service", 1, 0, 's'},
         {"volume", 1, 0, OPT_VOLUME},
         {"locking", 1, 0, OPT_LOCKING},
+        {"keepcache", 1, 0, OPT_KEEPCACHE},
         {"readahead", 1, 0, OPT_READAHEAD},
         {"writebehind", 1, 0, OPT_WRITEBEHIND},
         {"prefetch", 1, 0, OPT_PREFETCH},
@@ -1206,7 +1215,16 @@ static int do_mount(int argc, char **argv)
             break;
 
         case OPT_LOCKING:
-            if (parse_locking(optarg, &locking) < 0) {
+            if (parse_switch("locking mode", optarg, "yes", "no",
+                             &locking) < 0) {
+                return -1;
+            }
+
+            break;
+
+        case OPT_KEEPCACHE:
+            if (parse_switch("keepcache value", optarg, "1", "0",
+                             &keepcache) < 0) {
                 return -1;
             }
 
@@ -1228,10 +1246,10 @@ static int do_mount(int argc, char **argv)
 
         case '?':
 
-            /* A --locking without its value would mount without the mode,
-             * and an option without its count with the default. */
-            if (optopt == OPT_LOCKING || (optopt >= OPT_READAHEAD
-                                          && optopt <= OPT_PREFETCH)) {
+            /* A --locking or --keepcache without its value, or a count option
+             * without its count, would mount with the default. */
+            if (optopt == OPT_LOCKING || optopt == OPT_KEEPCACHE
+                    || (optopt >= OPT_READAHEAD && optopt <= OPT_PREFETCH)) {
                 return -1;
             }
 
@@ -1399,6 +1417,10 @@ static int do_mount(int argc, char **argv)
         request.volume_options |= VOLUME_EXTRA_FLAGS_DENY_WRITE;
     }
 
+    if (keepcache) {
+        request.volume_options |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
+    }
+
     if (!list_volumes_only
             && resolve_mountpoint(argv[optnum], request.mountpoint, 255) < 0) {
         printf("Failed to resolve mount point\n");
@@ -1528,6 +1550,7 @@ static int handle_mount_afpfs(int argc, char *argv[])
     int readonly = 0;
     int flush_on_close = 0;
     int locking = 0;
+    int keepcache = 1;
     unsigned int counts = 0;
     int counted;
     int ret = -1;
@@ -1619,7 +1642,16 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 printf("The locking option needs yes or no\n");
                 goto cleanup;
             } else if (strncmp(command, "locking=", 8) == 0) {
-                if (parse_locking(command + 8, &locking) < 0) {
+                if (parse_switch("locking mode", command + 8, "yes", "no",
+                                 &locking) < 0) {
+                    goto cleanup;
+                }
+            } else if (strcmp(command, "keepcache") == 0) {
+                printf("The keepcache option needs 1 or 0\n");
+                goto cleanup;
+            } else if (strncmp(command, "keepcache=", 10) == 0) {
+                if (parse_switch("keepcache value", command + 10, "1", "0",
+                                 &keepcache) < 0) {
                     goto cleanup;
                 }
             } else if ((counted = take_count_option(command, &counts)) != 0) {
@@ -1677,6 +1709,10 @@ static int handle_mount_afpfs(int argc, char *argv[])
 
     if (locking) {
         req->volume_options |= VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    }
+
+    if (keepcache) {
+        req->volume_options |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
     }
 
     req->uam_mask = uam_mask;

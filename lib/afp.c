@@ -1236,6 +1236,19 @@ int afp_server_logout(struct afp_server *s)
 }
 
 /*!
+ * @brief The monotonic clock, which no step of the wall clock moves
+ *
+ * @returns nanoseconds since an arbitrary start
+ */
+static uint64_t monotonic_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t) now.tv_sec * (uint64_t) AFP_NS_PER_SEC
+           + (uint64_t) now.tv_nsec;
+}
+
+/*!
  * @brief Allocate a server for an address, neither listed nor connected
  *
  * @param[in] address  the server's address list, which the server then owns
@@ -1263,6 +1276,7 @@ struct afp_server *afp_server_init(struct addrinfo * address)
     }
 
     s->attention_quantum = AFP_DEFAULT_ATTENTION_QUANTUM;
+    s->monotonic = monotonic_ns;
     s->fd = -1;
     s->connect_state = SERVER_STATE_DISCONNECTED;
     s->address = address;
@@ -1868,6 +1882,8 @@ static enum held_end reconnect_held(struct afp_server *s, char *mesg,
     }
 
     afpc_point(AFPC_POINT_RECONNECT_ATTEMPT, s);
+    /* The server's clock may have moved since its sample. */
+    __atomic_store_n(&s->time_sample, 0, __ATOMIC_RELEASE);
     /* A notice from here on, on any connection this publishes, stays. */
     __atomic_compare_exchange_n(&s->shutdown_gate, &notified, 2, 0,
                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);

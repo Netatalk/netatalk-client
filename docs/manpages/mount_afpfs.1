@@ -87,6 +87,34 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Cm keepcache Ns = Ns Ar value
+Choose whether reading an unchanged file again takes it from the kernel's
+cache, with no read request to the server.
+The value may be
+.Cm 1
+or
+.Cm 0 .
+With
+.Cm 1 ,
+the kernel keeps a file's pages across opens while the server reports the
+same date and length.
+A write or a change of the file through the mount drops them.
+.Cm 1
+is the default, and
+.Cm 0
+turns this off.
+.Pp
+Only a Netatalk server over AFP 3 reports what this needs.
+The kernel keeps no file modified shortly before the read: within about two
+seconds, plus a second for each 1,000 seconds since the mount.
+After a reconnect the kernel keeps no pages until the next mount of the
+volume.
+The mount does not see a change on the server that keeps both the date and
+the length.
+A share stored on FAT32, a legacy file system, dates files in two-second
+steps.
+There, the mount can also miss a second save of the same length within two
+seconds.
 .It Cm readahead Ns = Ns Ar count
 How many requests a file's reads keep on their way to the server, from 0 to
 64 (default: 32).

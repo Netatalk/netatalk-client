@@ -594,6 +594,33 @@ static int open_answered(struct afp_volume *volume, struct afp_file_info *fp,
 }
 
 /*!
+ * @brief Mark an open's stamp settled where the server's clock had passed the
+ *        end of the stamp's second before the open was asked
+ *
+ * A resume between the ask and the reply clears the sample, and the time
+ * taken before it settles nothing.
+ *
+ * @param[in,out] fp      the record the open answered
+ * @param[in]     server  its server
+ * @param[in]     sample  the server's time_sample before the ask
+ * @param[in]     passed  afp_server_time_passed() of it, before the ask
+ * @param[in]     rc      the open's answer
+ * @returns rc
+ */
+static int settle_stamp(struct afp_file_info *fp,
+                        const struct afp_server *server, uint64_t sample,
+                        int64_t passed, int rc)
+{
+    int64_t second_end = ((int64_t) afp_sec_from_ns(fp->open_stamp.mod_ns) + 1)
+                         * AFP_SIXTEENTHS;
+    fp->open_settled = rc == kFPNoErr && fp->stamped && passed != INT64_MIN
+                       && __atomic_load_n(&server->time_sample,
+                                          __ATOMIC_ACQUIRE) == sample
+                       && passed >= second_end;
+    return rc;
+}
+
+/*!
  * @brief Open the fork a record names, and list the record
  *
  * A change's test under the write hold of open_lock sees the open: the read
@@ -615,6 +642,12 @@ int ll_open_fork(struct afp_volume *volume, struct afp_file_info *fp,
     unsigned int want = __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
     struct afp_call call;
     int rc;
+    /* The server's time before the ask, for settle_stamp() */
+    uint64_t sample = (bitmap & kFPModDateBit)
+                      && (volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)
+                      ? __atomic_load_n(&volume->server->time_sample,
+                                        __ATOMIC_ACQUIRE) : 0;
+    int64_t passed = afp_server_time_passed(volume->server, sample);
     afpc_point(AFPC_POINT_OPEN_LOCK, volume);
     pthread_rwlock_rdlock(&volume->open_lock);
 
@@ -623,7 +656,7 @@ int ll_open_fork(struct afp_volume *volume, struct afp_file_info *fp,
                            afp_openfork(volume, forktype, fp->did, aflags,
                                         bitmap, fp->basename, fp));
         pthread_rwlock_unlock(&volume->open_lock);
-        return rc;
+        return settle_stamp(fp, volume->server, sample, passed, rc);
     }
 
     list_opening_fork(volume, fp);
@@ -638,7 +671,8 @@ int ll_open_fork(struct afp_volume *volume, struct afp_file_info *fp,
         rc = afp_call_wait(&call);
     }
 
-    return open_answered(volume, fp, bitmap, want, rc);
+    return settle_stamp(fp, volume->server, sample, passed,
+                        open_answered(volume, fp, bitmap, want, rc));
 }
 
 /*!
@@ -799,7 +833,9 @@ int ll_open(struct afp_volume * volume,
      * stamp, and the node ID for the reply's check, server copies and rings. */
     if (!resource && afp_server_reports_fork_length(volume->server)) {
         bitmap = kFPExtDataForkLenBit
-                 | (volume->readahead > 0 ? kFPModDateBit : 0);
+                 | (volume->readahead > 0
+                    || (volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)
+                    ? kFPModDateBit : 0);
     }
 
     bitmap |= kFPNodeIDBit;

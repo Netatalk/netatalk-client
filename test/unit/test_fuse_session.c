@@ -62,6 +62,7 @@
 /* The kernel protocol's operations the cases send */
 #define OP_LOOKUP 1
 #define OP_GETATTR 3
+#define OP_SETATTR 4
 #define OP_READLINK 5
 #define OP_SYMLINK 6
 #define OP_MKNOD 8
@@ -190,6 +191,33 @@ struct wire_release {
     uint32_t release_flags;
     uint64_t lock_owner;
 };
+
+/* fuse_open_out's flag that keeps the file's pages, FOPEN_KEEP_CACHE */
+#define OPEN_KEEP_CACHE (1U << 1)
+
+/*! @brief FUSE_SETATTR's argument, fuse_setattr_in */
+struct wire_setattr {
+    uint32_t valid;
+    uint32_t padding;
+    uint64_t fh;
+    uint64_t size;
+    uint64_t lock_owner;
+    uint64_t atime;
+    uint64_t mtime;
+    uint64_t ctime;
+    uint32_t atimensec;
+    uint32_t mtimensec;
+    uint32_t ctimensec;
+    uint32_t mode;
+    uint32_t unused4;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t unused5;
+};
+
+/* fuse_setattr_in's valid bits FATTR_ATIME and FATTR_MTIME */
+#define SET_ATIME (1U << 4)
+#define SET_MTIME (1U << 5)
 
 /* Offsets in a READDIRPLUS entry, which starts with fuse_entry_out's node ID:
  * fuse_dirent's ino (d_ino), name length and name */
@@ -2057,6 +2085,443 @@ static int session_with_a_getattr_out(int single)
     return ret;
 }
 
+/*!
+ * @brief Open a file through the session
+ *
+ * @param[in,out] s      the session
+ * @param[in]     node   the file's inode
+ * @param[in]     flags  the open's flags
+ * @param[out]    fh     receives the handle
+ * @returns 1 where the answer keeps the file's pages, 0 where not, or -1
+ *          where the open fails
+ */
+static int opens_kept(struct session *s, uint64_t node, uint32_t flags,
+                      uint64_t *fh)
+{
+    const struct wire_open in = { flags, 0 };
+    unsigned char body[16];
+    uint32_t open_flags;
+
+    if (send_request(s, OP_OPEN, node, &in, sizeof(in)) != 0
+            || read_answer(s, s->unique, body, sizeof(body)) != 0) {
+        return -1;
+    }
+
+    /* fuse_open_out: the handle, then its flags */
+    memcpy(fh, body, sizeof(*fh));
+    memcpy(&open_flags, body + 8, sizeof(open_flags));
+    return (open_flags & OPEN_KEEP_CACHE) != 0;
+}
+
+/*!
+ * @brief Send a handle's release, its answer left to read
+ *
+ * @param[in,out] s     the session
+ * @param[in]     node  the file's inode
+ * @param[in]     fh    the handle
+ * @returns 0, or -1 for a send that failed
+ */
+static int send_release(struct session *s, uint64_t node, uint64_t fh)
+{
+    struct wire_release in;
+    memset(&in, 0, sizeof(in));
+    in.fh = fh;
+    return send_request(s, OP_RELEASE, node, &in, sizeof(in));
+}
+
+/*!
+ * @brief Release a handle and read the answer
+ *
+ * @param[in,out] s     the session
+ * @param[in]     node  the file's inode
+ * @param[in]     fh    the handle
+ * @returns 0, or -1 where the release fails
+ */
+static int release_handle(struct session *s, uint64_t node, uint64_t fh)
+{
+    unsigned char body[16];
+    return send_release(s, node, fh) != 0
+           || read_answer(s, s->unique, body, sizeof(body)) != 0 ? -1 : 0;
+}
+
+/*!
+ * @brief Create the file "new" in the root folder, open to read and write
+ *
+ * @param[in,out] s     the session
+ * @param[out]    node  the file's inode
+ * @param[out]    fh    the create's handle
+ * @returns 0, or -1 where the create fails
+ */
+static int create_new(struct session *s, uint64_t *node, uint64_t *fh)
+{
+    struct wire_create in;
+    unsigned char arg[sizeof(in) + sizeof("new")];
+    /* fuse_entry_out, its node ID first, then fuse_open_out */
+    unsigned char body[144];
+    memset(&in, 0, sizeof(in));
+    in.flags = O_RDWR | O_CREAT;
+    in.mode = 0100644;
+    memcpy(arg, &in, sizeof(in));
+    memcpy(arg + sizeof(in), "new", sizeof("new"));
+
+    if (send_request(s, OP_CREATE, ROOT_INODE, arg, sizeof(arg)) != 0
+            || read_answer(s, s->unique, body, sizeof(body)) != 0) {
+        return -1;
+    }
+
+    memcpy(node, body, sizeof(*node));
+    memcpy(fh, body + 128, sizeof(*fh));
+    return 0;
+}
+
+/*!
+ * @brief Start a session on a listening fake server whose time, taken at
+ *        the mount's login, is past its file's date
+ *
+ * @param[in,out] fake    the fake server, zeroed with the case's knobs set
+ * @param[out]    s       the session
+ * @param[in]     keep    1 for a mount that keeps pages, 0 for keepcache=0
+ * @returns the connected server, held for the case, or NULL
+ */
+static struct afp_server *kept_start(struct afp_fake_server *fake,
+                                     struct session *s, int keep)
+{
+    struct afp_server *server;
+    struct afp_volume *volume;
+    /* AFP dates: the file changed 2 s before the server's time */
+    fake->params_date = htonl(1000);
+    fake->server_time = htonl(1002);
+    fake->objects[0].data = 1;
+    fake->data_length = 4096;
+
+    if ((server = listening_start(fake, &volume)) == NULL) {
+        return NULL;
+    }
+
+    if (keep) {
+        volume->extra_flags |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
+    }
+
+    if (session_start(s, volume, 0) != 0) {
+        (void) afp_server_remove(server);
+        afp_server_release(server);
+        afp_fake_server_stop_listening(fake);
+        return NULL;
+    }
+
+    return server;
+}
+
+/*!
+ * @brief End a session that kept_start() started, and its server
+ *
+ * @param[in,out] fake    the fake server
+ * @param[in,out] server  the server, which the call releases
+ * @param[in,out] s       the session
+ * @returns as session_end()
+ */
+static int kept_end(struct afp_fake_server *fake, struct afp_server *server,
+                    struct session *s)
+{
+    int ret = session_end(s);
+    (void) afp_server_remove(server);
+    afp_server_release(server);
+    afp_fake_server_stop_listening(fake);
+    return ret;
+}
+
+/*!
+ * @brief A reader's release records before its close leaves: an open while
+ *        that close is out keeps the file's pages
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_open_beside_a_readers_close_keeps_the_pages(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct session s;
+    unsigned char body[16];
+    uint64_t first;
+    uint64_t second = 0;
+    uint64_t released = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    /* The mount's close is answered; the reader's waits aside. */
+    fake.hold = afpCloseFork;
+    fake.hold_skip = 1;
+    fake.hold_aside = 1;
+
+    if ((server = kept_start(&fake, &s, 1)) == NULL) {
+        return 1;
+    }
+
+    if (opens_kept(&s, FILE_NODE, O_RDONLY, &first) != 0) {
+        ret = 2;
+    } else if (send_release(&s, FILE_NODE, first) != 0
+               || afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else {
+        released = s.unique;
+        ret = opens_kept(&s, FILE_NODE, O_RDONLY, &second) == 1 ? 0 : 4;
+    }
+
+    afp_fake_server_release(&fake);
+
+    if (ret == 0 && (read_answer(&s, released, body, sizeof(body)) != 0
+                     || release_handle(&s, FILE_NODE, second) != 0)) {
+        ret = 5;
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief With keepcache=0 an open and a create count in no slot, and an open
+ *        after a lone reader's release keeps no page
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_keepcache_off_opens_keep_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct session s;
+    uint64_t first;
+    uint64_t second = 0;
+    uint64_t node = 0;
+    uint64_t created = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if ((server = kept_start(&fake, &s, 0)) == NULL) {
+        return 1;
+    }
+
+    if (opens_kept(&s, FILE_NODE, O_RDONLY, &first) != 0) {
+        ret = 2;
+    } else {
+        /* The handle is the open's fork record */
+        const struct afp_file_info *fp =
+            (const struct afp_file_info *)(uintptr_t) first;
+
+        if (fp->kept.counted) {
+            ret = 3;
+        } else if (release_handle(&s, FILE_NODE, first) != 0) {
+            ret = 4;
+        } else if (opens_kept(&s, FILE_NODE, O_RDONLY, &second) != 0) {
+            ret = 5;
+        } else if (release_handle(&s, FILE_NODE, second) != 0) {
+            ret = 6;
+        } else if (create_new(&s, &node, &created) != 0) {
+            ret = 7;
+        } else {
+            fp = (const struct afp_file_info *)(uintptr_t) created;
+            ret = fp->kept.counted ? 8 : 0;
+
+            if (release_handle(&s, node, created) != 0 && ret == 0) {
+                ret = 9;
+            }
+        }
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 10;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A reader opened while a writer's close is out records nothing, as
+ *        the writer counts until its close has sent what it held
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_reader_beside_a_writers_close_records_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct session s;
+    unsigned char body[16];
+    uint64_t writer;
+    uint64_t reader = 0;
+    uint64_t released = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+    /* The mount's close is answered; the writer's waits aside. */
+    fake.hold = afpCloseFork;
+    fake.hold_skip = 1;
+    fake.hold_aside = 1;
+
+    if ((server = kept_start(&fake, &s, 1)) == NULL) {
+        return 1;
+    }
+
+    if (opens_kept(&s, FILE_NODE, O_RDWR, &writer) != 0) {
+        ret = 2;
+    } else if (send_release(&s, FILE_NODE, writer) != 0
+               || afp_fake_server_wait_held(&fake) != 0) {
+        ret = 3;
+    } else {
+        released = s.unique;
+
+        if (opens_kept(&s, FILE_NODE, O_RDONLY, &reader) != 0
+                || release_handle(&s, FILE_NODE, reader) != 0) {
+            ret = 4;
+        } else if (opens_kept(&s, FILE_NODE, O_RDONLY, &reader) != 0) {
+            ret = 5;
+        }
+    }
+
+    afp_fake_server_release(&fake);
+
+    if (ret == 0 && (read_answer(&s, released, body, sizeof(body)) != 0
+                     || release_handle(&s, FILE_NODE, reader) != 0)) {
+        ret = 6;
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 7;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A reader opened while a create's handle is open records nothing, as
+ *        the create's open counts
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_reader_beside_a_create_records_nothing(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct session s;
+    uint64_t node = 0;
+    uint64_t created = 0;
+    uint64_t reader = 0;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if ((server = kept_start(&fake, &s, 1)) == NULL) {
+        return 1;
+    }
+
+    if (create_new(&s, &node, &created) != 0) {
+        ret = 2;
+    } else if (opens_kept(&s, node, O_RDONLY, &reader) != 0
+               || release_handle(&s, node, reader) != 0) {
+        ret = 3;
+    } else if (opens_kept(&s, node, O_RDONLY, &reader) != 0
+               || release_handle(&s, node, reader) != 0) {
+        ret = 4;
+    } else if (release_handle(&s, node, created) != 0) {
+        ret = 5;
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A SETATTR of the date forgets the file's record: the next open keeps
+ *        no page, where the open before it kept them
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_a_date_set_forgets_the_kept_pages(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct wire_setattr set;
+    struct session s;
+    unsigned char body[128];
+    uint64_t fh;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if ((server = kept_start(&fake, &s, 1)) == NULL) {
+        return 1;
+    }
+
+    memset(&set, 0, sizeof(set));
+    set.valid = SET_MTIME;
+    set.mtime = 1700000000;
+
+    if (opens_kept(&s, FILE_NODE, O_RDONLY, &fh) != 0
+            || release_handle(&s, FILE_NODE, fh) != 0) {
+        ret = 2;
+    } else if (opens_kept(&s, FILE_NODE, O_RDONLY, &fh) != 1
+               || release_handle(&s, FILE_NODE, fh) != 0) {
+        ret = 3;
+    } else if (send_request(&s, OP_SETATTR, FILE_NODE, &set, sizeof(set)) != 0
+               || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+        ret = 4;
+    } else if (opens_kept(&s, FILE_NODE, O_RDONLY, &fh) != 0
+               || release_handle(&s, FILE_NODE, fh) != 0) {
+        ret = 5;
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief A SETATTR of the access time alone, as FreeBSD sends at a read's
+ *        close, keeps the record: the open after the release keeps the pages
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_access_time_set_keeps_the_pages(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct wire_setattr set;
+    struct session s;
+    unsigned char body[128];
+    uint64_t fh;
+    int ret = 0;
+    memset(&fake, 0, sizeof(fake));
+
+    if ((server = kept_start(&fake, &s, 1)) == NULL) {
+        return 1;
+    }
+
+    memset(&set, 0, sizeof(set));
+    set.valid = SET_ATIME;
+    set.atime = 1700000000;
+
+    if (opens_kept(&s, FILE_NODE, O_RDONLY, &fh) != 0) {
+        ret = 2;
+    } else if (send_request(&s, OP_SETATTR, FILE_NODE, &set, sizeof(set)) != 0
+               || read_answer(&s, s.unique, body, sizeof(body)) != 0) {
+        ret = 3;
+    } else if (release_handle(&s, FILE_NODE, fh) != 0) {
+        ret = 4;
+    } else if (opens_kept(&s, FILE_NODE, O_RDONLY, &fh) != 1
+               || release_handle(&s, FILE_NODE, fh) != 0) {
+        ret = 5;
+    }
+
+    if (kept_end(&fake, server, &s) != 0 && ret == 0) {
+        ret = 6;
+    }
+
+    return ret;
+}
+
 #endif
 
 /*!
@@ -2140,6 +2605,25 @@ int main(int argc, char **argv)
     TEST_int(utest_a_read_failing_after_bytes_answers_its_error(), 0,
              "a read as asked that fails after some bytes is answered with "
              "its error, not a short reply");
+    TEST_int(utest_an_open_beside_a_readers_close_keeps_the_pages(), 0,
+             "an open while a lone reader's close is out answers with "
+             "FOPEN_KEEP_CACHE, the reader's release recorded first");
+    TEST_int(utest_keepcache_off_opens_keep_nothing(), 0,
+             "with keepcache=0 an open and a create count in no slot, and an "
+             "open after a lone reader's release keeps no page");
+    TEST_int(utest_a_reader_beside_a_writers_close_records_nothing(), 0,
+             "a reader opened while a writer's close is out records nothing: "
+             "the open after its release keeps no page");
+    TEST_int(utest_a_reader_beside_a_create_records_nothing(), 0,
+             "a reader opened while a create's handle is open records "
+             "nothing: the open after its release keeps no page");
+    TEST_int(utest_a_date_set_forgets_the_kept_pages(), 0,
+             "a SETATTR of the date forgets the record: the open after it "
+             "keeps no page, where the open before it kept them");
+    TEST_int(utest_an_access_time_set_keeps_the_pages(), 0,
+             "a SETATTR of the access time alone, as FreeBSD sends at a "
+             "read's close, keeps the record: the open after the release "
+             "keeps the pages");
 #endif
     return test_tap_finish();
 }

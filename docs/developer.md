@@ -284,6 +284,18 @@ Other topics
 - metainformation
 - scheduling
 
+### Pages kept across opens
+
+A read-only data fork's open, not stale and settled, answers the kernel with `keep_cache` where its reply's date
+and length equal the stamp a release recorded for the inode (`fuse/fuse_kept.c`); any other open of the inode
+forgets the record. An open settles where the server's clock had passed its date's second before the open was
+asked. A read-only fork's release records its open's stamp where its open was not stale and settled, no fork
+was counted in the inode's slot at the open, and no writer's open or release, stale open or set moved the slot's
+generation since. A set of the access time alone, which FreeBSD sends at a read's close, moves nothing.
+The server's time is FPGetSrvrParms' at the login plus the monotonic time since, less 1 s per 1,000 s; a resume
+clears it, so nothing settles after it. A mount sets `VOLUME_EXTRA_FLAGS_KEEPCACHE` unless `keepcache=0`, and
+without it no open keeps.
+
 ## AFP Protocol Compliance
 
 ### AFP 3.3 (OS X 10.6)

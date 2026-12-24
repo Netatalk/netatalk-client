@@ -321,6 +321,7 @@ int afp_openfork_reply(struct afp_server *server,
                 fp->stamp.mod_ns = params.mod_ns;
                 fp->stamp.size = params.size;
                 fp->stamped = 1;
+                fp->open_stamp = fp->stamp;
             }
         }
     }

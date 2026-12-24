@@ -50,8 +50,12 @@ A FUSE mount that speaks AFP 3 reads ahead of a program that reads a file in
 order. It writes behind too: a write returns before the server answers it.
 The readahead, writebehind, and prefetch mount options of afpc(1) and
 mount_afpfs(1) set how far. A readahead or writebehind of 0 turns that one
-off. A SIGTERM or SIGINT, as a system shutdown sends, ends a mount's daemon
-without sending what its open files hold: unmount first.
+off. On a Netatalk server over AFP 3, the kernel keeps a file's pages across
+opens while the file is unchanged. Reading the file again then sends no read
+request. afpc(1) says when, and a keepcache of 0 turns this off. The mount does
+not see a change that keeps both the date and the length. A SIGTERM or SIGINT,
+as a system shutdown sends, ends a mount's daemon without sending what its open
+files hold: unmount first.
 
 ## C. UID and GID mapping
 
