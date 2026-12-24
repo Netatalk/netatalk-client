@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdalign.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <netdb.h>
@@ -430,11 +431,12 @@ struct dsi_ring {
     unsigned int half_closed;
     /*! the DSI_ENDING_* name of a session end's or suspend's setter, stored
      * with release under the state lock and loaded with acquire outside it */
-    unsigned char ending;
+    alignas(AFP_LINE) unsigned char ending;
     /*! the sleeping flag, 1 from a suspend's end until a resume takes it,
      * stored as the ending mark is */
     unsigned char suspended;
-    uint64_t place_waits;       /*!< the sends that waited for a place */
+    /*! the sends that waited for a place; the senders' and callers' line */
+    alignas(AFP_LINE) uint64_t place_waits;
     uint64_t place_wakes;       /*!< their returns from the wait */
     uint64_t call_wakes;        /*!< a call's waiters' returns from the wait */
     /*! CLOCK_MONOTONIC seconds of the last frame written, a tickle's too;
@@ -530,12 +532,12 @@ struct afp_server {
     int fd;
     int hold_frames;    /*!< afpc_dsi_may_hold() of fd, at its connect */
 
-    /* Some stats, for information only */
+    /* The loop's counters, then the senders' on a line of their own */
     struct {
         uint64_t runt_packets;
         uint64_t incoming_dsi;
         uint64_t rx_bytes;
-        uint64_t tx_bytes;
+        alignas(AFP_LINE) uint64_t tx_bytes;
         /* It counts AFP requests sent, by command code. */
         uint64_t commands[UINT8_MAX + 1];
     } stats;
@@ -610,7 +612,8 @@ struct afp_server {
     /* The last request ID taken: written under send_mutex and the ring's
      * state lock, read under either */
     unsigned short lastrequestid;
-    unsigned int connection_generation;  /* Incremented on each reconnect */
+    /* Incremented on each reconnect; the loop's, off the senders' line */
+    alignas(AFP_LINE) unsigned int connection_generation;
     /* Incremented when a reconnect starts a new AFP session */
     unsigned int session_generation;
     /* Forks whose close never left, to close in the session they are in */
@@ -645,7 +648,7 @@ struct afp_server {
 
     /* The wire lock: a sender holds it to take its turn and ID and to write
      * its frame, never while it waits for a place */
-    pthread_mutex_t send_mutex;
+    alignas(AFP_LINE) pthread_mutex_t send_mutex;
 
     /* Serialises the stateless daemon's commands on this server */
     pthread_mutex_t op_mutex;
@@ -669,6 +672,19 @@ struct afp_server {
     unsigned int attention_quantum;
 
 };
+
+/* An offset is a line, as afp_server_init() aligns the record to AFP_LINE */
+#define AFP_STARTS_LINE(member) \
+    _Static_assert(offsetof(struct afp_server, member) % AFP_LINE == 0, \
+                   #member " starts a line")
+AFP_STARTS_LINE(stats);
+AFP_STARTS_LINE(stats.tx_bytes);
+AFP_STARTS_LINE(send_mutex);
+AFP_STARTS_LINE(ring);
+AFP_STARTS_LINE(ring.ending);
+AFP_STARTS_LINE(ring.place_waits);
+AFP_STARTS_LINE(connection_generation);
+#undef AFP_STARTS_LINE
 
 static inline int afp_server_reconnect_is_in_progress(
     const struct afp_server *server)
