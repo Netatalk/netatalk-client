@@ -296,6 +296,18 @@ The server's time is FPGetSrvrParms' at the login plus the monotonic time since,
 clears it, so nothing settles after it. A mount sets `VOLUME_EXTRA_FLAGS_KEEPCACHE` unless `keepcache=0`, and
 without it no open keeps.
 
+### Writes past the page cache
+
+`set_handle_flags()` answers a write-only open or create with `direct_io`, so the kernel hands the caller's pages
+to afpfsd and copies none into its cache. On Linux an append is left out, as the kernel sends an asynchronous
+one's pieces together and they would land in any order; so are `O_SYNC` and `O_DSYNC`, which the kernel does not
+flush there. FreeBSD tells the client the access mode alone, and sends one piece at a time.
+`direct_writes_hold()` reads the running kernel's release, as the FUSE protocol's version does not tell: Linux
+drops the cached range after such a write(2) from 6.19, and FreeBSD before 14.5 and 15.1 can crash in one. An
+io_uring or aio write is dropped before its replies, so a reader beside one can see the old bytes until the
+kernel asks for the file's attributes again. FreeBSD sends each create as read-write, so only its opens of
+existing files write so. A write of 1 MiB whose buffer does not start on a page reaches afpfsd as two requests.
+
 ## AFP Protocol Compliance
 
 ### AFP 3.3 (OS X 10.6)

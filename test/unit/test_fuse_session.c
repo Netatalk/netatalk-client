@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -192,7 +193,9 @@ struct wire_release {
     uint64_t lock_owner;
 };
 
-/* fuse_open_out's flag that keeps the file's pages, FOPEN_KEEP_CACHE */
+/* fuse_open_out's flags: FOPEN_DIRECT_IO, whose reads and writes pass the
+ * page cache, and FOPEN_KEEP_CACHE, which keeps the file's pages */
+#define OPEN_DIRECT_IO (1U << 0)
 #define OPEN_KEEP_CACHE (1U << 1)
 
 /*! @brief FUSE_SETATTR's argument, fuse_setattr_in */
@@ -247,6 +250,43 @@ struct session {
 
 /* The read-ahead the test's FUSE_INIT offers, as the kernel's */
 static uint32_t init_offer = 128U * 1024U;
+
+/* The mount's -o option, or NULL */
+static char *mount_o;
+
+#if defined(__linux__) || defined(__FreeBSD__)
+/* The kernel the front end finds, which a case sets: Linux's release, and
+ * FreeBSD's number */
+static const char *kernel_release = "7.0.0";
+static int kernel_number = 1501000;
+#endif
+
+#ifdef __linux__
+/*!
+ * @brief The front end's uname(2)
+ *
+ * @param[out] name  receives kernel_release
+ * @returns 0
+ */
+int uname(struct utsname *name)
+{
+    memset(name, 0, sizeof(*name));
+    snprintf(name->release, sizeof(name->release), "%s", kernel_release);
+    return 0;
+}
+#endif
+
+#ifdef __FreeBSD__
+/*!
+ * @brief The front end's getosreldate(3)
+ *
+ * @returns kernel_number
+ */
+int getosreldate(void)
+{
+    return kernel_number;
+}
+#endif
 
 /* The cache's clock, which a case moves past a record's life */
 static time_t case_now = 1000;
@@ -329,10 +369,22 @@ static void *serve_session(void *arg)
     char a0[] = "afpfs";
     char a1[] = "-f";
     char a2[] = "-s";
-    char *argv[] = { a0, a1, s->single ? a2 : s->mountpoint,
-                     s->single ? s->mountpoint : NULL, NULL
-                   };
-    int ret = afp_fuse_main(s->single ? 4 : 3, argv, s->volume);
+    char a3[] = "-o";
+    char *argv[7] = { a0, a1 };
+    int argc = 2;
+    int ret;
+
+    if (s->single) {
+        argv[argc++] = a2;
+    }
+
+    if (mount_o) {
+        argv[argc++] = a3;
+        argv[argc++] = mount_o;
+    }
+
+    argv[argc++] = s->mountpoint;
+    ret = afp_fuse_main(argc, argv, s->volume);
     pthread_mutex_lock(&s->lock);
     s->result = ret;
     s->done = 1;
@@ -2092,11 +2144,10 @@ static int session_with_a_getattr_out(int single)
  * @param[in]     node   the file's inode
  * @param[in]     flags  the open's flags
  * @param[out]    fh     receives the handle
- * @returns 1 where the answer keeps the file's pages, 0 where not, or -1
- *          where the open fails
+ * @returns the answer's flags, or -1 where the open fails
  */
-static int opens_kept(struct session *s, uint64_t node, uint32_t flags,
-                      uint64_t *fh)
+static int open_answer(struct session *s, uint64_t node, uint32_t flags,
+                       uint64_t *fh)
 {
     const struct wire_open in = { flags, 0 };
     unsigned char body[16];
@@ -2110,7 +2161,24 @@ static int opens_kept(struct session *s, uint64_t node, uint32_t flags,
     /* fuse_open_out: the handle, then its flags */
     memcpy(fh, body, sizeof(*fh));
     memcpy(&open_flags, body + 8, sizeof(open_flags));
-    return (open_flags & OPEN_KEEP_CACHE) != 0;
+    return (int) open_flags;
+}
+
+/*!
+ * @brief Open a file, and say whether its pages stay
+ *
+ * @param[in,out] s      the session
+ * @param[in]     node   the file's inode
+ * @param[in]     flags  the open's flags
+ * @param[out]    fh     receives the handle
+ * @returns 1 where the answer keeps the file's pages, 0 where not, or -1
+ *          where the open fails
+ */
+static int opens_kept(struct session *s, uint64_t node, uint32_t flags,
+                      uint64_t *fh)
+{
+    int answer = open_answer(s, node, flags, fh);
+    return answer < 0 ? -1 : (answer & OPEN_KEEP_CACHE) != 0;
 }
 
 /*!
@@ -2145,21 +2213,24 @@ static int release_handle(struct session *s, uint64_t node, uint64_t fh)
 }
 
 /*!
- * @brief Create the file "new" in the root folder, open to read and write
+ * @brief Create the file "new" in the root folder
  *
- * @param[in,out] s     the session
- * @param[out]    node  the file's inode
- * @param[out]    fh    the create's handle
- * @returns 0, or -1 where the create fails
+ * @param[in,out] s      the session
+ * @param[in]     flags  the open's access mode
+ * @param[out]    node   the file's inode
+ * @param[out]    fh     the create's handle
+ * @returns the answer's open flags, or -1 where the create fails
  */
-static int create_new(struct session *s, uint64_t *node, uint64_t *fh)
+static int create_answer(struct session *s, uint32_t flags, uint64_t *node,
+                         uint64_t *fh)
 {
     struct wire_create in;
     unsigned char arg[sizeof(in) + sizeof("new")];
     /* fuse_entry_out, its node ID first, then fuse_open_out */
     unsigned char body[144];
+    uint32_t open_flags;
     memset(&in, 0, sizeof(in));
-    in.flags = O_RDWR | O_CREAT;
+    in.flags = flags | O_CREAT;
     in.mode = 0100644;
     memcpy(arg, &in, sizeof(in));
     memcpy(arg + sizeof(in), "new", sizeof("new"));
@@ -2171,7 +2242,21 @@ static int create_new(struct session *s, uint64_t *node, uint64_t *fh)
 
     memcpy(node, body, sizeof(*node));
     memcpy(fh, body + 128, sizeof(*fh));
-    return 0;
+    memcpy(&open_flags, body + 136, sizeof(open_flags));
+    return (int) open_flags;
+}
+
+/*!
+ * @brief Create the file "new" in the root folder, open to read and write
+ *
+ * @param[in,out] s     the session
+ * @param[out]    node  the file's inode
+ * @param[out]    fh    the create's handle
+ * @returns 0, or -1 where the create fails
+ */
+static int create_new(struct session *s, uint64_t *node, uint64_t *fh)
+{
+    return create_answer(s, O_RDWR, node, fh) < 0 ? -1 : 0;
 }
 
 /*!
@@ -2522,6 +2607,63 @@ static int utest_an_access_time_set_keeps_the_pages(void)
     return ret;
 }
 
+#if defined(__linux__) || defined(__FreeBSD__)
+/*!
+ * @brief Open and release a file on a mount of its own, and say how it writes
+ *
+ * @param[in] flags   the open's flags
+ * @param[in] create  1 to create the file, 0 to open one that exists
+ * @returns 1 where its writes pass the page cache, 0 where not, or -1 where
+ *          a step fails
+ */
+static int writes_direct(uint32_t flags, int create)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct session s;
+    uint64_t node = FILE_NODE;
+    uint64_t fh = 0;
+    int answer;
+    memset(&fake, 0, sizeof(fake));
+
+    if ((server = kept_start(&fake, &s, 0)) == NULL) {
+        return -1;
+    }
+
+    answer = create ? create_answer(&s, flags, &node, &fh)
+             : open_answer(&s, FILE_NODE, flags, &fh);
+
+    if (answer >= 0 && release_handle(&s, node, fh) != 0) {
+        answer = -1;
+    }
+
+    if (kept_end(&fake, server, &s) != 0) {
+        answer = -1;
+    }
+
+    return answer < 0 ? -1 : (answer & OPEN_DIRECT_IO) != 0;
+}
+
+/*!
+ * @brief Whether a write-only open writes past the page cache on a kernel
+ *
+ * @param[in] release  Linux's release
+ * @param[in] number   FreeBSD's number
+ * @returns as writes_direct()
+ */
+static int direct_on(const char *release, int number)
+{
+    const char *was = kernel_release;
+    int was_number = kernel_number;
+    int ret;
+    kernel_release = release;
+    kernel_number = number;
+    ret = writes_direct(O_WRONLY, 0);
+    kernel_release = was;
+    kernel_number = was_number;
+    return ret;
+}
+#endif
 #endif
 
 /*!
@@ -2624,6 +2766,29 @@ int main(int argc, char **argv)
              "a SETATTR of the access time alone, as FreeBSD sends at a "
              "read's close, keeps the record: the open after the release "
              "keeps the pages");
+#if defined(__linux__) || defined(__FreeBSD__)
+    TEST_int(writes_direct(O_WRONLY, 0), 1,
+             "a write-only open's writes pass the page cache");
+    TEST_int(writes_direct(O_WRONLY, 1), 1, "and a write-only create's");
+    TEST_int(writes_direct(O_RDWR, 0), 0, "a read-write open's do not");
+    TEST_int(writes_direct(O_RDWR, 1), 0, "nor a read-write create's");
+    TEST_int(writes_direct(O_RDONLY, 0), 0, "nor a read-only open's reads");
+    TEST_int(writes_direct(O_WRONLY | O_APPEND, 0), 0,
+             "nor an append's writes");
+    TEST_int(writes_direct(O_WRONLY | O_SYNC, 0), 0, "nor O_SYNC's");
+    TEST_int(writes_direct(O_WRONLY | O_DSYNC, 0), 0, "nor O_DSYNC's");
+    TEST_int(writes_direct(O_WRONLY | O_DIRECT, 0), 0, "nor O_DIRECT's");
+    mount_o = "directwrite=0";
+    TEST_int(writes_direct(O_WRONLY, 0), 0,
+             "nor a write-only open's with directwrite=0");
+    mount_o = NULL;
+    TEST_int(direct_on("6.19.0", 1405000), 1,
+             "they do from Linux 6.19 and FreeBSD 14.5");
+    TEST_int(direct_on("6.18.40", 1404000), 0,
+             "and not on Linux 6.18 or FreeBSD 14.4");
+    TEST_int(direct_on("5.19.0", 1500068), 0,
+             "nor on Linux 5.19 or FreeBSD 15.0");
+#endif
 #endif
     return test_tap_finish();
 }

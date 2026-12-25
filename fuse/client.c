@@ -1533,7 +1533,7 @@ static void mount_afpfs_usage(void)
  * @brief Build the mount request of mount_afpfs from its command line
  *
  * Takes an AFP URL and a mount point after -o options; attr_timeout,
- * entry_timeout and negative_timeout go to libfuse, which parses them.
+ * entry_timeout, negative_timeout and directwrite go to the FUSE front end.
  *
  * @param[in] argc  argument count
  * @param[in] argv  mount_afpfs's arguments
@@ -1551,6 +1551,7 @@ static int handle_mount_afpfs(int argc, char *argv[])
     int flush_on_close = 0;
     int locking = 0;
     int keepcache = 1;
+    int directwrite;        /* checked here, sent as given */
     unsigned int counts = 0;
     int counted;
     int ret = -1;
@@ -1658,9 +1659,17 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 if (counted < 0) {
                     goto cleanup;
                 }
+            } else if (strcmp(command, "directwrite") == 0) {
+                printf("The directwrite option needs 1 or 0\n");
+                goto cleanup;
+            } else if (strncmp(command, "directwrite=", 12) == 0
+                       && parse_switch("directwrite value", command + 12,
+                                       "1", "0", &directwrite) < 0) {
+                goto cleanup;
             } else if (strncmp(command, "attr_timeout=", 13) == 0
                        || strncmp(command, "entry_timeout=", 14) == 0
-                       || strncmp(command, "negative_timeout=", 17) == 0) {
+                       || strncmp(command, "negative_timeout=", 17) == 0
+                       || strncmp(command, "directwrite=", 12) == 0) {
                 size_t used = strlen(req->fuse_options);
                 int n = snprintf(req->fuse_options + used,
                                  sizeof(req->fuse_options) - used, "%s%s",

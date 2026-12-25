@@ -212,6 +212,30 @@ How long the kernel on Linux and
 .Fx
 answers that a name does not exist (default: 0, asked every time).
 The client keeps an absence for one to two seconds.
+.It Cm directwrite Ns = Ns Ar value
+Choose whether a program that opens a file for writing only, as
+.Xr cp 1
+does, writes it without a copy in the kernel's cache, which is faster.
+The value may be
+.Cm 1 ,
+the default, or
+.Cm 0 .
+It applies on Linux from 6.19, and on
+.Fx
+from 14.5 in the 14 releases and from 15.1, to files that exist already;
+elsewhere writes go through the cache.
+On Linux an append and a file opened with
+.Dv O_SYNC ,
+.Dv O_DSYNC
+or
+.Dv O_DIRECT
+do not change.
+On
+.Fx ,
+other programs' reads of such a file pass the cache too, and are slower,
+until it is next opened for anything else: set
+.Cm 0
+where programs read a file while another writes it.
 .El
 .It Ar afp_url
 The AFP URL to mount, in the format:

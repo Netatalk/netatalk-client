@@ -176,6 +176,14 @@ Behind them the client keeps a folder's ID for two minutes, an object's
 attributes for a tenth of its age between 4 and 60 seconds, and an absence
 for one to two seconds, whatever the options say, so another client's
 change shows within those times plus the kernel's own.
+.Cm directwrite Ns =0
+turns off writing a file opened for writing only without a copy in the
+kernel's cache;
+.Xr mount_afpfs 1
+says where it applies.
+Give it with
+.Cm sync ,
+whose flush after each write such a file does not get.
 On macOS, a mount that reads ahead sets
 .Cm iosize
 itself.

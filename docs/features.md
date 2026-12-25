@@ -53,9 +53,11 @@ mount_afpfs(1) set how far. A readahead or writebehind of 0 turns that one
 off. On a Netatalk server over AFP 3, the kernel keeps a file's pages across
 opens while the file is unchanged. Reading the file again then sends no read
 request. afpc(1) says when, and a keepcache of 0 turns this off. The mount does
-not see a change that keeps both the date and the length. A SIGTERM or SIGINT,
-as a system shutdown sends, ends a mount's daemon without sending what its open
-files hold: unmount first.
+not see a change that keeps both the date and the length. On recent Linux and
+FreeBSD kernels, a file opened for writing only is written without a copy in
+the kernel's cache. mount_afpfs(1) says where, and a directwrite of 0 turns
+this off. A SIGTERM or SIGINT, as a system shutdown sends, ends a mount's
+daemon without sending what its open files hold: unmount first.
 
 ## C. UID and GID mapping
 
