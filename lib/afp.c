@@ -1092,6 +1092,37 @@ int afp_server_login(struct afp_server *server,
                        "Could not find a valid UAM\n");
         goto error;
 
+    case -EILSEQ:
+        if (server->using_version != NULL
+                && server->using_version->av_number < 30
+                && afp_validate_username(server->username, NULL) == 0) {
+            *l += snprintf(mesg, max - *l,
+                           "%s cannot carry this username (not representable in Mac Roman)\n",
+                           server->using_version->av_name != NULL
+                           ? server->using_version->av_name : "AFP 2.x");
+        } else {
+            *l += snprintf(mesg, max - *l,
+                           "Username is not valid UTF-8\n");
+        }
+
+        errno = EILSEQ;
+        goto error;
+
+    case -ENAMETOOLONG:
+        *l += snprintf(mesg, max - *l,
+                       "Username is too long for %s\n",
+                       (server->using_version != NULL
+                        && server->using_version->av_name != NULL)
+                       ? server->using_version->av_name : "this AFP version");
+        errno = ENAMETOOLONG;
+        goto error;
+
+    case -ENOMEM:
+        *l += snprintf(mesg, max - *l,
+                       "Out of memory during login\n");
+        errno = ENOMEM;
+        goto error;
+
     case kFPAuthContinue:
         *l += snprintf(mesg, max - *l,
                        "Unsupported authentication method\n");
