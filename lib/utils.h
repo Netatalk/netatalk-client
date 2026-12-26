@@ -1,6 +1,6 @@
 /*!
  * @file
- * @brief String, path and log level helpers
+ * @brief String, path, log level, aligned memory and scatter list helpers
  *
  * The helpers' interface, outside the layers.
  * Lane: shared.
@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/socket.h>
 
 #include "afp_internal.h"
 
@@ -53,11 +54,15 @@ void copy_path(const struct afp_volume *volume, char *dest,
 
 int invalid_filename(const struct afp_volume *volume, const char *filename);
 
+void *afpc_line_calloc(size_t size);
+
 void trigger_exit(void);
 void afp_set_auto_shutdown_on_unmount(int enabled);
 int afp_get_auto_shutdown_on_unmount(void);
 
 void sanitize_text(const char *text, char *sanitized, size_t size);
+
+void afpc_msg_advance(struct msghdr *msg, size_t taken);
 
 /* Parse an AFP version such as "3.1" or "31" into its numeric form. */
 int afp_parse_version(const char *text, int *version_out);

@@ -443,7 +443,7 @@ static void run_write(void)
     begin_op(OP_WRITE);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int fd = vfs_open(file, O_RDWR);
+        int fd = vfs_open(file, O_WRONLY);
         vfs_timer_start();
         write_all(fd, file);
         vfs_close(fd, file);
@@ -498,7 +498,7 @@ static void run_copy(void)
 
     for (int i = 1; i <= warmup + count; i++) {
         int in = vfs_open(src, O_RDONLY);
-        int out = vfs_open(dst, O_RDWR);
+        int out = vfs_open(dst, O_WRONLY);
         vfs_uncache(in, src);
         vfs_timer_start();
         copy_all(in, out, src, dst);

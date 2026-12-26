@@ -759,12 +759,17 @@ static void usage(void)
         "         -F, --flush-on-close       : flush a written file at its last close\n"
         "             --locking <yes|no>     : refuse a second open for\n"
         "                                      writing (default no)\n"
+        "             --keepcache <1|0>      : keep a file's pages across\n"
+        "                                      opens while it is unchanged\n"
+        "                                      (default 1)\n"
         "             --readahead <count>    : requests a file's reads keep\n"
         "                                      on their way, 0 (off) to 64\n"
         "                                      (default 32)\n"
         "             --writebehind <count>  : requests a file's writes keep\n"
         "                                      on their way, 0 (off) to 64\n"
         "                                      (default 32)\n"
+        "             --directwrite <1|0>    : write-only files skip the\n"
+        "                                      kernel's cache (default 1)\n"
         "             --prefetch <quanta>    : quanta of the longest file\n"
         "                                      read whole from its start,\n"
         "                                      1 to 128 (default 1)\n"
@@ -1055,20 +1060,47 @@ static int do_unmount(int argc, char **argv)
 }
 
 /*!
- * @brief Read the value of the locking option
+ * @brief Read the value of a mount option that takes one of two words
  *
- * @param[in]  value    yes or no
- * @param[out] enabled  1 for yes, 0 for no
+ * @param[in]  what   the value's name in the message, as "locking mode"
+ * @param[in]  value  the value
+ * @param[in]  yes    the word for on
+ * @param[in]  no     the word for off
+ * @param[out] on     1 for yes, 0 for no
  * @returns 0, or -1 after saying so for any other value
  */
-static int parse_locking(const char *value, int *enabled)
+static int parse_switch(const char *what, const char *value, const char *yes,
+                        const char *no, int *on)
 {
-    if (strcmp(value, "yes") == 0) {
-        *enabled = 1;
-    } else if (strcmp(value, "no") == 0) {
-        *enabled = 0;
+    if (strcmp(value, yes) == 0) {
+        *on = 1;
+    } else if (strcmp(value, no) == 0) {
+        *on = 0;
     } else {
-        printf("Unknown locking mode %s, use yes or no\n", value);
+        printf("Unknown %s %s, use %s or %s\n", what, value, yes, no);
+        return -1;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief Add an option for the FUSE front end to a mount request
+ *
+ * @param[in,out] request  the request
+ * @param[in]     option   the option, as "directwrite=0"
+ * @returns 0, or -1 after saying so when the options are too long
+ */
+static int add_fuse_option(struct afpfsd_ipc_mount_request *request,
+                           const char *option)
+{
+    size_t used = strlen(request->fuse_options);
+    size_t room = sizeof(request->fuse_options) - used;
+    int n = snprintf(request->fuse_options + used, room, "%s%s",
+                     used ? "," : "", option);
+
+    if (n < 0 || (size_t) n >= room) {
+        printf("FUSE options too long at %s\n", option);
         return -1;
     }
 
@@ -1151,14 +1183,16 @@ static int do_mount(int argc, char **argv)
     int port_override = 0;
     int flush_on_close = 0;
     int locking = 0;
+    int keepcache = 1;
+    int directwrite = -1;   /* not given */
     int spec_end = 0;
     unsigned int counts = 0;
     unsigned int uam_mask = default_uams_mask();
     const char *service_name = NULL;
     const char *volume_name = NULL;
     enum {
-        OPT_VOLUME = 256, OPT_LOCKING, OPT_FOREGROUND, OPT_READAHEAD,
-        OPT_WRITEBEHIND, OPT_PREFETCH
+        OPT_VOLUME = 256, OPT_FOREGROUND, OPT_LOCKING, OPT_KEEPCACHE,
+        OPT_DIRECTWRITE, OPT_READAHEAD, OPT_WRITEBEHIND, OPT_PREFETCH
     };
     struct option long_options[] = {
         {"afpversion", 1, 0, 'f'},
@@ -1172,6 +1206,8 @@ static int do_mount(int argc, char **argv)
         {"service", 1, 0, 's'},
         {"volume", 1, 0, OPT_VOLUME},
         {"locking", 1, 0, OPT_LOCKING},
+        {"keepcache", 1, 0, OPT_KEEPCACHE},
+        {"directwrite", 1, 0, OPT_DIRECTWRITE},
         {"readahead", 1, 0, OPT_READAHEAD},
         {"writebehind", 1, 0, OPT_WRITEBEHIND},
         {"prefetch", 1, 0, OPT_PREFETCH},
@@ -1206,7 +1242,24 @@ static int do_mount(int argc, char **argv)
             break;
 
         case OPT_LOCKING:
-            if (parse_locking(optarg, &locking) < 0) {
+            if (parse_switch("locking mode", optarg, "yes", "no",
+                             &locking) < 0) {
+                return -1;
+            }
+
+            break;
+
+        case OPT_KEEPCACHE:
+            if (parse_switch("keepcache value", optarg, "1", "0",
+                             &keepcache) < 0) {
+                return -1;
+            }
+
+            break;
+
+        case OPT_DIRECTWRITE:
+            if (parse_switch("directwrite value", optarg, "1", "0",
+                             &directwrite) < 0) {
                 return -1;
             }
 
@@ -1228,10 +1281,8 @@ static int do_mount(int argc, char **argv)
 
         case '?':
 
-            /* A --locking without its value would mount without the mode,
-             * and an option without its count with the default. */
-            if (optopt == OPT_LOCKING || (optopt >= OPT_READAHEAD
-                                          && optopt <= OPT_PREFETCH)) {
+            /* One of these without its value would mount with the default. */
+            if (optopt >= OPT_LOCKING && optopt <= OPT_PREFETCH) {
                 return -1;
             }
 
@@ -1407,6 +1458,16 @@ static int do_mount(int argc, char **argv)
         request.volume_options |= VOLUME_EXTRA_FLAGS_DENY_WRITE;
     }
 
+    if (keepcache) {
+        request.volume_options |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
+    }
+
+    if (directwrite >= 0
+            && add_fuse_option(&request, directwrite ? "directwrite=1"
+                               : "directwrite=0") < 0) {
+        return -1;
+    }
+
     if (!list_volumes_only
             && resolve_mountpoint(argv[optnum], request.mountpoint, 255) < 0) {
         printf("Failed to resolve mount point\n");
@@ -1519,7 +1580,7 @@ static void mount_afpfs_usage(void)
  * @brief Build the mount request of mount_afpfs from its command line
  *
  * Takes an AFP URL and a mount point after -o options; attr_timeout,
- * entry_timeout and negative_timeout go to libfuse, which parses them.
+ * entry_timeout, negative_timeout and directwrite go to the FUSE front end.
  *
  * @param[in] argc  argument count
  * @param[in] argv  mount_afpfs's arguments
@@ -1536,6 +1597,8 @@ static int handle_mount_afpfs(int argc, char *argv[])
     int readonly = 0;
     int flush_on_close = 0;
     int locking = 0;
+    int keepcache = 1;
+    int directwrite;        /* checked here, sent as given */
     unsigned int counts = 0;
     int counted;
     int ret = -1;
@@ -1627,23 +1690,34 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 printf("The locking option needs yes or no\n");
                 goto cleanup;
             } else if (strncmp(command, "locking=", 8) == 0) {
-                if (parse_locking(command + 8, &locking) < 0) {
+                if (parse_switch("locking mode", command + 8, "yes", "no",
+                                 &locking) < 0) {
+                    goto cleanup;
+                }
+            } else if (strcmp(command, "keepcache") == 0) {
+                printf("The keepcache option needs 1 or 0\n");
+                goto cleanup;
+            } else if (strncmp(command, "keepcache=", 10) == 0) {
+                if (parse_switch("keepcache value", command + 10, "1", "0",
+                                 &keepcache) < 0) {
                     goto cleanup;
                 }
             } else if ((counted = take_count_option(command, &counts)) != 0) {
                 if (counted < 0) {
                     goto cleanup;
                 }
+            } else if (strcmp(command, "directwrite") == 0) {
+                printf("The directwrite option needs 1 or 0\n");
+                goto cleanup;
+            } else if (strncmp(command, "directwrite=", 12) == 0
+                       && parse_switch("directwrite value", command + 12,
+                                       "1", "0", &directwrite) < 0) {
+                goto cleanup;
             } else if (strncmp(command, "attr_timeout=", 13) == 0
                        || strncmp(command, "entry_timeout=", 14) == 0
-                       || strncmp(command, "negative_timeout=", 17) == 0) {
-                size_t used = strlen(req->fuse_options);
-                int n = snprintf(req->fuse_options + used,
-                                 sizeof(req->fuse_options) - used, "%s%s",
-                                 used ? "," : "", command);
-
-                if (n < 0 || (size_t)n >= sizeof(req->fuse_options) - used) {
-                    printf("FUSE options too long at %s\n", command);
+                       || strncmp(command, "negative_timeout=", 17) == 0
+                       || strncmp(command, "directwrite=", 12) == 0) {
+                if (add_fuse_option(req, command) < 0) {
                     goto cleanup;
                 }
             } else {
@@ -1685,6 +1759,10 @@ static int handle_mount_afpfs(int argc, char *argv[])
 
     if (locking) {
         req->volume_options |= VOLUME_EXTRA_FLAGS_DENY_WRITE;
+    }
+
+    if (keepcache) {
+        req->volume_options |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
     }
 
     req->uam_mask = uam_mask;

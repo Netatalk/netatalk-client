@@ -176,6 +176,11 @@ Behind them the client keeps a folder's ID for two minutes, an object's
 attributes for a tenth of its age between 4 and 60 seconds, and an absence
 for one to two seconds, whatever the options say, so another client's
 change shows within those times plus the kernel's own.
+The FUSE option
+.Cm sync
+needs
+.Fl -directwrite Cm 0
+to flush every write.
 On macOS, a mount that reads ahead sets
 .Cm iosize
 itself.
@@ -222,6 +227,17 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Fl -keepcache Ar value
+Whether reading an unchanged file again takes it from the kernel's cache:
+.Cm 1
+(the default) or
+.Cm 0 .
+It needs a Netatalk server and AFP 3, and stops at a reconnect until the next
+mount.
+A file changed moments ago still comes from the server, and on a mount that is
+days old so does one changed minutes ago.
+The mount misses a change on the server that keeps the file's date and length.
+On FAT32 it can also miss a second save of the same length within two seconds.
 .It Fl -readahead Ar count
 How many requests a file's reads keep on their way to the server, from 0 to
 64 (default: 32).
@@ -278,6 +294,22 @@ waits for the server too.
 and macOS do not pass these flags to the mount: there, use
 .Xr fsync 2
 or a count of 0 instead.
+.It Fl -directwrite Ar value
+Whether programs that only write a file, such as
+.Xr cp 1 ,
+skip the kernel's cache, which is faster:
+.Cm 1
+(the default) or
+.Cm 0 .
+It needs Linux 6.19 or later, or at least 6.6.120, 6.12.64 or 6.18.3 in those
+series.
+On
+.Fx
+it needs 15.1 or later, or 14.5 in the 14 series, and applies to files that
+already exist.
+There, other programs read a file more slowly while one writes it.
+.Fl -locking Cm yes
+turns this off too.
 .It Fl -prefetch Ar quanta
 The longest file, in quanta, that a read at its start fetches whole, from 1
 to 128 (default: 1).

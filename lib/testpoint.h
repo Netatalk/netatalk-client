@@ -105,6 +105,12 @@ enum afpc_point {
     AFPC_POINT_FRAME_PIECE,
 };
 
+/*! @brief AFPC_POINT_FRAME_PIECE's object: a frame's next send */
+struct afpc_frame_piece {
+    int fd;         /*!< the connection */
+    size_t len;     /*!< the bytes the send offers */
+};
+
 typedef int (*afpc_point_fn)(enum afpc_point point, void *object);
 
 extern afpc_point_fn afpc_test_point;

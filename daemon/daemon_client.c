@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -323,14 +324,24 @@ int daemon_scan_extra_fds(int command_fd, fd_set * set, int *max_fd)
     }
 }
 
+/*!
+ * @brief Send a client its command's answer, the log text and its footer, in
+ *        one frame from the answer's own buffer
+ *
+ * @param[in,out] c     the client, whose log text the frame carries
+ * @param[in]     len   bytes of the answer, its header first
+ * @param[in]     data  the answer, whose header's length the frame's replaces
+ * @returns 0, or -1 where the answer is malformed or its send fails
+ */
 int send_command(struct daemon_client *c, unsigned int len, const char *data)
 {
     struct afpsl_ipc_response_header header;
     struct afpsl_ipc_log_footer footer;
-    size_t total = 0;
+    char log[sizeof(c->outgoing_string)];
+    struct iovec iov[4];
+    struct msghdr msg = { .msg_iov = iov, .msg_iovlen = 4 };
     size_t response_len;
     size_t log_len;
-    char *response;
     ssize_t ret;
 
     if (!c || !data || len < sizeof(header)) {
@@ -347,31 +358,34 @@ int send_command(struct daemon_client *c, unsigned int len, const char *data)
         return -1;
     }
 
+    memcpy(log, c->outgoing_string, log_len);
+    pthread_mutex_unlock(&c->command_string_mutex);
     response_len = len + log_len + sizeof(footer);
-    response = malloc(response_len);
-
-    if (!response) {
-        pthread_mutex_unlock(&c->command_string_mutex);
-        return -1;
-    }
-
-    memcpy(response, data, len);
-    memcpy(response + len, c->outgoing_string, log_len);
     footer.magic = AFPSL_IPC_LOG_MAGIC;
     footer.log_len = (uint32_t) log_len;
-    memcpy(response + len + log_len, &footer, sizeof(footer));
-    memcpy(&header, response, sizeof(header));
+    memcpy(&header, data, sizeof(header));
     header.len = (unsigned int) response_len;
-    memcpy(response, &header, sizeof(header));
-    pthread_mutex_unlock(&c->command_string_mutex);
+    iov[0] = (struct iovec) {
+        .iov_base = (void *) &header, .iov_len = sizeof(header)
+    };
+    iov[1] = (struct iovec) {
+        .iov_base = (void *)(data + sizeof(header)), //NOSONAR c:S859: the send only reads the answer
+        .iov_len = len - sizeof(header)
+    };
+    iov[2] = (struct iovec) {
+        .iov_base = log, .iov_len = log_len
+    };
+    iov[3] = (struct iovec) {
+        .iov_base = (void *) &footer, .iov_len = sizeof(footer)
+    };
     /* A heartbeat on its way ends before the answer starts, and none
      * follows it. */
     pthread_mutex_lock(&client_pool_mutex);
     c->working = 0;
     pthread_mutex_unlock(&client_pool_mutex);
 
-    while (total < response_len) {
-        ret = write(c->fd, response + total, response_len - total);
+    while (msg.msg_iovlen > 0) {
+        ret = sendmsg(c->fd, &msg, 0);
 
         if (ret < 0) {
             if (errno == EINTR) {
@@ -381,21 +395,18 @@ int send_command(struct daemon_client *c, unsigned int len, const char *data)
             log_for_client((void *) c, AFPFSD, LOG_ERR,
                            "Failed to write response to client: %s",
                            strerror(errno));
-            free(response);
             return -1;
         }
 
         if (ret == 0) {
             log_for_client((void *) c, AFPFSD, LOG_ERR,
                            "Short write sending response to client");
-            free(response);
             return -1;
         }
 
-        total += (size_t) ret;
+        afpc_msg_advance(&msg, (size_t) ret);
     }
 
-    free(response);
     return 0;
 }
 

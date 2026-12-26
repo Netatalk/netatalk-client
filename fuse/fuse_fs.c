@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,11 +58,13 @@
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "lib/testpoint.h"
+#include "lib/utils.h"
 #include "lib/xattr.h"
 
 #include "fuse_error.h"
 #include "fuse_fs.h"
 #include "fuse_ino.h"
+#include "fuse_kept.h"
 
 /* Define xattr constants if not provided by system headers */
 #ifndef XATTR_CREATE
@@ -114,17 +117,19 @@ struct afp_fuse_mount {
     /*! FreeBSD's read cap, for -o max_read= and conn->max_read; else 0 */
     unsigned int max_read;
     unsigned int iosize;    /*!< the user's iosize= on macOS, or 0 */
+    unsigned int direct_write;  /*!< write-only handles pass the page cache */
     /*! the counted requests, which the mount's end waits for */
     alignas(AFP_LINE) pthread_mutex_t count_lock;
     pthread_cond_t count_zero;
     unsigned int count;
+    /*! the kernel's pages of each file kept across opens */
+    struct afp_kept kept;
 };
 
 /* max_threads=, which fuse_parse_cmdline() takes at version 35 and drops */
 #define AFP_KEY_REFUSED 1
 
-/* The timeouts, which fuse_session_new() does not take, max_threads=, and
- * iosize=, passed on once */
+/* The options fuse_session_new() does not take, and iosize=, passed on once */
 static const struct fuse_opt mount_opts[] = {
     { "entry_timeout=%lf", offsetof(struct afp_fuse_mount, entry_timeout), 0 },
     { "attr_timeout=%lf", offsetof(struct afp_fuse_mount, attr_timeout), 0 },
@@ -132,6 +137,7 @@ static const struct fuse_opt mount_opts[] = {
         "negative_timeout=%lf",
         offsetof(struct afp_fuse_mount, negative_timeout), 0
     },
+    { "directwrite=%u", offsetof(struct afp_fuse_mount, direct_write), 0 },
 #ifdef __APPLE__
     { "iosize=%u", offsetof(struct afp_fuse_mount, iosize), 0 },
 #endif
@@ -943,6 +949,13 @@ static void set_attributes(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
     log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** setattr %llu to_set=0x%x",
                    (unsigned long long) ino, to_set);
     count_rise(m);
+
+    /* FreeBSD sets the access time alone at a read's close. */
+    if ((volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)
+            && (to_set & ~(FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW))) {
+        afp_kept_change(&m->kept, ino);
+    }
+
 #ifdef __APPLE__
 
     /* A pseudo-file has no Finder flags of its own. */
@@ -1293,19 +1306,26 @@ static void fs_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
 }
 
 /*!
- * @brief Tell the kernel whether close(2) of a handle sends FLUSH
+ * @brief Tell the kernel how a handle writes and closes
  *
  * Only a handle that may write behind has a failure for close(2) to return.
  *
+ * @param[in]     m   the mount
  * @param[in,out] fi  the kernel's file info of the open
  * @param[in]     fp  the handle
  */
-static void flush_at_close(struct fuse_file_info *fi _U_,
-                           const struct afp_file_info *fp _U_)
+static void set_handle_flags(const struct afp_fuse_mount *m,
+                             struct fuse_file_info *fi,
+                             const struct afp_file_info *fp _U_)
 {
 #ifdef HAVE_FUSE_NOFLUSH
     fi->noflush = !fp->writes_behind;
 #endif
+    /* Past the page cache Linux sends an asynchronous append's pieces in no
+     * order, and flushes no synchronous write. */
+    fi->direct_io = m->direct_write
+                    && (fi->flags & (O_ACCMODE | O_APPEND | O_SYNC | O_DSYNC
+                                     | O_DIRECT)) == O_WRONLY;
 }
 
 /*!
@@ -1334,7 +1354,13 @@ static void fs_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
     }
 
     fi->fh = (uint64_t)(uintptr_t) fp;
-    flush_at_close(fi, fp);
+    set_handle_flags(m, fi, fp);
+
+    if (!fp->resource
+            && (m->volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE)) {
+        fi->keep_cache = afp_kept_open(&m->kept, ino, fp);
+    }
+
 #ifndef __FreeBSD__
 
     if (fp->stale) {
@@ -1349,6 +1375,7 @@ static void fs_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
                    fp->writable, fp->resource);
 
     if (fuse_reply_open(req, fi) != 0) {
+        afp_kept_failed(&m->kept, ino, fp);
         ml_close(m->volume, fp);
         fork_record_put(fp);
     }
@@ -1404,9 +1431,14 @@ static void fs_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     e.attr_timeout = m->attr_timeout;
     e.entry_timeout = m->entry_timeout;
     fi->fh = (uint64_t)(uintptr_t) fp;
-    flush_at_close(fi, fp);
+    set_handle_flags(m, fi, fp);
+
+    if (volume->extra_flags & VOLUME_EXTRA_FLAGS_KEEPCACHE) {
+        (void) afp_kept_open(&m->kept, e.ino, fp);
+    }
 
     if (send_create(req, &e, fi) != 0) {
+        afp_kept_failed(&m->kept, e.ino, fp);
         ml_close(volume, fp);
         fork_record_put(fp);
     }
@@ -1470,13 +1502,11 @@ int afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
     b = pthread_getspecific(read_key);
 
     if (!b) {
-        void *p;
+        b = afpc_line_calloc(sizeof(*b));
 
-        if (posix_memalign(&p, AFP_LINE, sizeof(*b)) != 0) {
+        if (!b) {
             return answer(arg, NULL, 0, 0, -ENOMEM);
         }
-
-        b = memset(p, 0, sizeof(*b));
 
         if (pthread_setspecific(read_key, b) != 0) {
             free(b);
@@ -1654,7 +1684,18 @@ static void fs_release(fuse_req_t req, fuse_ino_t ino,
                    fp ? __atomic_load_n(&fp->forkid, __ATOMIC_RELAXED) : -1);
 
     if (fp) {
+        /* A reader records before its close, for an open beside it; a writer
+         * after, as its close sends what it held. */
+        if (!fp->writable) {
+            afp_kept_release(&m->kept, ino, fp);
+        }
+
         ml_close(m->volume, fp);
+
+        if (fp->writable) {
+            afp_kept_release(&m->kept, ino, fp);
+        }
+
         fork_record_put(fp);
     }
 
@@ -2491,6 +2532,54 @@ static void mount_started(struct afp_volume *vol, void *handle)
 }
 
 /*!
+ * @brief Whether the running kernel writes past its page cache safely, which
+ *        the FUSE protocol's version does not tell
+ *
+ * @returns 1 where it does, else 0
+ */
+static int kernel_writes_directly(void)
+{
+#if defined(__linux__)
+    /* The releases that drop the range again after the write, as a read
+     * meanwhile may have cached the old bytes. */
+    struct utsname name;
+    unsigned int major;
+    unsigned int minor;
+    unsigned int patch = 0;
+
+    if (uname(&name) != 0
+            || sscanf(name.release, "%u.%u.%u", &major, &minor, &patch) < 2) {
+        return 0;
+    }
+
+    if (major != 6) {
+        return major > 6;
+    }
+
+    switch (minor) {
+    case 6:
+        return patch >= 120;
+
+    case 12:
+        return patch >= 64;
+
+    case 18:
+        return patch >= 3;
+
+    default:
+        return minor >= 19;
+    }
+
+#elif defined(__FreeBSD__)
+    /* Earlier kernels can crash on a write that splits a block. */
+    int release = getosreldate();
+    return (release >= 1405000 && release < 1500000) || release >= 1501000;
+#else
+    return 0;
+#endif
+}
+
+/*!
  * @brief Set up the mount at FUSE init
  *
  * @param[in] userdata  the mount
@@ -2500,6 +2589,9 @@ static void fs_init(void *userdata, struct fuse_conn_info *conn)
 {
     struct afp_fuse_mount *m = userdata;
     unsigned int cap = afp_request_cap(m->volume);
+    m->direct_write = m->direct_write
+                      && !(m->volume->extra_flags & VOLUME_EXTRA_FLAGS_DENY_WRITE)
+                      && kernel_writes_directly();
 #ifdef HAVE_FUSE_NO_INTERRUPT
     conn->no_interrupt = 1;
 #endif
@@ -2550,9 +2642,9 @@ static void fs_init(void *userdata, struct fuse_conn_info *conn)
 #endif
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** fuse init entry_timeout=%.3f negative_timeout=%.3f "
-                   "attr_timeout=%.3f capable=0x%x want=0x%x",
+                   "attr_timeout=%.3f directwrite=%u capable=0x%x want=0x%x",
                    m->entry_timeout, m->negative_timeout, m->attr_timeout,
-                   conn->capable, conn->want);
+                   m->direct_write, conn->capable, conn->want);
     mount_started(m->volume, m);
 }
 
@@ -2711,19 +2803,20 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
     struct fuse_session *se = NULL;
     struct afp_fuse_mount *m;
     int ret = 1;
-    void *p;
     memset(&opts, 0, sizeof(opts));
+    m = afpc_line_calloc(sizeof(*m));
 
-    if (posix_memalign(&p, AFP_LINE, sizeof(*m)) != 0) {
+    if (!m) {
         return 1;
     }
 
-    m = memset(p, 0, sizeof(*m));
     m->volume = volume;
     m->entry_timeout = 1.0;
     m->attr_timeout = 1.0;
+    m->direct_write = 1;
     pthread_mutex_init(&m->count_lock, NULL);
     pthread_cond_init(&m->count_zero, NULL);
+    afp_kept_init(&m->kept);
     /* FinderInfo and ResourceFork use the xattr members on macOS even
      * when the AFP volume does not support generic extended attributes. */
 #ifndef __APPLE__
@@ -2828,6 +2921,7 @@ out:
     fuse_opt_free_args(&args);
     pthread_cond_destroy(&m->count_zero);
     pthread_mutex_destroy(&m->count_lock);
+    afp_kept_destroy(&m->kept);
     free(m);
     return ret;
 }

@@ -220,6 +220,12 @@ loads on the runner. The workflow also raises the runner's receive backlog
 (`net.core.netdev_max_backlog`), where the packets queue past netem, from
 1,000 to 100,000 packets.
 
+Both ends' CPUs release packets from the one netem queue, so a burst can
+reach TCP out of order, which a wire does not do. `AFP_LINK_CPU` names the one
+CPU, 0 to 31, that receives them all; the workflow names the servers', CPU 1.
+The job's log ends with the segments received out of order
+(`TcpExtTCPOFOQueue`).
+
 ## Repository settings the dashboard needs
 
 - A `gh-pages` branch and GitHub Pages serving it from `/`; the charts are
