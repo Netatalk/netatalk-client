@@ -193,8 +193,11 @@ static void *logout_once(void *arg)
     return NULL;
 }
 
+/* A source the client copies on the server, at the offload's lower limit */
+#define SERVER_COPY (8U << 20)
+
 /*!
- * @brief Copy the first MiB of a copy_in_thread's source, once
+ * @brief Copy a copy_in_thread's source, once
  *
  * @param[in] arg  the copy_in_thread
  * @returns NULL
@@ -202,7 +205,7 @@ static void *logout_once(void *arg)
 static void *copy_once(void *arg)
 {
     const struct copy_in_thread *c = arg;
-    (void) ml_copy_range_within(c->volume, c->in, 0, c->out, 0, 1U << 20,
+    (void) ml_copy_range_within(c->volume, c->in, 0, c->out, 0, SERVER_COPY,
                                 SIZE_MAX);
     return NULL;
 }
@@ -661,15 +664,15 @@ static int unlink_path(struct case_call *c)
 }
 
 /*!
- * @brief Copy the first MiB of the call's file into its destination
+ * @brief Copy the call's file into its destination
  *
  * @param[in] c  the call
  * @returns ml_copy_range_within()'s result
  */
-static int copy_mib(struct case_call *c)
+static int copy_source(struct case_call *c)
 {
-    return (int) ml_copy_range_within(c->volume, c->fp, 0, c->out, 0, 1U << 20,
-                                      SIZE_MAX);
+    return (int) ml_copy_range_within(c->volume, c->fp, 0, c->out, 0,
+                                      SERVER_COPY, SIZE_MAX);
 }
 
 /*!
@@ -3813,7 +3816,7 @@ static void utest_a_file_a_copy_reopens_is_listed_and_tended(void)
     fake.file_params = 1;
     fake.params_cnid = 7;
     fake.cnid_by_name = 1;
-    fake.data_length = 1U << 20;
+    fake.data_length = SERVER_COPY;
     server = mount_writing(&fake, &volume, &fp);
     CHECK(ml_open(volume, "/target", O_WRONLY | O_CREAT, &target) == 0);
     fake.params_empty = (uint16_t)(1U << (fake.params_answers + 1));
@@ -3824,12 +3827,12 @@ static void utest_a_file_a_copy_reopens_is_listed_and_tended(void)
     copier.volume = volume;
     copier.fp = fp;
     copier.out = target;
-    CHECK(start_case_call(&copier, copy_mib) == 0);
+    CHECK(start_case_call(&copier, copy_source) == 0);
     CHECK(afp_fake_server_wait_held(&fake) == 0);
     afp_server_next_session_generation(server);
     forget_open_forks(volume);
     afp_fake_server_release(&fake);
-    CHECK(join_case_call(&copier) == 0 && copier.result == 1 << 20);
+    CHECK(join_case_call(&copier) == 0 && copier.result == (int) SERVER_COPY);
     CHECK(afp_fake_server_count(&fake, afpCopyFile) == 1);
     pthread_mutex_lock(&volume->open_forks_mutex);
     listed = volume->open_forks;
@@ -4644,7 +4647,7 @@ static void utest_an_exits_drain_behind_a_held_copy_ends(void)
     unsigned int reserved;
     memset(&fake, 0, sizeof(fake));
     fake.status_flags = kSupportsCopyfile;
-    fake.data_length = 1U << 20;
+    fake.data_length = SERVER_COPY;
     server = mount_two(&fake, "/other", &volume, &fp, &other);
     CHECK(ml_open(volume, "/target", O_WRONLY | O_CREAT, &target) == 0);
     CHECK(hold_bytes(volume, other, 0, 42) == (int) HELD_BYTES);
@@ -4658,8 +4661,10 @@ static void utest_an_exits_drain_behind_a_held_copy_ends(void)
     exiter = copier;
     exiter.server = server;
     points_reset();
-    CHECK(start_case_call(&copier, copy_mib) == 0);
+    CHECK(start_case_call(&copier, copy_source) == 0);
     CHECK(afp_fake_server_wait_held(&fake) == 0);
+    /* The delete's reply, restarting the clock, can follow the copy's hold. */
+    ring_await_out(server, 1);
     reserved = point_count(AFPC_POINT_SEND_RESERVED);
     CHECK(start_case_call(&exiter, exit_drain) == 0);
     /* The drain's write goes out behind the copy, whose write's restart of
@@ -4837,6 +4842,300 @@ static void utest_the_fakes_drop_spares_a_later_status(void)
     close(ended.fd);
     close(status);
     afp_fake_server_stop_listening(&fake);
+}
+
+/*!
+ * @brief Create /new for reading and writing, with a mode
+ *
+ * @param[in,out] c  the call, whose out receives the open's record
+ * @returns ml_create_open()'s result
+ */
+static int create_new(struct case_call *c)
+{
+    return ml_create_open(c->volume, "/new", O_RDWR | O_CREAT, 0640, &c->out);
+}
+
+/*!
+ * @brief A connection's end between a create's two sends deletes its file
+ */
+static void utest_an_end_between_a_creates_sends_deletes_its_file(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct case_call creator;
+    unsigned int opens;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = FAKE_FLAGS;
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = open_volume_only(&fake, &volume);
+    points_reset();
+    memset(&creator, 0, sizeof(creator));
+    creator.server = server;
+    creator.volume = volume;
+    opens = afp_fake_server_count(&fake, afpOpenFork);
+    point_arm(AFPC_POINT_PAIR_SECOND);
+    CHECK(start_case_call(&creator, create_new) == 0);
+    CHECK(point_await(AFPC_POINT_PAIR_SECOND, 0) == 0);
+    /* The create's answer is in before the end. */
+    ring_await_out(server, 0);
+    CHECK(drop_live_session(&fake) == 0);
+    point_release(AFPC_POINT_PAIR_SECOND);
+    CHECK(join_case_call(&creator) == 0 && creator.result == -EIO);
+    CHECK(afp_fake_server_count(&fake, afpOpenFork) == opens);
+    CHECK(afp_fake_server_count(&fake, afpDelete) == 1);
+    end_case_session(&fake, server);
+}
+
+/*!
+ * @brief A created file's delete, its open never sent, waits out a reconnect
+ *
+ * @param[in] netatalk  whether the server is identified as Netatalk
+ */
+static void utest_a_created_files_delete_waits_out_a_reconnect(int netatalk)
+{
+    const enum afpc_point held = netatalk ? AFPC_POINT_PAIR_SECOND
+                                 : AFPC_POINT_OPEN_LOCK;
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct case_call creator;
+    struct case_call reconnecter;
+    unsigned int waits;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = FAKE_FLAGS;
+    fake.machine_type = netatalk ? NULL : "fake";
+    fake.hold = afpLogin;
+    fake.hold_skip = 1;
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = open_volume_only(&fake, &volume);
+    CHECK(afp_server_runs_requests_in_order(server) == netatalk);
+    points_reset();
+    memset(&creator, 0, sizeof(creator));
+    creator.server = server;
+    creator.volume = volume;
+    reconnecter = creator;
+    point_arm(held);
+    CHECK(start_case_call(&creator, create_new) == 0);
+    CHECK(point_await(held, 0) == 0);
+    ring_await_out(server, 0);
+    CHECK(start_held_reconnect(&fake, &reconnecter) == 0);
+    waits = point_count(AFPC_POINT_AWAIT_WAIT);
+    point_release(held);
+    CHECK(point_await(AFPC_POINT_AWAIT_WAIT, waits + 1) == 0);
+    /* The delete waits after the open lock's read hold. */
+    CHECK(pthread_rwlock_trywrlock(&volume->open_lock) == 0);
+    pthread_rwlock_unlock(&volume->open_lock);
+    afp_fake_server_release(&fake);
+    CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result == 0);
+    CHECK(join_case_call(&creator) == 0 && creator.result == -EIO);
+    CHECK(afp_fake_server_count(&fake, afpDelete) == 1);
+    end_case_session(&fake, server);
+}
+
+/*!
+ * @brief Expire the connection at the held request's deadline
+ *
+ * The backdate follows the writes and their restarts of the clock; the
+ * call's next send goes once the connection is down.
+ *
+ * @param[in,out] server  the server, the held request's call running
+ */
+static void expire_held_request(struct afp_server *server)
+{
+    CHECK(point_await(AFPC_POINT_SEND_WRITTEN,
+                      point_count(AFPC_POINT_SEND_RESERVED)) == 0);
+    point_arm(AFPC_POINT_SEND_FIRST_TEST);
+    ring_backdate(server, DSI_REPLY_WAIT);
+    signal_main_thread();
+    CHECK(point_await(AFPC_POINT_SEND_FIRST_TEST, 0) == 0);
+    ring_await_disconnected(server);
+    point_release(AFPC_POINT_SEND_FIRST_TEST);
+}
+
+/*!
+ * @brief A created file whose open times out stays, and takes its mode
+ */
+static void utest_an_unanswered_create_open_keeps_its_file(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct case_call creator;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = FAKE_FLAGS;
+    fake.hold = afpOpenFork;
+    fake.hold_skip = 1;
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = open_volume_only(&fake, &volume);
+    volume->extra_flags |= VOLUME_EXTRA_FLAGS_VOL_SUPPORTS_UNIX;
+    points_reset();
+    memset(&creator, 0, sizeof(creator));
+    creator.server = server;
+    creator.volume = volume;
+    CHECK(start_case_call(&creator, create_new) == 0);
+    CHECK(afp_fake_server_wait_held(&fake) == 0);
+    ring_await_out(server, 1);
+    expire_held_request(server);
+    CHECK(join_case_call(&creator) == 0 && creator.result == -ETIMEDOUT);
+    CHECK(afp_fake_server_count(&fake, afpDelete) == 0);
+    CHECK(afp_fake_server_count(&fake, afpSetFileDirParms) == 1);
+    afp_fake_server_release(&fake);
+    end_case_session(&fake, server);
+}
+
+/*! @brief A server copy into a new target on a listener's session */
+struct held_copy {
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_file_info *target;
+    struct case_call copier;
+};
+
+/*!
+ * @brief Start a server copy, its delete held and the copy out behind
+ *
+ * @param[out] h      the copy, its call running
+ * @param[in]  moved  whether the fallback's reopen finds a new node
+ */
+static void start_held_copy(struct held_copy *h, int moved)
+{
+    memset(h, 0, sizeof(*h));
+    h->fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
+    h->fake.file_params = 1;
+    h->fake.params_cnid = 7;
+    h->fake.cnid_by_name = 1;
+    h->fake.data_length = SERVER_COPY;
+    /* The fallback's create finds the copy; the target's own is the first. */
+    h->fake.refusals[0].command = afpCreateFile;
+    h->fake.refusals[0].nth = 1;
+    h->fake.refusals[0].code = kFPObjectExists;
+    /* The source's open, the target's, then the fallback's reopen */
+    h->fake.open_moved = moved ? 3 : 0;
+    CHECK(afp_fake_server_listen(&h->fake) == 0);
+    h->server = open_session(&h->fake, &h->volume, &h->fp);
+    CHECK(ml_open(h->volume, "/target", O_WRONLY | O_CREAT, &h->target) == 0);
+    h->fake.params_empty = (uint16_t)(1U << (h->fake.params_answers + 1));
+    h->target->size = 0;
+    h->fake.hold = afpDelete;
+    points_reset();
+    h->copier.volume = h->volume;
+    h->copier.fp = h->fp;
+    h->copier.out = h->target;
+    CHECK(start_case_call(&h->copier, copy_source) == 0);
+    CHECK(afp_fake_server_wait_held(&h->fake) == 0);
+    ring_await_out(h->server, 2);
+}
+
+/*!
+ * @brief Let a held copy's delete go and end its session
+ *
+ * @param[in,out] h  the copy, its call returned
+ */
+static void end_held_copy(struct held_copy *h)
+{
+    afp_fake_server_release(&h->fake);
+    ml_close(h->volume, h->target);
+    fork_record_put(h->target);
+    close_session(&h->fake, h->server, h->volume, h->fp);
+}
+
+/*!
+ * @brief A copy's close that never left is kept for the reconnect to send
+ */
+static void utest_a_copys_unsent_close_is_kept(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    struct afp_file_info *target;
+    struct case_call copier;
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+    memset(&fake, 0, sizeof(fake));
+    fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
+    fake.file_params = 1;
+    fake.params_cnid = 7;
+    fake.data_length = SERVER_COPY;
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = open_session(&fake, &volume, &fp);
+    CHECK(ml_open(volume, "/target", O_WRONLY | O_CREAT, &target) == 0);
+    fake.params_empty = (uint16_t)(1U << (fake.params_answers + 1));
+    target->size = 0;
+    points_reset();
+    memset(&copier, 0, sizeof(copier));
+    copier.server = server;
+    copier.volume = volume;
+    copier.fp = fp;
+    copier.out = target;
+    point_arm(AFPC_POINT_COPY_CLOSE);
+    CHECK(start_case_call(&copier, copy_source) == 0);
+    CHECK(point_await(AFPC_POINT_COPY_CLOSE, 0) == 0);
+    afpc_dsi_store_suspended(server);
+    drop_session(&fake, server);
+    point_release(AFPC_POINT_COPY_CLOSE);
+    CHECK(join_case_call(&copier) == 0 && copier.result == -EIO);
+    CHECK(afp_fake_server_count(&fake, afpCloseFork) == 0);
+    CHECK(server->num_unclosed_forks == 1);
+    (void) afpc_dsi_take_suspended(server);
+    CHECK(afp_server_reconnect(server, mesg, &len, sizeof(mesg)) == 0);
+    CHECK(afp_fake_server_count(&fake, afpCloseFork) == 1);
+    CHECK(server->num_unclosed_forks == 0);
+    (void) ml_close(volume, target);
+    fork_record_put(target);
+    close_session(&fake, server, volume, fp);
+}
+
+/*!
+ * @brief At an expiry, a new node of the source's length is kept as the copy
+ */
+static void utest_a_late_copy_behind_an_unanswered_delete_is_kept(void)
+{
+    struct held_copy h;
+    start_held_copy(&h, 1);
+    expire_held_request(h.server);
+    CHECK(join_case_call(&h.copier) == 0
+          && h.copier.result == (int) SERVER_COPY);
+    CHECK(afp_fake_server_count(&h.fake, afpSetFileDirParms) == 1);
+    CHECK(h.fake.set_bitmap == kFPModDateBit);
+    CHECK(afp_fake_server_count(&h.fake, afpReadExt) == 0);
+    end_held_copy(&h);
+}
+
+/*!
+ * @brief At an expiry, the target found again, its own node, is kept as no copy
+ */
+static void utest_the_target_found_again_is_no_late_copy(void)
+{
+    struct held_copy h;
+    start_held_copy(&h, 0);
+    expire_held_request(h.server);
+    CHECK(join_case_call(&h.copier) == 0);
+    CHECK(afp_fake_server_count(&h.fake, afpSetFileDirParms) == 0);
+    CHECK(afp_fake_server_count(&h.fake, afpReadExt) > 0);
+    end_held_copy(&h);
+}
+
+/*!
+ * @brief A connection's end loses the copy's fork, though the server made it
+ */
+static void utest_a_copy_the_end_leaves_unanswered_loses_its_fork(void)
+{
+    struct held_copy h;
+    start_held_copy(&h, 1);
+    /* The fallback's create goes once the end is stored. */
+    point_arm(AFPC_POINT_SEND_FIRST_TEST);
+    CHECK(drop_live_session(&h.fake) == 0);
+    CHECK(point_await(AFPC_POINT_SEND_FIRST_TEST, 0) == 0);
+    point_release(AFPC_POINT_SEND_FIRST_TEST);
+    CHECK(join_case_call(&h.copier) == 0 && h.copier.result == -EIO);
+    CHECK(h.target->forkid == 0);
+    CHECK(afp_fake_server_count(&h.fake, afpSetFileDirParms) == 0);
+    CHECK(afp_fake_server_count(&h.fake, afpReadExt) == 0);
+    end_held_copy(&h);
 }
 
 /*!
@@ -5537,7 +5836,7 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
         fake.file_params = 1;
         fake.params_cnid = 7;
-        fake.data_length = 1U << 20;
+        fake.data_length = SERVER_COPY;
         CHECK(afp_fake_server_listen(&fake) == 0);
         server = open_session(&fake, &volume, &fp);
         CHECK(ml_open(volume, "/target", O_WRONLY | O_CREAT, &again) == 0);
@@ -6686,7 +6985,7 @@ int main(int argc, char **argv)
         fake.status_flags = FAKE_FLAGS | kSupportsCopyfile;
         fake.file_params = 1;
         fake.params_cnid = 7;
-        fake.data_length = 1U << 20;
+        fake.data_length = SERVER_COPY;
         fake.hold = afpLogin;
         fake.hold_skip = 1;
         CHECK(afp_fake_server_listen(&fake) == 0);
@@ -6705,7 +7004,7 @@ int main(int argc, char **argv)
         opener.volume = volume;
         opener.path = "/other";
         point_arm(AFPC_POINT_COPY_CLOSE);
-        CHECK(start_case_call(&copier, copy_mib) == 0);
+        CHECK(start_case_call(&copier, copy_source) == 0);
         CHECK(point_await(AFPC_POINT_COPY_CLOSE, 0) == 0);
         CHECK(start_case_call(&opener, open_path) == 0);
         CHECK(point_await(AFPC_POINT_OPEN_LOCK, 1) == 0);
@@ -6714,7 +7013,8 @@ int main(int argc, char **argv)
         CHECK(point_await(AFPC_POINT_AWAIT_WAIT, 1) == 0);
         afp_fake_server_release(&fake);
         CHECK(join_case_call(&reconnecter) == 0 && reconnecter.result == 0);
-        CHECK(join_case_call(&copier) == 0 && copier.result == 1 << 20);
+        CHECK(join_case_call(&copier) == 0
+              && copier.result == (int) SERVER_COPY);
         CHECK(join_case_call(&opener) == 0 && opener.result == 0);
         CHECK(afp_fake_server_count(&fake, afpCopyFile) == 1);
         CHECK(point_count(AFPC_POINT_RECONNECT_ATTEMPT) == 1);
@@ -6825,5 +7125,13 @@ int main(int argc, char **argv)
     utest_an_exits_drain_behind_a_held_copy_ends();
     utest_a_drains_send_at_its_new_connections_end_fails_at_once();
     utest_a_drain_stops_at_its_new_connections_end();
+    utest_an_end_between_a_creates_sends_deletes_its_file();
+    utest_a_created_files_delete_waits_out_a_reconnect(1);
+    utest_a_created_files_delete_waits_out_a_reconnect(0);
+    utest_an_unanswered_create_open_keeps_its_file();
+    utest_a_copys_unsent_close_is_kept();
+    utest_a_late_copy_behind_an_unanswered_delete_is_kept();
+    utest_the_target_found_again_is_no_late_copy();
+    utest_a_copy_the_end_leaves_unanswered_loses_its_fork();
     return test_tap_finish();
 }

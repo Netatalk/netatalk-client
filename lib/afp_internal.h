@@ -151,6 +151,8 @@ struct afp_file_info {
     unsigned char dirty;
     /*! This record's open created the file */
     unsigned char created;
+    /*! The kernel looked the name up just before the open */
+    unsigned char looked_up;
     /*! The open found the directory cache's record of the file stale */
     unsigned char stale;
     /*! The file's name, the directory cache's key */
@@ -763,6 +765,7 @@ int afp_server_drops_long_commands(const struct afp_server *s);
 int afp_server_continues_sessions(const struct afp_server *s);
 int afp_server_gives_directory_ids_to_files(const struct afp_server *s);
 int afp_server_keeps_unset_ids(const struct afp_server *s);
+int afp_server_runs_requests_in_order(const struct afp_server *s);
 int afp_server_keeps_directory_modes(const struct afp_server *s);
 void afp_server_fill_basic(const struct afp_server *server,
                            struct afpc_server_info *basic);
@@ -1066,6 +1069,28 @@ int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
                         unsigned int filebitmap, unsigned int dirbitmap, const char *pathname,
                         struct afp_dirent *e);
 
+/* Requests in order, each needing the effect of the one before, for a server
+ * that runs a session's requests in order */
+void afp_createfile_open(struct afp_volume *volume, unsigned int did,
+                         const char *basename, unsigned char forktype,
+                         unsigned short accessmode, unsigned short bitmap,
+                         struct afp_file_info *fp, int results[2]);
+void afp_setfiledirparms_read(struct afp_volume *volume, unsigned int did,
+                              const char *pathname, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              struct afp_dirent *e, int results[2]);
+void afp_close_delete_copy(struct afp_volume *volume, unsigned short forkid,
+                           unsigned int srcdid, const char *srcname,
+                           unsigned int dstdid, const char *dstname,
+                           int results[3]);
+void afp_setfiledirparms_open(struct afp_volume *volume, unsigned int did,
+                              const char *basename, unsigned short bitmap,
+                              const struct afp_dirent *set,
+                              unsigned short accessmode,
+                              unsigned short openbitmap,
+                              struct afp_file_info *fp, int results[2]);
+
 int afp_enumerate(struct afp_volume * volume,
                   unsigned int dirid,
                   unsigned int filebitmap, unsigned int dirbitmap,
@@ -1115,7 +1140,7 @@ int afp_openfork(struct afp_volume * volume,
                  unsigned int dirid,
                  unsigned short accessmode,
                  unsigned short bitmap,
-                 char *filename,
+                 const char *filename,
                  struct afp_file_info *fp);
 
 int afp_read(struct afp_volume * volume, unsigned short forkid,
@@ -1133,15 +1158,15 @@ int afp_createdir(struct afp_volume * volume, unsigned int dirid,
                   const char *pathname, unsigned int *did_p);
 
 int afp_delete(struct afp_volume * volume,
-               unsigned int dirid, char *pathname);
+               unsigned int dirid, const char *pathname);
 
 int afp_copyfile(struct afp_volume * volume,
-                 unsigned int srcdid, char *srcname,
-                 unsigned int dstdid, char *dstname);
+                 unsigned int srcdid, const char *srcname,
+                 unsigned int dstdid, const char *dstname);
 
 
 int afp_createfile(struct afp_volume * volume, unsigned char flag,
-                   unsigned int did, char *pathname);
+                   unsigned int did, const char *pathname);
 
 int afp_write(struct afp_volume * volume, unsigned short forkid,
               unsigned char flag, uint32_t offset, uint32_t reqcount,

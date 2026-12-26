@@ -587,6 +587,26 @@ void close_unclosed_forks(struct afp_server *server)
 }
 
 /*!
+ * @brief Keep a fork whose close never left, for a reconnect to close
+ *
+ * @param[in,out] server   server of the fork's session
+ * @param[in]     session  the session generation that gave the fork
+ * @param[in]     forkid   the fork's number
+ */
+void close_fork_unsent(struct afp_server *server, unsigned int session,
+                       unsigned short forkid)
+{
+    keep_unclosed_fork(server, forkid, session);
+
+    /* A reconnect that ended meanwhile missed this fork. */
+    if (!afp_server_reconnect_is_in_progress(server)
+            && __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
+            == SERVER_STATE_CONNECTED) {
+        close_unclosed_forks(server);
+    }
+}
+
+/*!
  * @brief Close an open fork, keeping it for later if the close never leaves
  *
  * An unsent close leaves the fork open in a session a reconnect may continue;
@@ -607,14 +627,7 @@ int close_fork(struct afp_volume *volume, const struct afp_file_info *fp,
                            flags);
 
     if (rc == AFP_NEVER_LEFT) {
-        keep_unclosed_fork(server, forkid, session);
-
-        /* A reconnect that ended meanwhile missed this fork. */
-        if (!afp_server_reconnect_is_in_progress(server)
-                && __atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
-                == SERVER_STATE_CONNECTED) {
-            close_unclosed_forks(server);
-        }
+        close_fork_unsent(server, session, forkid);
     }
 
     return rc;

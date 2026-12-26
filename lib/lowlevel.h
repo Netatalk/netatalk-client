@@ -15,6 +15,8 @@
 
 int ll_wire_name(const struct afp_volume *volume, const char *name,
                  char *afp_name);
+void ll_entry_bitmaps(const struct afp_volume *volume,
+                      unsigned int *filebitmap, unsigned int *dirbitmap);
 int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
                      const char *const *names, unsigned int count,
                      struct afp_dirent *entries, int *results);
@@ -43,8 +45,10 @@ int ll_write(struct afp_volume * volume,
              const char *data, size_t size, off_t offset, int append,
              struct afp_file_info * fp, size_t *totalwritten);
 
+int ll_wait_out_reconnect(struct afp_volume *volume);
+
 int ll_createfile(struct afp_volume * volume, unsigned int did,
-                  char *basename);
+                  const char *name, const char *basename);
 
 int ll_openfork_errno(int rc);
 
