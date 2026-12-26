@@ -538,6 +538,45 @@ int afp_readext_reply(struct afp_server *server _U_,
 }
 
 /*!
+ * @brief Parse an FPGetFileDirParms reply into a record and a name
+ *
+ * @param[in]  server     the server, for the dates
+ * @param[in]  buf        the reply
+ * @param[in]  size       its length
+ * @param[out] e          the record to fill
+ * @param[out] name       receives the name, or NULL
+ * @param[in]  name_size  bytes of name
+ * @returns 0, or non-zero for an error reply or a malformed one
+ */
+static int params_reply(struct afp_server *server, char *buf,
+                        unsigned int size, struct afp_dirent *e, char *name,
+                        size_t name_size)
+{
+    struct {
+        struct dsi_header header __attribute__((__packed__));
+        uint16_t filebitmap;
+        uint16_t dirbitmap;
+        uint8_t isdir;
+        uint8_t pad;
+    }  __attribute__((__packed__)) * reply_packet = (void *) buf;
+
+    if (size < sizeof(*reply_packet)) {
+        return -1;
+    }
+
+    if (reply_packet->header.return_code.error_code) {
+        return reply_packet->header.return_code.error_code;
+    }
+
+    return parse_reply_block(server, buf + sizeof(*reply_packet),
+                             size - sizeof(*reply_packet),
+                             reply_packet->isdir,
+                             ntohs(reply_packet->filebitmap),
+                             ntohs(reply_packet->dirbitmap), e, name,
+                             name_size) < 0 ? -1 : 0;
+}
+
+/*!
  * @brief Parse an FPGetFileDirParms reply into a record
  *
  * @param[in]  server  the server, for the dates
@@ -550,34 +589,7 @@ int afp_getfiledirparms_reply(struct afp_server *server, char *buf,
                               unsigned int size,
                               void *other)
 {
-    struct {
-        struct dsi_header header __attribute__((__packed__));
-        uint16_t filebitmap;
-        uint16_t dirbitmap;
-        uint8_t isdir;
-        uint8_t pad;
-    }  __attribute__((__packed__)) * reply_packet = (void *) buf;
-    struct afp_dirent *e = other;
-
-    if (size < sizeof(*reply_packet)) {
-        return -1;
-    }
-
-    if (reply_packet->header.return_code.error_code) {
-        return reply_packet->header.return_code.error_code;
-    }
-
-    if (parse_reply_block(server,
-                          buf + (sizeof(*reply_packet)),
-                          size - sizeof(*reply_packet),
-                          reply_packet->isdir,
-                          ntohs(reply_packet->filebitmap),
-                          ntohs(reply_packet->dirbitmap),
-                          e, NULL, 0) < 0) {
-        return -1;
-    }
-
-    return 0;
+    return params_reply(server, buf, size, other, NULL, 0);
 }
 
 
@@ -664,6 +676,153 @@ int afp_getfiledirparms(struct afp_volume *volume, unsigned int did,
     }
 
     return afpc_dsi_send(volume->server, frame, len, afpGetFileDirParms, e);
+}
+
+/* Where a reply that names its object goes */
+struct named_reply {
+    struct afp_dirent *e;
+    char *name;
+    size_t size;
+};
+
+/*!
+ * @brief Parse an FPGetFileDirParms reply into a record, keeping the name
+ *
+ * @param[in]  server  the server, for the dates
+ * @param[in]  buf     the reply
+ * @param[in]  size    its length
+ * @param[out] other   the struct named_reply to fill
+ * @returns 0, or non-zero for an error reply or a malformed one
+ */
+static int named_params_reply(struct afp_server *server, char *buf,
+                              unsigned int size, void *other)
+{
+    struct named_reply *out = other;
+    return params_reply(server, buf, size, out->e, out->name, out->size);
+}
+
+/*!
+ * @brief Read one object's parameters and name with FPGetFileDirParms
+ *
+ * An object named by its number as the directory ID with an empty path, the
+ * macOS client's form, answers with its parent and name where asked.
+ *
+ * @param[in]  volume      volume of the object
+ * @param[in]  did         its directory, or its own number
+ * @param[in]  filebitmap  parameters to read for a file
+ * @param[in]  dirbitmap   parameters to read for a directory
+ * @param[in]  pathname    AFP name of the object in did, or ""
+ * @param[out] e           receives them
+ * @param[out] name        receives the name where a bitmap asks for it
+ * @param[in]  size        bytes of name
+ * @returns the server's AFP result, -EINVAL without a pathname, -ENAMETOOLONG
+ *          for a frame past AFP_FRAME_MAX, or the send's error
+ */
+int afp_getfiledirparms_named(struct afp_volume *volume, unsigned int did,
+                              unsigned int filebitmap, unsigned int dirbitmap,
+                              const char *pathname, struct afp_dirent *e,
+                              char *name, size_t size)
+{
+    char frame[AFP_FRAME_MAX];
+    struct named_reply out = { e, name, size };
+    int len = afp_getfiledirparms_request(volume, did, filebitmap, dirbitmap,
+                                          pathname, frame, sizeof(frame));
+
+    if (len < 0) {
+        return len;
+    }
+
+    return afpc_dsi_send_with_reply(volume->server, frame, len,
+                                    afpGetFileDirParms, &out,
+                                    named_params_reply, NULL);
+}
+
+/*!
+ * @brief Parse an FPGetForkParms or FPResolveID reply into a record and a name
+ *
+ * @param[in]  server     the server, for the dates
+ * @param[in]  buf        the reply
+ * @param[in]  size       its length
+ * @param[out] e          the record to fill
+ * @param[out] name       receives the name, or NULL
+ * @param[in]  name_size  bytes of name
+ * @returns 0, or non-zero for an error reply or a malformed one
+ */
+int afp_file_params_reply(struct afp_server *server, char *buf,
+                          unsigned int size, struct afp_dirent *e, char *name,
+                          size_t name_size)
+{
+    const struct {
+        struct dsi_header header __attribute__((__packed__));
+        uint16_t bitmap;
+    }  __attribute__((__packed__)) * reply_packet = (void *) buf;
+
+    if (size < sizeof(*reply_packet)) {
+        return -1;
+    }
+
+    if (reply_packet->header.return_code.error_code) {
+        return reply_packet->header.return_code.error_code;
+    }
+
+    return parse_reply_block(server, buf + sizeof(*reply_packet),
+                             size - sizeof(*reply_packet), 0,
+                             ntohs(reply_packet->bitmap), 0, e, name,
+                             name_size) < 0 ? -1 : 0;
+}
+
+/*!
+ * @brief Parse an FPResolveID reply into a record, keeping the name
+ *
+ * @param[in]  server  the server, for the dates
+ * @param[in]  buf     the reply
+ * @param[in]  size    its length
+ * @param[out] other   the struct named_reply to fill
+ * @returns 0, or non-zero for an error reply or a malformed one
+ */
+static int resolveid_reply(struct afp_server *server, char *buf,
+                           unsigned int size, void *other)
+{
+    struct named_reply *out = other;
+    return afp_file_params_reply(server, buf, size, out->e, out->name,
+                                 out->size);
+}
+
+/*!
+ * @brief Read a file's parameters by its File ID with FPResolveID
+ *
+ * @param[in]  volume      volume of the file
+ * @param[in]  fileid      its File ID, the node ID
+ * @param[in]  filebitmap  parameters to read
+ * @param[out] e           receives them
+ * @param[out] name        receives its name where filebitmap asks for one
+ * @param[in]  size        bytes of name
+ * @returns the server's AFP result, or the send's error
+ */
+int afp_resolveid(struct afp_volume *volume, unsigned int fileid,
+                  unsigned int filebitmap, struct afp_dirent *e, char *name,
+                  size_t size)
+{
+    struct {
+        struct dsi_header dsi_header __attribute__((__packed__));
+        uint8_t command;
+        uint8_t pad;
+        uint16_t volid;
+        uint32_t fileid;
+        uint16_t bitmap;
+    }  __attribute__((__packed__)) request;
+    struct dsi_header hdr;
+    struct named_reply out = { e, name, size };
+    afpc_dsi_setup_header(volume->server, &hdr, DSI_DSICommand);
+    memcpy(&request.dsi_header, &hdr, sizeof(struct dsi_header));
+    request.command = afpResolveID;
+    request.pad = 0;
+    request.volid = htons(volume->volid);
+    request.fileid = htonl(fileid);
+    request.bitmap = htons((uint16_t) filebitmap);
+    return afpc_dsi_send_with_reply(volume->server, (char *) &request,
+                                    (int) sizeof(request), afpResolveID,
+                                    &out, resolveid_reply, NULL);
 }
 
 /*!

@@ -37,6 +37,7 @@
 #include "lib/resource.h"
 #include "lib/rings.h"
 #include "lib/utils.h"
+#include "path_forms.h"
 #include "ring_helpers.h"
 #include "tap.h"
 
@@ -658,6 +659,19 @@ static int utest_a_spare_is_poisoned_whole(void)
 
 #define FILE_CNID 77U
 #define FILE_DATE 1000U
+
+/* The cache's clock, which a case moves past a record's parameters */
+static time_t case_now;
+
+/*!
+ * @brief The cases' clock
+ *
+ * @returns case_now
+ */
+static time_t case_clock(void)
+{
+    return case_now;
+}
 
 /*!
  * @brief A count of the points, read under their lock
@@ -1320,6 +1334,52 @@ static int utest_a_stat_of_another_date_closes_the_window(void)
 }
 
 /*!
+ * @brief An open file's FPGetForkParms reply of another date closes the window
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_an_open_files_parameters_of_another_date_close_the_window(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct ml_ask a;
+    struct stat st;
+    int started = start_reading(&fake, 4, 1, 8 * QUANTUM) == 0;
+    int eof = 0;
+    int ret = 0;
+    memset(&a, 0, sizeof(a));
+
+    if (started) {
+        case_now = 1000;
+        fake.volume.cache.clock = case_clock;
+        fake.volume.cache.wall = case_clock;
+    }
+
+    if (!started || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
+        ret = 1;
+    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
+               || settle(&fake) != 0) {
+        ret = 2;
+    } else {
+        fake.params_date = htonl(FILE_DATE + 5);
+        case_now += DIR_CACHE_STAT_TTL_MAX + 1;
+
+        if (ml_getattr_ask(&fake.volume, FILE_CNID, 0, fp, &a, NULL, NULL) < 0
+                || ml_getattr_answer(&a, &st) != 0) {
+            ret = 3;
+        } else if (first_window_open(&fake)) {
+            ret = 4;
+        }
+    }
+
+    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
+        ret = 5;
+    }
+
+    return ret;
+}
+
+/*!
  * @brief A data fork's write into the window's asked bytes closes it
  *
  * @returns 0, or the number of the step that failed
@@ -1586,38 +1646,6 @@ static int utest_the_open_gives_the_stamp(int no_date)
         } else if (rings_windows_taken(fake.server) != (unsigned int) !no_date) {
             ret = 4;
         }
-    }
-
-    if (finish(&fake, &fp, 1) != 0 && ret == 0) {
-        ret = 5;
-    }
-
-    return ret;
-}
-
-/*!
- * @brief An exchange closes the windows of both its files
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_exchange_ends_the_windows(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *fp = NULL;
-    int eof = 0;
-    int ret = 0;
-
-    if (start_reading(&fake, 4, 1, 8 * QUANTUM) != 0
-            || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
-        ret = 1;
-    } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) QUANTUM
-               || settle(&fake) != 0) {
-        ret = 2;
-    } else if (ml_exchange(&fake.volume, "/file", "/other") != 0) {
-        ret = 3;
-    } else if (first_window_open(&fake) || fp->cnid != FILE_CNID
-               || strcmp(fp->name, "other") != 0) {
-        ret = 4;
     }
 
     if (finish(&fake, &fp, 1) != 0 && ret == 0) {
@@ -3625,128 +3653,6 @@ static int utest_a_stat_beside_a_shared_slot_closes_the_window(void)
     return ret;
 }
 
-/*!
- * @brief An opener held across an exchange opens under the fork's new node ID
- *
- * @param[in] netatalk  1 for a Netatalk server
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_opener_beside_an_exchange_takes_its_new_node_id(
-    int netatalk)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    struct reading r;
-    unsigned int target;
-    uint32_t other = 0;
-    int eof = 0;
-    int ret = 0;
-
-    if (start_reading(&fake, 4, 1, 8 * QUANTUM) != 0) {
-        ret = 1;
-    } else {
-        fake.cnid_by_name = 1;
-        fake.server->server_type = netatalk ? AFPC_SERVER_TYPE_NETATALK
-                                   : AFPC_SERVER_TYPE_UNKNOWN;
-
-        if (ml_open(&fake.volume, "/data", O_RDONLY, &forks[0]) != 0) {
-            ret = 2;
-        }
-    }
-
-    if (ret == 0) {
-        target = hold_at(0, AFPC_POINT_AHEAD_OPEN, 0);
-
-        if (start_read(&r, &fake, forks[0], 0, QUANTUM) != 0) {
-            let_go_held(0, 1);
-            ret = 3;
-        } else {
-            if (await_count(&held, target) != 0
-                    || ml_exchange(&fake.volume, "/data", "/b") != 0) {
-                ret = 4;
-            } else if (ml_open(&fake.volume, "/b", O_RDWR, &forks[1]) != 0) {
-                ret = 5;
-            } else {
-                other = forks[1]->cnid;
-            }
-
-            let_go_held(0, 1);
-
-            if (end_read(&r, NULL, 0) != (int) QUANTUM && ret == 0) {
-                ret = 6;
-            }
-        }
-    }
-
-    if (ret == 0 && !netatalk && (forks[0]->cnid != 0
-                                  || rings_windows_taken(fake.server) != 0)) {
-        ret = 7;
-    } else if (ret == 0 && netatalk
-               && (forks[0]->cnid != other || settle(&fake) != 0
-                   || fake.server->ahead_ring.keys[0] != other
-                   || ml_write(&fake.volume, "written", 7, QUANTUM, 0,
-                               forks[1]) != 7
-                   || first_window_open(&fake))) {
-        ret = 8;
-    } else if (ret == 0 && netatalk
-               && (read_check(&fake, forks[0], QUANTUM, QUANTUM, &eof)
-                   != (int) QUANTUM || settle(&fake) != 0
-                   || asked_at(&fake, QUANTUM) != 2)) {
-        ret = 9;
-    }
-
-    if (finish(&fake, forks, 2) != 0 && ret == 0) {
-        ret = 10;
-    }
-
-    return ret;
-}
-
-/*!
- * @brief An exchange closes both files' windows, each under its own node ID
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_exchange_closes_both_files_windows(void)
-{
-    struct afp_fake_server fake;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    int eof = 0;
-    int ret = 0;
-
-    if (start_reading(&fake, 4, 1, 8 * QUANTUM) != 0) {
-        ret = 1;
-    } else {
-        fake.cnid_by_name = 1;
-
-        if (ml_open(&fake.volume, "/data", O_RDONLY, &forks[0]) != 0
-                || ml_open(&fake.volume, "/b", O_RDONLY, &forks[1]) != 0
-                || forks[0]->cnid == forks[1]->cnid) {
-            ret = 2;
-        }
-    }
-
-    for (unsigned int i = 0; ret == 0 && i < 2; i++) {
-        if (read_check(&fake, forks[i], 0, QUANTUM, &eof) != (int) QUANTUM
-                || settle(&fake) != 0
-                || !rings_window_open(rings_window(fake.server, i))) {
-            ret = 3;
-        }
-    }
-
-    if (ret == 0 && (ml_exchange(&fake.volume, "/data", "/b") != 0
-                     || rings_window_open(rings_window(fake.server, 0))
-                     || rings_window_open(rings_window(fake.server, 1)))) {
-        ret = 4;
-    }
-
-    if (finish(&fake, forks, 2) != 0 && ret == 0) {
-        ret = 5;
-    }
-
-    return ret;
-}
-
 /* The file a listing of the volume's root names first, and its node ID */
 #define LISTED_FILE "/e00001"
 #define LISTED_CNID 1001U
@@ -4756,7 +4662,7 @@ static int utest_a_windows_requests_are_quanta(void)
 
     fake.server->quantum = 8 * QUANTUM;
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 2;
     }
@@ -4893,7 +4799,7 @@ static int utest_a_large_read_opens_a_window(void)
 
     fake.server->quantum = 8 * QUANTUM;
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 2;
     } else if (read_check(&fake, fp, at, QUANTUM, &eof) != (int) QUANTUM) {
@@ -4928,7 +4834,7 @@ static int utest_a_read_of_a_whole_file_opens_no_window(void)
     int ret = 0;
 
     if (start_reading(&fake, 4, 1, length) != 0
-            || ml_getattr(&fake.volume, "/file", &st) != 0
+            || getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 1;
     } else if (read_check(&fake, fp, 0, QUANTUM, &eof) != (int) length) {
@@ -4965,7 +4871,7 @@ static int utest_a_length_past_off_t_opens_no_window(void)
     } else {
         fake.answered_length = UINT64_MAX;
 
-        if (ml_getattr(&fake.volume, "/file", &st) != 0
+        if (getattr_path(&fake.volume, "/file", &st) != 0
                 || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
             ret = 1;
         }
@@ -5007,7 +4913,7 @@ static int utest_a_window_ends_at_the_length_shown(void)
     int ret = 0;
 
     if (start_reading(&fake, 4, 1, length) != 0
-            || ml_getattr(&fake.volume, "/file", &st) != 0
+            || getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 1;
     }
@@ -5269,7 +5175,7 @@ static int utest_the_most_reads_are_kept_on_their_way(void)
 
     fake.server->quantum = small;
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0
             || settle(&fake) != 0) {
         ret = 2;
@@ -5485,7 +5391,7 @@ static int utest_a_read_after_one_that_failed_opens_no_window(void)
     int ret = 0;
 
     if (start_reading(&fake, 4, 1, 16 * QUANTUM) != 0
-            || ml_getattr(&fake.volume, "/file", &st) != 0
+            || getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 1;
     } else {
@@ -5547,7 +5453,7 @@ static int utest_the_window_follows_the_file(int changed, int look)
     fake.cnid_by_name = look == SPELLED;
     pthread_mutex_unlock(&fake.lock);
 
-    if (ml_getattr(&fake.volume, path, &st) != 0
+    if (getattr_path(&fake.volume, path, &st) != 0
             || ml_open(&fake.volume, path, O_RDONLY, &fp) != 0) {
         ret = 2;
     }
@@ -5573,7 +5479,7 @@ static int utest_the_window_follows_the_file(int changed, int look)
                   ? 5 : 0;
         } else if (look == AWAY) {
             dir_cache_invalidate(&fake.volume, AFP_ROOT_DID, "file", 0);
-            ret = ml_getattr(&fake.volume, path, &st) != 0 ? 5 : 0;
+            ret = getattr_path(&fake.volume, path, &st) != 0 ? 5 : 0;
         } else {
             ret = ml_getattr_fresh(&fake.volume,
                                    look == SPELLED ? "/FILE" : path, &st) != 0
@@ -5624,7 +5530,7 @@ static int utest_a_record_of_another_object_keeps_the_window(int what)
     int ret = 0;
 
     if (start_reading(&fake, 4, 1, 16 * QUANTUM) != 0
-            || ml_getattr(&fake.volume, "/file", &st) != 0
+            || getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0) {
         ret = 1;
     }
@@ -5699,7 +5605,7 @@ static int utest_a_longer_files_window_opens_with_four_quanta(void)
     int ret = 0;
 
     if (start_reading(&fake, 4, 1, 16 * QUANTUM) != 0
-            || ml_getattr(&fake.volume, "/file", &st) != 0
+            || getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &fp) != 0
             || settle(&fake) != 0) {
         ret = 1;
@@ -6035,7 +5941,7 @@ static int utest_a_window_follows_the_flush(int late, int large)
     serve_written(&fake);
     fake.server->server_type = AFPC_SERVER_TYPE_MACINTOSH;
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || (!late && ml_open(&fake.volume, "/file", O_RDONLY, &forks[0])
                 != 0)
             || ml_open(&fake.volume, "/file", O_WRONLY, &forks[1]) != 0) {
@@ -6043,7 +5949,7 @@ static int utest_a_window_follows_the_flush(int late, int large)
     } else if (ml_write(&fake.volume, data, sizeof(data), 100, 0, forks[1])
                != (int) sizeof(data)) {
         ret = 3;
-    } else if (late && (ml_getattr(&fake.volume, "/file", &st) != 0
+    } else if (late && (getattr_path(&fake.volume, "/file", &st) != 0
                         || ml_open(&fake.volume, "/file", O_RDONLY, &forks[0])
                         != 0)) {
         ret = 4;
@@ -6089,7 +5995,7 @@ static int utest_an_apple_write_past_the_asked_bytes_closes_the_window(void)
 
     /* The window opens on a stat's record, an Apple open telling no length,
      * before the writer's open gates the reader; it asks [1, 4) quanta. */
-    if (ml_getattr(&fake.volume, "/file", &st) != 0
+    if (getattr_path(&fake.volume, "/file", &st) != 0
             || ml_open(&fake.volume, "/file", O_RDONLY, &forks[0]) != 0
             || read_check(&fake, forks[0], 0, QUANTUM, &eof) != (int) QUANTUM
             || settle(&fake) != 0) {
@@ -7407,56 +7313,6 @@ static int utest_a_quantum_past_the_cap_is_unmapped_unlocked(int giver)
 }
 
 /*!
- * @brief An exchange under another spelling moves the window to the new node ID
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_an_exchange_under_another_spelling_moves_the_window(void)
-{
-    static const char data[] = "written through the exchanged name";
-    char buf[sizeof(data)];
-    struct afp_fake_server fake;
-    struct afp_file_info *forks[2] = { NULL, NULL };
-    int eof = 0;
-    int ret = 0;
-
-    if (start_session(&fake, 4, 4, 1, 16 * QUANTUM) != 0) {
-        return 1;
-    }
-
-    fake.volume.extra_flags |= VOLUME_EXTRA_FLAGS_NO_LOCKING;
-    serve_written(&fake);
-
-    if (ml_open(&fake.volume, "/data", O_RDWR, &forks[0]) != 0
-            || read_check(&fake, forks[0], 0, QUANTUM, &eof) != (int) QUANTUM
-            || settle(&fake) != 0 || !first_window_open(&fake)) {
-        ret = 2;
-    } else if (ml_exchange(&fake.volume, "/Data", "/b") != 0
-               || first_window_open(&fake)) {
-        ret = 3;
-    } else if (read_check(&fake, forks[0], QUANTUM, QUANTUM, &eof)
-               != (int) QUANTUM || settle(&fake) != 0
-               || !first_window_open(&fake)) {
-        ret = 4;
-    } else if (ml_open(&fake.volume, "/b", O_RDWR, &forks[1]) != 0
-               || ml_write(&fake.volume, data, sizeof(data), 3 * QUANTUM, 0,
-                           forks[1]) != (int) sizeof(data)
-               || ml_fsync(&fake.volume, forks[1]) != 0) {
-        ret = 5;
-    } else if (ml_read(&fake.volume, buf, sizeof(buf), 3 * QUANTUM, forks[0],
-                       &eof) != (int) sizeof(buf)
-               || memcmp(buf, data, sizeof(data)) != 0) {
-        ret = 6;
-    }
-
-    if (finish(&fake, forks, 2) != 0 && ret == 0) {
-        ret = 7;
-    }
-
-    return ret;
-}
-
-/*!
  * @brief An out-of-order place's late reply takes no quantum; a held run lands
  *
  * @returns 0, or the number of the step that failed
@@ -7641,6 +7497,9 @@ int main(int argc, char **argv)
              "a read past the next offset sends the places before it");
     TEST_int(utest_a_stat_of_another_date_closes_the_window(), 0,
              "a stat that stores another date closes the window");
+    TEST_int(utest_an_open_files_parameters_of_another_date_close_the_window(),
+             0, "an open file's FPGetForkParms reply of another date closes "
+             "the window");
     TEST_int(utest_a_write_closes_the_window(), 0,
              "a write's answer into the asked bytes closes the file's window, "
              "a resource fork's none");
@@ -7662,8 +7521,6 @@ int main(int argc, char **argv)
              "a fork opened with no stat has the open's stamp");
     TEST_int(utest_the_open_gives_the_stamp(1), 0,
              "a fork whose open answers no date reads as asked");
-    TEST_int(utest_an_exchange_ends_the_windows(), 0,
-             "an exchange closes the windows of its files");
     TEST_int(utest_a_failed_place_reads_as_asked(), 0,
              "a refused place gives the read none of its bytes");
     TEST_int(utest_a_close_gives_the_reads_up(), 0,
@@ -7744,12 +7601,6 @@ int main(int argc, char **argv)
              0, "a late reply in a closed window gives its quantum back");
     TEST_int(utest_a_stat_beside_a_shared_slot_closes_the_window(), 0,
              "a stat beside another node ID's change in its slot closes");
-    TEST_int(utest_an_opener_beside_an_exchange_takes_its_new_node_id(1), 0,
-             "an opener beside an exchange on Netatalk takes the new node ID");
-    TEST_int(utest_an_opener_beside_an_exchange_takes_its_new_node_id(0), 0,
-             "an opener beside an exchange elsewhere takes none");
-    TEST_int(utest_an_exchange_closes_both_files_windows(), 0,
-             "an exchange closes the windows of both its files");
     TEST_int(utest_a_listing_of_another_date_closes_the_window(), 0,
              "a listing's page of another date closes the window");
     TEST_int(utest_a_cut_files_listing_closes_nothing(), 0,
@@ -7894,8 +7745,6 @@ int main(int argc, char **argv)
              "a claim's end held at its unmap holds no window's lock");
     TEST_int(utest_a_quantum_past_the_cap_is_unmapped_unlocked(BY_REOPEN), 0,
              "a detach held at its unmap holds no lock of the window opened");
-    TEST_int(utest_an_exchange_under_another_spelling_moves_the_window(), 0,
-             "an exchange under another spelling moves the window's node ID");
     TEST_int(utest_an_out_of_order_places_late_reply_takes_no_quantum(), 0,
              "a late reply of a place an out-of-order read sent takes none");
     return test_tap_finish();

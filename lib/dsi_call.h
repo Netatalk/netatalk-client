@@ -50,6 +50,10 @@ struct dsi_call {
     int result;  /*!< the reply's result, or the failure that ended it */
     int done;    /*!< 1 once result is final */
     struct dsi_post *armed;  /*!< the post its end queues, or NULL */
+    /*! the owner's work at the call's end, after the state lock; or NULL */
+    void (*finish)(void *owner);
+    void *owner;                      /*!< the finish's argument */
+    struct dsi_call *finish_next;     /*!< the next on the list of finishes */
 };
 
 #define DSI_SEND_NO_RECONNECT 0x01U
@@ -85,6 +89,8 @@ int afpc_dsi_call_wait(struct afp_server *server, struct dsi_call *call);
 int afpc_dsi_call_done(struct afp_server *server,
                        const struct dsi_call *call);
 void afpc_dsi_call_give_up(struct afp_server *server, struct dsi_call *call);
+int afpc_dsi_call_arm_finish(struct afp_server *server, struct dsi_call *call,
+                             void (*finish)(void *owner), void *owner);
 
 void afpc_dsi_post_init(struct dsi_post *post, unsigned int number);
 void afpc_dsi_post_arm(struct afp_server *server, struct dsi_post *post,

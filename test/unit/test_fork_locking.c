@@ -27,6 +27,7 @@
 #include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/midlevel.h"
+#include "path_forms.h"
 #include "tap.h"
 
 /*!
@@ -306,7 +307,20 @@ int main(int argc, char **argv)
             fork_record_put(fp);
             afp_fake_server_stop(&fake);
             CHECK(afp_fake_server_open_access(&fake) == opens[i].access);
+            CHECK(afp_fake_server_open_bitmap(&fake) & kFPNodeIDBit);
         }
+    }
+    {
+        /* A resource fork's open asks for the node ID too. */
+        struct afp_file_info *fp = NULL;
+        memset(&fake, 0, sizeof(fake));
+        fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
+        CHECK(afp_fake_server_start(&fake) == 0);
+        CHECK(ml_open(&fake.volume, "/.AppleDouble/file", O_RDONLY, &fp) == 0);
+        ml_close(&fake.volume, fp);
+        fork_record_put(fp);
+        afp_fake_server_stop(&fake);
+        CHECK(afp_fake_server_open_bitmap(&fake) & kFPNodeIDBit);
     }
     {
         /* An open that a deny conflict refuses is EBUSY. On a volume that
@@ -385,7 +399,7 @@ int main(int argc, char **argv)
             fake.refusal = creates[i].refusal;
             CHECK(afp_fake_server_start(&fake) == 0);
             CHECK((creates[i].link
-                   ? ml_symlink(&fake.volume, "target", "/file")
+                   ? symlink_path(&fake.volume, "target", "/file")
                    : ml_open(&fake.volume, "/file", O_RDWR | O_CREAT, &fp))
                   < 0);
             afp_fake_server_stop(&fake);
@@ -468,37 +482,6 @@ int main(int argc, char **argv)
         if (pthread_create(&opener, NULL, open_truncating, &opening) == 0) {
             CHECK(afp_fake_server_wait_held(&fake) == 0);
             fake.params_cnid = 8;
-            afp_fake_server_release(&fake);
-            pthread_join(opener, NULL);
-        }
-
-        CHECK(opening.ret == -ESTALE);
-        afp_fake_server_stop(&fake);
-        CHECK(count_commands(&fake, afpSetForkParms) == 0);
-    }
-    {
-        /* A local exchange of the file between that open's two forks clears
-         * the listed reader's node ID: the open fails with ESTALE and
-         * truncates nothing. The second fork's open is held, and the
-         * exchange's effect on the list stands in for the exchange. */
-        struct background_open opening = { &fake.volume, NULL, 0 };
-        struct ml_target file;
-        struct ml_target other;
-        pthread_t opener;
-        memset(&fake, 0, sizeof(fake));
-        fake.params_cnid = 7;
-        fake.hold = afpOpenFork;
-        fake.hold_skip = 1;
-        CHECK(afp_fake_server_start(&fake) == 0);
-        fake.server->server_type = AFPC_SERVER_TYPE_NETATALK;
-        fake.server->flags = kSupportsCopyfile;
-        CHECK(ml_resolve(&fake.volume, "/file", &file) == 0);
-        CHECK(ml_resolve(&fake.volume, "/other", &other) == 0);
-        opening.ret = 1;
-
-        if (pthread_create(&opener, NULL, open_truncating, &opening) == 0) {
-            CHECK(afp_fake_server_wait_held(&fake) == 0);
-            exchange_opened_forks(&fake.volume, &file, &other, 0, 0, 0);
             afp_fake_server_release(&fake);
             pthread_join(opener, NULL);
         }

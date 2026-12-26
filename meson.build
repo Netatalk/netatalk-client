@@ -143,28 +143,20 @@ gcrypt_dep = dependency('libgcrypt', version: '>=1.6.0', required: false)
 # Preserve normal include precedence elsewhere: on macOS, -isystem lets
 # /usr/local/include/fuse.h (a FUSE 2 shim) shadow the FUSE 3 headers.
 fuse_include_type = host_os == 'linux' ? 'system' : 'preserve'
+# 3.2 brought the session loop's configuration, which the front end passes.
 fuse_dep = dependency(
     'fuse3',
-    version: '>=3.0.0',
+    version: '>=3.2.0',
     required: false,
     include_type: fuse_include_type,
 )
-if not fuse_dep.found() or get_option('force-fuse-v2')
-    fuse_dep = dependency(
-        'fuse',
-        version: '>=2.9.0',
-        required: false,
-        include_type: fuse_include_type,
-    )
-endif
 
 # The macFUSE installer is not relocatable: its libraries and pkg-config files
 # live under /usr/local on every Mac, while MacPorts' pkg-config searches only
 # /opt/local. Ask pkg-config again with macFUSE's directory before giving up.
 macfuse_pkgconfig_dir = '/usr/local/lib/pkgconfig'
 if host_os == 'darwin' and not fuse_dep.found() and pkgconfig_bin.found()
-    macfuse_names = get_option('force-fuse-v2') ? ['fuse'] : ['fuse3', 'fuse']
-    foreach macfuse_name : macfuse_names
+    foreach macfuse_name : ['fuse3']
         if fuse_dep.found()
             continue
         endif
@@ -178,8 +170,7 @@ if host_os == 'darwin' and not fuse_dep.found() and pkgconfig_bin.found()
             continue
         endif
         macfuse_version = macfuse_version.stdout().strip()
-        macfuse_wanted = macfuse_name == 'fuse3' ? '>=3.0.0' : '>=2.9.0'
-        if not macfuse_version.version_compare(macfuse_wanted)
+        if not macfuse_version.version_compare('>=3.2.0')
             continue
         endif
         fuse_dep = declare_dependency(
@@ -214,9 +205,9 @@ with_perf_tools = get_option('with-testsuite') and host_os == 'linux'
 
 if get_option('enable-fuse') and not with_fuse
     warning(
-        'The configure step found neither fuse3 >= 3.0.0 nor fuse >= 2.9.0, so the '
-        + 'build will omit afpfsd, mount_afpfs, and the afpc fs commands. Install '
-        + 'libfuse 3, or macFUSE on macOS, then run: meson setup --reconfigure '
+        'The configure step found no fuse3 >= 3.2.0, so the build will omit '
+        + 'afpfsd, mount_afpfs, and the afpc fs commands. Install libfuse 3, or '
+        + 'macFUSE on macOS, then run: meson setup --reconfigure '
         + meson.project_build_root(),
     )
 endif
@@ -332,108 +323,39 @@ if cc.has_header('attr/xattr.h')
 endif
 
 if with_fuse
-    fuse_version = fuse_dep.version()
-    if fuse_version.version_compare('>=3.0.0')
-        cflags += [
-            '-DHAVE_LIBFUSE',
-            '-DFUSE_USE_VERSION=35',
-        ]
-    else
-        cflags += [
-            '-DHAVE_LIBFUSE',
-            '-DFUSE_USE_VERSION=29',
-        ]
-    endif
-
-    # Detect FUSE capability: new readdir API with fuse_readdir_flags
-    # This tests if enum fuse_readdir_flags type exists (FUSE 3.3+)
-    fuse_readdir_flags_check = cc.compiles(
-        '''
-        #define FUSE_USE_VERSION 35
-        #include <fuse.h>
-        enum fuse_readdir_flags flags;
-    ''',
-        dependencies: fuse_dep,
-        name: 'FUSE enum fuse_readdir_flags',
-    )
-
-    # Detect FUSE capability: new function signatures with struct fuse_file_info *fi parameter
-    # This tests if a function with the new signature can be defined and used
-    fuse_file_info_ops_check = cc.compiles(
-        '''
-        #define FUSE_USE_VERSION 35
-        #include <fuse.h>
-
-        int chown_func(const char *path, uid_t uid, gid_t gid,
-                       struct fuse_file_info *fi) { return 0; }
-        int chmod_func(const char *path, mode_t mode,
-                       struct fuse_file_info *fi) { return 0; }
-        int truncate_func(const char *path, off_t offset,
-                          struct fuse_file_info *fi) { return 0; }
-    ''',
-        dependencies: fuse_dep,
-        name: 'FUSE new function signatures with file_info',
-    )
-
-    # Detect FUSE capability: new rename API with flags parameter
-    fuse_rename_flags_check = cc.compiles(
-        '''
-        #define FUSE_USE_VERSION 35
-        #include <fuse.h>
-        int rename_func(const char *from, const char *to,
-                        unsigned int flags) { return 0; }
-    ''',
-        dependencies: fuse_dep,
-        name: 'FUSE rename with flags parameter',
-    )
-
-    # Detect FUSE capability: new utimens API with file_info parameter
-    fuse_utimens_fi_check = cc.compiles(
-        '''
-        #define FUSE_USE_VERSION 35
-        #include <fuse.h>
-        int utimens_func(const char *path, const struct timespec tv[2],
-                         struct fuse_file_info *fi) { return 0; }
-    ''',
-        dependencies: fuse_dep,
-        name: 'FUSE utimens with file_info parameter',
-    )
-
-    # Define FUSE_NEW_API if we have the new API capabilities
-    # We consider it "new API" if all the new signatures are supported
-    if fuse_readdir_flags_check and fuse_file_info_ops_check and fuse_rename_flags_check and fuse_utimens_fi_check
-        cflags += '-DFUSE_NEW_API=1'
-    else
-        cflags += '-DFUSE_NEW_API=0'
-    endif
+    cflags += [
+        '-DHAVE_LIBFUSE',
+        '-DFUSE_USE_VERSION=35',
+    ]
 
     # From 3.4, libfuse passes copy_file_range(2) to the filesystem.
     if cc.has_member(
-        'struct fuse_operations',
+        'struct fuse_lowlevel_ops',
         'copy_file_range',
-        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse.h>',
+        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse_lowlevel.h>',
         dependencies: fuse_dep,
     )
         cflags += '-DHAVE_FUSE_COPY_FILE_RANGE=1'
-    endif
-
-    # libfuse 3 tells the kernel to drop the attributes it holds for a path.
-    if cc.has_function(
-        'fuse_invalidate_path',
-        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse.h>',
-        dependencies: fuse_dep,
-    )
-        cflags += '-DHAVE_FUSE_INVALIDATE_PATH=1'
     endif
 
     # libfuse 3.11 lets an open say that its close(2) needs no FLUSH.
     if cc.has_member(
         'struct fuse_file_info',
         'noflush',
-        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse.h>',
+        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse_lowlevel.h>',
         dependencies: fuse_dep,
     )
         cflags += '-DHAVE_FUSE_NOFLUSH=1'
+    endif
+
+    # A session that takes no interrupts says so at init, where libfuse has it.
+    if cc.has_member(
+        'struct fuse_conn_info',
+        'no_interrupt',
+        prefix: '#define FUSE_USE_VERSION 35\n#include <fuse_lowlevel.h>',
+        dependencies: fuse_dep,
+    )
+        cflags += '-DHAVE_FUSE_NO_INTERRUPT=1'
     endif
 endif
 

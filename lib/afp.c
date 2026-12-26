@@ -2058,7 +2058,8 @@ static enum held_end reconnect_held(struct afp_server *s, char *mesg,
     __atomic_store_n(&s->connect_state, SERVER_STATE_CONNECTED,
                      __ATOMIC_RELEASE);
     pthread_mutex_unlock(&server_list_mutex);
-    /* A connected connection's tickles change the loop's timeout. */
+    /* A connected connection's tickles change the loop's timeout, and its
+     * sends skip their own wakes (fill_slot()). */
     signal_main_thread();
     /* Before the outcome's hand-over: a reopen it lets go meets no kept
      * close's deny mode. */

@@ -448,6 +448,15 @@ int afp_dirent_to_stat(struct afp_volume *volume, const struct afp_dirent *e,
 #ifdef __APPLE__
     /* The Finder shows the birth time (stat_to_darwin_attr()). */
     stbuf->st_birthtimespec = create;
+
+    /* The Finder's invisible flag is the hidden flag; a pseudo-file has
+     * none of its own. */
+    if (e->kind == 0 && (e->valid & kFPFinderInfoBit)
+            && (((unsigned int)(unsigned char) e->finderinfo[8] << 8)
+                & AFP_FINDERINFO_FLAG_INVISIBLE)) {
+        stbuf->st_flags |= UF_HIDDEN;
+    }
+
 #endif
     return 0;
 }

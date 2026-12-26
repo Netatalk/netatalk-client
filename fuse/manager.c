@@ -94,11 +94,7 @@ static int self_pipe[2] = { -1, -1 };
 static volatile sig_atomic_t manager_terminated = 0;
 
 #ifdef __linux__
-#if FUSE_USE_VERSION >= 30
 #define FUSERMOUNT "fusermount3"
-#else
-#define FUSERMOUNT "fusermount"
-#endif
 #endif
 
 /*!

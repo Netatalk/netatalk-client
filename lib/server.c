@@ -151,7 +151,8 @@ struct afp_server *afp_server_complete_connection(
     __atomic_store_n(&server->connect_state, SERVER_STATE_CONNECTED,
                      __ATOMIC_RELEASE);
     afp_unlock_server_list();
-    /* A connected connection's tickles change the loop's timeout. */
+    /* A connected connection's tickles change the loop's timeout, and its
+     * sends skip their own wakes (fill_slot()). */
     signal_main_thread();
     return server;
 error:
