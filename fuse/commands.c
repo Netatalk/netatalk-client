@@ -819,13 +819,16 @@ static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
         return -1;
     }
 
-    if (stat(FUSE_DEVICE, &st)) {
+    if (getenv("AFP_TEST_NO_DEVICE")) {
+        memset(&st, 0, sizeof(st));
+    } else if (stat(FUSE_DEVICE, &st)) {
         log_for_client((void *)c, AFPFSD, LOG_ERR, "Could not find %s",
                        FUSE_DEVICE);
         return -1;
     }
 
-    if (access(FUSE_DEVICE, R_OK | W_OK) != 0) {
+    if (!getenv("AFP_TEST_NO_DEVICE")
+            && access(FUSE_DEVICE, R_OK | W_OK) != 0) {
         log_for_client((void *)c, AFPFSD, LOG_NOTICE,
                        "Incorrect permissions on %s, mode of device"
                        " is %o, uid/gid is %d/%d.  But your effective "

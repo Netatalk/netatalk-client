@@ -1,0 +1,54 @@
+name: macOS FUSE mount test (throwaway)
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  mount:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine
+        run: |
+          sw_vers; uname -a; csrutil status || true
+          systemextensionsctl list || true
+          kmutil showloaded --list-only 2>/dev/null | grep -v com.apple || true
+      - name: Install
+        run: |
+          brew update
+          brew install macfuse meson netatalk
+          ls /Library/Filesystems/macfuse.fs/Contents /Library/Filesystems/macfuse.fs/Contents/Resources || true
+      - name: Build the client
+        run: |
+          meson setup build -Dwith-testsuite=false
+          meson compile -C build
+          sudo meson install -C build
+      - name: Try the kernel extension
+        continue-on-error: true
+        run: |
+          sudo /Library/Filesystems/macfuse.fs/Contents/Resources/load_macfuse || echo "load_macfuse failed: $?"
+          kmutil showloaded --list-only 2>/dev/null | grep -i fuse || echo "no FUSE extension loaded"
+          ls -l /dev/macfuse* || true
+      - name: Enable the FSKit module
+        continue-on-error: true
+        run: sh macos-test/fskit.sh
+      - name: Start the server
+        run: sh macos-test/server.sh
+      - name: Test
+        run: sh macos-test/run.sh
+      - name: Logs
+        if: always()
+        run: |
+          ls -la ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports 2>/dev/null | tail -8
+          for f in /tmp/afpd.log /tmp/mount-*.log /tmp/afpfsd.log; do echo "=== $f"; tail -120 "$f" || true; done
+          log show --last 6m --predicate 'process == "fskitd" OR process == "fskit_agent" OR process CONTAINS[c] "macfuse" OR eventMessage CONTAINS[c] "macfuse"' --style compact 2>/dev/null | tail -150

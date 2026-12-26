@@ -1564,7 +1564,9 @@ static int reply_read(void *arg, const struct iovec *pieces,
     {
         const struct read_buffer *b = pthread_getspecific(read_key);
         size_t at = ml_pieces_copy(b->bytes, pieces, count);
-        return fuse_reply_buf(req, b->bytes, at);
+        int rc = fuse_reply_buf(req, b->bytes, at);
+        log_for_client(NULL, AFPFSD, LOG_DEBUG, "*** read reply %zu bytes rc=%d", at, rc);
+        return rc;
     }
 #else
 
@@ -2561,7 +2563,7 @@ static int direct_writes_hold(void)
     int release = getosreldate();
     return (release >= 1405000 && release < 1500000) || release >= 1501000;
 #else
-    return 0;
+    return getenv("AFP_TEST_DIRECT") != NULL;
 #endif
 }
 
