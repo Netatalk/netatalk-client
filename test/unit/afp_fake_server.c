@@ -1639,7 +1639,8 @@ static int answer(struct afp_fake_server *fake, int fd,
         }
     } else if (payload[0] == afpGetSrvrParms) {
         /* The server's time and its volumes, each its flags and its name. */
-        unsigned char *p = put32(data, 0);
+        unsigned char *p = data + sizeof(fake->server_time);
+        memcpy(data, &fake->server_time, sizeof(fake->server_time));
         *p++ = fake->second_volume ? 2 : 1;
         *p++ = 0;
         p = put_pascal(p, "vol");

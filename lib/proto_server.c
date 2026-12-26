@@ -15,7 +15,7 @@
  *
  * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: session.
- * Northbound: the session layer.
+ * Northbound: the session layer and the low level.
  * Southbound: the DSI layer.
  */
 
@@ -43,6 +43,39 @@ static int server_uses_local_time(const struct afp_server *server)
 {
     return server && server->using_version
            && server->using_version->av_number < 30;
+}
+
+/*!
+ * @brief A time the server's clock has passed: a sample's server time plus
+ *        the monotonic time since its arrival, less 1 s per 1,000 s since
+ *
+ * The sample trails the server's clock, counting whole seconds and arriving
+ * after its reply left; the margin allows each clock 500 ppm of drift.
+ *
+ * @param[in] s       the server, whose clock the monotonic time is read by
+ * @param[in] sample  its time_sample, loaded by the caller
+ * @returns sixteenths of a second since 1970, or INT64_MIN for no sample
+ */
+int64_t afp_server_time_passed(const struct afp_server *s, uint64_t sample)
+{
+    uint32_t now16;
+    int64_t age16;
+
+    if (sample == 0) {
+        return INT64_MIN;
+    }
+
+    now16 = (uint32_t)(s->monotonic() / AFP_SIXTEENTH_NS);
+    /* The low half counts sixteenths modulo 2^32; a reading in the sixteenth
+     * the arrival was rounded up to has no age yet. */
+    age16 = (int32_t)(now16 - (uint32_t) sample);
+
+    if (age16 < 0) {
+        age16 = 0;
+    }
+
+    return (int64_t)(sample >> 32) * AFP_SIXTEENTHS + age16
+           - (age16 + 999) / 1000;
 }
 
 /*!
@@ -177,6 +210,16 @@ int afp_getsrvrparms_reply(struct afp_server *server, char *msg,
          * in this reply. */
         server->time_offset = server->connect_time - time(NULL);
         server->connect_time -= server->time_offset;
+    }
+
+    if (afp_getsrvparm_reply->time != 0) {
+        uint64_t arrived = server->monotonic();
+        uint64_t sample = (uint64_t)(uint32_t) server->connect_time << 32
+                          | (uint32_t)((arrived + AFP_SIXTEENTH_NS - 1)
+                                       / AFP_SIXTEENTH_NS);
+        __atomic_store_n(&server->time_sample, sample, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&server->time_sample, 0, __ATOMIC_RELEASE);
     }
 
     if (something_is_attached(server, NULL) || something_is_mounted(server)) {

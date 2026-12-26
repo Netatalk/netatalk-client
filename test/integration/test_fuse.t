@@ -4821,6 +4821,336 @@ unmount_or_bail('fuse_write_behind: unmount succeeds');
     unmount_or_bail('fuse_read_ahead: unmount succeeds');
 }
 
+# Read a file whole.
+sub read_through {
+    my ($path) = @_;
+    my ($piece, $n);
+    sysopen(my $fh, $path, O_RDONLY) or BAIL_OUT("Cannot open $path: $!");
+    while ($n = sysread($fh, $piece, 1 << 20)) { }
+    defined $n or BAIL_OUT("Cannot read $path: $!");
+    close $fh;
+}
+
+# Read exactly $len bytes.
+sub read_on {
+    my ($fh, $len) = @_;
+    my $done = 0;
+    my $piece;
+
+    while ($done < $len) {
+        my $n = sysread($fh, $piece, $len - $done);
+        BAIL_OUT("Cannot read: $!") unless $n;
+        $done += $n;
+    }
+}
+
+# Write $len bytes of 'Z', which write_bytes() puts at none of these offsets,
+# into $path from $at, opened with O_CREAT and $flags.
+sub fill_at {
+    my ($path, $at, $len, $flags) = @_;
+    my ($run, $done) = ('Z' x (1 << 20), 0);
+    sysopen(my $fh, $path, O_WRONLY | O_CREAT | ($flags // 0)) or BAIL_OUT("Cannot open $path: $!");
+    sysseek($fh, $at, 0)                                       or BAIL_OUT("Cannot seek in $path: $!");
+
+    while ($done < $len) {
+        my $piece = $len - $done < 1 << 20 ? $len - $done : 1 << 20;
+        (syswrite($fh, $run, $piece) // -1) == $piece or BAIL_OUT("Cannot write to $path: $!");
+        $done += $piece;
+    }
+
+    close $fh or BAIL_OUT("Cannot close $path: $!");
+}
+
+# Change a fuse_kept_fresh case's file: on the server rename a file over it or
+# truncate it, else write over it through the mount or on the server's disk.
+sub change_case {
+    my ($case, $name) = @_;
+    my $server = "$SHARE_DIR/$name";
+    my $mount  = "$mnt_dir/$name";
+
+    if ($case eq 'renameover') {
+        rename("$server.new", $server) or BAIL_OUT("Cannot rename over $name: $!");
+    } elsif ($case eq 'truncate') {
+        truncate($server, 1 << 19) or BAIL_OUT("Cannot truncate $name: $!");
+    } elsif ($case eq 'otrunc') {
+        fill_at($mount, 0, 1 << 20, O_TRUNC);
+    } elsif ($case =~ /^ownwrite/) {
+        fill_at($mount, 0, 1 << 20);
+    } else {
+        fill_at($server, 0, 1 << 20);
+        sleep 2 if $case eq 'after2s';
+    }
+}
+
+sub at_a_second_start {
+    my $now = Time::HiRes::time();
+    Time::HiRes::sleep(1 - ($now - int($now)) + 0.01);
+}
+
+sub same_as_server {
+    my ($name) = @_;
+    return system('cmp', '-s', "$SHARE_DIR/$name", "$mnt_dir/$name") == 0;
+}
+
+# Read $path whole by $n readers at once; return how many failed.
+sub readers_at_once {
+    my ($path, $n) = @_;
+    my @pids;
+    my $failed = 0;
+
+    for (1 .. $n) {
+        my $pid = fork() // BAIL_OUT("Cannot fork: $!");
+
+        if ($pid == 0) {
+            my ($piece, $got);
+            sysopen(my $fh, $path, O_RDONLY) or POSIX::_exit(1);
+            while ($got = sysread($fh, $piece, 1 << 20)) { }
+            POSIX::_exit(defined $got ? 0 : 1);
+        }
+
+        push @pids, $pid;
+    }
+
+    for my $pid (@pids) {
+        waitpid($pid, 0);
+        $failed++ if $? != 0;
+    }
+
+    return $failed;
+}
+
+# -----------------------------------------------------------------------
+# fuse_kept_fresh: the pages a file keeps across opens never serve bytes the
+# server has changed, whichever way the file changes after the mount read it.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 13 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    mount_or_bail('fuse_kept_fresh: authenticated mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $mnt_dir);
+    my @old = qw(old ownwrite_old renameover truncate otrunc);
+    write_bytes("$SHARE_DIR/kept_$_", 1 << 20) for @old;
+    fill_at("$SHARE_DIR/kept_renameover.new", 0, 1 << 20);
+    sleep 3;
+
+    for my $case (@old, qw(now after2s ownwrite)) {
+        my $name = "kept_$case";
+        # now and after2s change the file within its write's second
+        at_a_second_start() if $case eq 'now' || $case eq 'after2s';
+        write_bytes("$SHARE_DIR/$name", 1 << 20) unless -e "$SHARE_DIR/$name";
+        read_through("$mnt_dir/$name") for 1 .. 2;
+        settled_counts();
+        change_case($case, $name);
+        # A write through the mount reaches the server at its release.
+        settled_counts();
+        ok(same_as_server($name), "fuse_kept_fresh: $case reads the server's bytes");
+        unlink "$SHARE_DIR/$name";
+    }
+
+    for my $case (qw(overlap_same stale_overlap overlap)) {
+        my $name = "kept_$case";
+        my $path = "$mnt_dir/$name";
+        write_bytes("$SHARE_DIR/$name", 16 << 20);
+
+        if ($case ne 'overlap_same') {
+            sleep 3;
+        }
+
+        if ($case eq 'stale_overlap') {
+            read_through($path);
+            settled_counts();
+            write_bytes("$SHARE_DIR/$name", 17 << 20);
+        }
+
+        # A's open, with the date put back, models a change in its date's
+        # second only while it is unsettled: the date starts a second.
+        if ($case ne 'overlap') {
+            at_a_second_start();
+            my $now = time();
+            utime($now, $now, "$SHARE_DIR/$name") or BAIL_OUT("Cannot date $name: $!");
+        }
+
+        my $date = (stat "$SHARE_DIR/$name")[9];
+        sysopen(my $reader_a, $path, O_RDONLY) or BAIL_OUT("Cannot open $path: $!");
+        read_on($reader_a, 2 << 20);
+
+        if ($case eq 'stale_overlap') {
+            fill_at("$SHARE_DIR/$name", 2 << 20, 15 << 20);
+        } else {
+            fill_at("$SHARE_DIR/$name", 0, 16 << 20);
+        }
+
+        utime($date, $date, "$SHARE_DIR/$name") or BAIL_OUT("Cannot date $name: $!") if $case ne 'overlap';
+        sleep 3;
+        sysopen(my $reader_c, $path, O_RDONLY) or BAIL_OUT("Cannot open $path: $!");
+
+        # A reader that reads straight on closes its own window; one that
+        # skips forward reads into it.
+        if ($case ne 'overlap') {
+            sysseek($reader_a, 6 << 20, 0) or BAIL_OUT("Cannot seek in $path: $!");
+        }
+
+        read_on($reader_a, $case eq 'overlap' ? 2 << 20 : 4 << 20);
+        close $reader_a;
+        settled_counts();
+        close $reader_c;
+        settled_counts();
+        ok(same_as_server($name), "fuse_kept_fresh: $case reads the server's bytes");
+        unlink "$SHARE_DIR/$name";
+    }
+
+    unmount_or_bail('fuse_kept_fresh: unmount succeeds');
+}
+
+# -----------------------------------------------------------------------
+# fuse_kept_rereads: a file read again unchanged comes from the kernel's pages
+# with no FPReadExt, and with keepcache=0 sends what its first read sent.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 17 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    my @names  = map {"kept_reread_$_"} 1 .. 3;
+    my @paths  = map {"$mnt_dir/$_"} @names;
+    my @afpc   = ('afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS);
+    my $volume = "$AFP_HOST:$AFP_VOL";
+    write_bytes("$SHARE_DIR/$_", 2 << 20) for @names;
+    sleep 3;
+
+    # Each mount: its name, whether it keeps pages, whether it reads back to
+    # back and eight at once too, its command
+    for my $leg (
+                 ['at the defaults',            1, 1, 'mount_afpfs', $AFP_AUTH_URL],
+                 ['at readahead=0',             1, 0, 'mount_afpfs', '-o', 'readahead=0',             $AFP_AUTH_URL],
+                 ['at readahead=0,keepcache=0', 0, 0, 'mount_afpfs', '-o', 'readahead=0,keepcache=0', $AFP_AUTH_URL],
+                 ['by afpc at the defaults',    1, 0, @afpc,         $volume],
+                 ['by afpc at --keepcache 0',   0, 0, @afpc,         '--keepcache', '0', $volume]
+    ) {
+        my ($at, $keeps, $more, @mount) = @$leg;
+        mount_or_bail("fuse_kept_rereads: a mount $at succeeds", @mount, $mnt_dir);
+        my $before = settled_counts();
+        read_through($paths[0]);
+        my $after = settled_counts();
+        my $first = request_delta($before, $after, 'afpReadExt');
+        read_through($paths[0]);
+        $before = $after;
+        $after  = settled_counts();
+        my $again = request_delta($before, $after, 'afpReadExt');
+
+        if ($keeps) {
+            is($again, 0, "fuse_kept_rereads: $at a re-read sends no FPReadExt");
+        } else {
+            is($again, $first, "fuse_kept_rereads: $at a re-read sends the first read's $first FPReadExt");
+        }
+
+        if ($more) {
+            read_through($paths[1]) for 1 .. 2;
+            $before = $after;
+            $after  = settled_counts();
+            is(request_delta($before, $after, 'afpReadExt'),
+               $first, 'fuse_kept_rereads: two reads back to back send what one read sends');
+            readers_at_once($paths[2], 8) == 0 or BAIL_OUT("A reader of $paths[2] failed");
+            $before = settled_counts();
+            readers_at_once($paths[2], 8) == 0 or BAIL_OUT("A reader of $paths[2] failed");
+            is(request_delta($before, settled_counts(), 'afpReadExt'),
+               0, 'fuse_kept_rereads: eight readers after eight send no FPReadExt');
+        }
+
+        unmount_or_bail("fuse_kept_rereads: the mount $at unmounts");
+    }
+
+    unlink "$SHARE_DIR/$_" for @names;
+}
+
+# Return whether the last mount writes past the page cache, from the "fuse
+# init" line logged after byte $offset, or undef; the stat waits out the init.
+sub fuse_init_directwrite {
+    my ($offset) = @_;
+    stat $mnt_dir;
+    my ($direct) = daemon_log_since($offset) =~ /\*\*\* fuse init .* directwrite=(\d)/;
+    return $direct;
+}
+
+# -----------------------------------------------------------------------
+# fuse_direct_writes: new files, an overwrite inside pages and an append,
+# written through write-only handles, hold the bytes written on the mount and
+# in the share, and a reader with the pages cached reads the overwrite.
+# -----------------------------------------------------------------------
+SKIP: {
+    skip $SHARE_SKIP, 54 unless -d $SHARE_DIR && -w $SHARE_DIR;
+    refused_mount("fuse_direct_writes: mount_afpfs -o refuses $_", 'mount_afpfs', '-o', $_, $AFP_AUTH_URL)
+      for 'directwrite=2', 'directwrite';
+    my $dir    = tempdir(CLEANUP => 1);
+    my $volume = "$AFP_HOST:$AFP_VOL";
+    my @afpc   = ('afpc', 'fs', 'mount', '-u', $AFP_USER, '-p', $AFP_PASS);
+    my ($major, $minor, $patch) = (POSIX::uname())[2] =~ /^(\d+)\.(\d+)(?:\.(\d+))?/;
+    # The first release of each longterm series that takes them; else 6.19.
+    my $first = {6 => 120, 12 => 64, 18 => 3}->{$minor};
+    my $holds = $major > 6 || ($major == 6 && (defined $first ? ($patch // 0) >= $first : $minor >= 19)) ? 1 : 0;
+    my @sizes = (1, 4095, 4097, (1 << 20) - 1, (3 << 20) + (1 << 19));
+    write_bytes("$dir/$_", $_) for @sizes;
+
+    for my $leg (
+                 ['by default',               $holds, 'mount_afpfs', $AFP_AUTH_URL],
+                 ['at directwrite=0',         0,      'mount_afpfs', '-o', 'directwrite=0', $AFP_AUTH_URL],
+                 ['at locking=yes',           0,      'mount_afpfs', '-o', 'locking=yes',   $AFP_AUTH_URL],
+                 ['by afpc -O directwrite=0', 0,      @afpc,         '-O', 'directwrite=0', $volume]
+    ) {
+        my ($at, $direct, @mount) = @$leg;
+        my $offset = $AFP_FUSE_DEBUG_LOG ? -s $AFP_FUSE_DEBUG_LOG : 0;
+        mount_or_bail("fuse_direct_writes: a mount $at succeeds", @mount, $mnt_dir);
+
+      SKIP: {
+            skip $DEBUG_LOG_SKIP,             1 unless $AFP_FUSE_DEBUG_LOG;
+            skip 'the gate is read on Linux', 1 unless $^O eq 'linux';
+            is(fuse_init_directwrite($offset), $direct, "fuse_direct_writes: $at the mount says directwrite=$direct");
+        }
+
+        for my $size (@sizes) {
+            my $name = "direct.$size";
+            system('cp', "$dir/$size", "$mnt_dir/$name") == 0 or BAIL_OUT("cp to $name failed");
+            ok(
+                  same_bytes("$dir/$size", "$mnt_dir/$name", $size)
+               && same_bytes("$dir/$size", "$SHARE_DIR/$name", $size)
+               && -s "$SHARE_DIR/$name" == $size,
+               "fuse_direct_writes: $at cp writes a file of $size bytes"
+            );
+        }
+
+        # Starts and ends inside a page
+        my $path = "$mnt_dir/direct.$sizes[-1]";
+        my $new  = 'x' x 100_000;
+        my ($start, $got) = (1_044_477, '');
+        sysopen(my $writer, $path, O_WRONLY) or BAIL_OUT("Cannot open $path to write: $!");
+        sysopen(my $reader, $path, O_RDONLY) or BAIL_OUT("Cannot open $path to read: $!");
+        sysread($reader, $got, 2 << 20) for 1 .. 2;
+        sysseek($writer, $start, 0);
+        is(syswrite($writer, $new), length $new, "fuse_direct_writes: $at an overwrite writes its bytes");
+        sysseek($reader, $start, 0);
+        sysread($reader, $got, length $new);
+        ok($got eq $new, "fuse_direct_writes: $at a reader with the pages cached reads them before the writer closes");
+        close $writer or BAIL_OUT("Cannot close $path: $!");
+        sysseek($reader, $start - 1, 0);
+        sysread($reader, $got, 2 + length $new);
+        close $reader;
+        sysopen(my $before, "$dir/$sizes[-1]", O_RDONLY) or BAIL_OUT("Cannot open $dir/$sizes[-1]: $!");
+        sysseek($before, $start - 1, 0);
+        sysread($before, my $want, 2 + length $new);
+        close $before;
+        substr($want, 1, length $new) = $new;
+        ok($got eq $want, "fuse_direct_writes: $at and after, with the bytes on either side as they were");
+        ok(same_bytes($path, "$SHARE_DIR/direct.$sizes[-1]", $sizes[-1]),
+           "fuse_direct_writes: $at the share's file is the mount's");
+
+        $path = "$mnt_dir/direct.4097";
+        system("cat $dir/4095 >> $path") == 0 or BAIL_OUT("An append to $path failed");
+        ok(
+              -s "$SHARE_DIR/direct.4097" == 8192
+           && same_bytes("$dir/4095", $path,                    4095, 0, 4097)
+           && same_bytes("$dir/4095", "$SHARE_DIR/direct.4097", 4095, 0, 4097),
+           "fuse_direct_writes: $at an append lands at the end"
+        );
+        unlink "$mnt_dir/direct.$_" for @sizes;
+        unmount_or_bail("fuse_direct_writes: the mount $at unmounts");
+    }
+}
+
 # -----------------------------------------------------------------------
 # fuse_exit_refused, fuse_exit_no_socket: at the 2 s limit the exit kills the
 # manager's daemon whose socket refuses or is gone, naming it by its signal.

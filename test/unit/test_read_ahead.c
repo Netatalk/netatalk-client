@@ -26,6 +26,10 @@
 #include <unistd.h>
 #include <utime.h>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
 #include "lib/ahead.h"
@@ -482,6 +486,62 @@ static int utest_a_full_ring_gives_no_window(void)
 
     return ret;
 }
+
+/*!
+ * @brief Every place of a full ring's windows, and its readers' fields,
+ *        start lines
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_every_place_starts_a_line(void)
+{
+    struct afp_server *server = mount_server(3);
+    int ret = 0;
+
+    if (!server) {
+        return 1;
+    }
+
+    for (uint32_t cnid = 2; ret == 0 && cnid < 2 + AFP_RING_ENTRIES; cnid++) {
+        const struct afp_window *w = take_window(server, cnid);
+
+        if (!w) {
+            ret = 2;
+        }
+
+        for (unsigned int i = 0; ret == 0 && i < 3; i++) {
+            if ((uintptr_t) &w->places[i] % AFP_LINE != 0
+                    || (uintptr_t) &w->places[i].state % AFP_LINE != 0) {
+                ret = 3;
+            }
+        }
+    }
+
+    if (ret == 0 && release_level(server) != 0) {
+        ret = 4;
+    }
+
+    return ret;
+}
+
+#ifdef __APPLE__
+/*!
+ * @brief The line the rings align to is the one the machine reports
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_the_line_is_the_machines(void)
+{
+    int64_t line = 0;
+    size_t len = sizeof(line);
+
+    if (sysctlbyname("hw.cachelinesize", &line, &len, NULL, 0) != 0) {
+        return 1;
+    }
+
+    return line == AFP_LINE ? 0 : 2;
+}
+#endif
 
 /*!
  * @brief A reply's values with no node ID close no window and write no stamp
@@ -8651,6 +8711,16 @@ int main(int argc, char **argv)
              "a window given back is the next opener's, with none made");
     TEST_int(utest_a_full_ring_gives_no_window(), 0,
              "with 128 windows taken, the next take gives none");
+    TEST_int(utest_every_place_starts_a_line(), 0,
+             "every place of a full ring's windows starts a line, and its "
+             "readers' fields the next");
+#ifdef __APPLE__
+    TEST_int(utest_the_line_is_the_machines(), 0,
+             "the rings' line is the one the machine reports");
+#else
+    test_tap_skip("the rings' line is the one the machine reports",
+                  "macOS reports it");
+#endif
     TEST_int(utest_values_with_no_node_id_close_no_window(), 0,
              "a reply's values with no node ID close no window");
     TEST_int(utest_spares_are_kept_to_the_cap(), 0,

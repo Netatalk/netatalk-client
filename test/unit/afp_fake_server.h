@@ -92,6 +92,7 @@ struct afp_fake_server {
     /*! whether FPOpenVol answers a volume without fixed directory IDs */
     uint8_t volume_variable;
     uint8_t second_volume;  /*!< whether FPGetSrvrParms lists vol2 after vol */
+    uint32_t server_time;   /*!< FPGetSrvrParms' date, in network order, or 0 */
     uint8_t name_taken;     /*!< whether a soft create finds the name taken */
     /*! whether FPGetFileDirParms, FPResolveID, FPGetForkParms find an object */
     uint8_t file_params;

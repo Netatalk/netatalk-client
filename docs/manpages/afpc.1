@@ -176,6 +176,13 @@ Behind them the client keeps a folder's ID for two minutes, an object's
 attributes for a tenth of its age between 4 and 60 seconds, and an absence
 for one to two seconds, whatever the options say, so another client's
 change shows within those times plus the kernel's own.
+.Cm directwrite Ns =0
+makes every write use the kernel's cache.
+.Xr mount_afpfs 1
+describes it.
+The FUSE option
+.Cm sync
+needs it to flush every write.
 On macOS, a mount that reads ahead sets
 .Cm iosize
 itself.
@@ -222,6 +229,17 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Fl -keepcache Ar value
+Whether reading an unchanged file again takes it from the kernel's cache:
+.Cm 1
+(the default) or
+.Cm 0 .
+It needs a Netatalk server and AFP 3, and stops at a reconnect until the next
+mount.
+A file changed moments ago still comes from the server, and on a mount that is
+days old so does one changed minutes ago.
+The mount misses a change on the server that keeps the file's date and length.
+On FAT32 it can also miss a second save of the same length within two seconds.
 .It Fl -readahead Ar count
 How many requests a file's reads keep on their way to the server, from 0 to
 64 (default: 32).
