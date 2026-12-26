@@ -4,7 +4,7 @@
  *
  * The DSI layer's call interface, apart from dsi.h.
  * Lane: DSI.
- * Northbound: the protocol layer and the public transport's raw command.
+ * Northbound: the protocol and session layers, low level, rings, raw command.
  */
 
 #ifndef AFPCLIENT_DSI_CALL_H
@@ -24,6 +24,19 @@ typedef int (*afpc_dsi_reply_handler)(struct afp_server *server, char *buffer,
 #define DSI_REPLY_WAIT 120
 #define DSI_NO_LIMIT 0
 
+#define DSI_GATE_OPEN 1U
+
+/*! @brief A post to the deferred sender, in its owner's storage */
+struct dsi_post {
+    /* Under the state lock */
+    struct dsi_post *next;
+    unsigned char queued;
+    unsigned int number;    /*!< the number the port's take gives, set once */
+};
+
+#define DSI_REFUSED_NONE 0
+#define DSI_REFUSED_RECONNECT_FAILED 1
+
 /*! @brief A caller's record of one request, in the caller's own storage */
 struct dsi_call {
     void *other;                          /*!< where the reply goes */
@@ -31,10 +44,17 @@ struct dsi_call {
     afpc_dsi_reply_handler reply_handler;
     struct afp_rx_buffer *stream_buffer;  /*!< a read's data, or NULL */
     uint64_t turn;                        /*!< its slot's turn */
+    /*! DSI_REFUSED_*, written on the sender's thread */
+    unsigned char refusal;
     /* Under the state lock */
     int result;  /*!< the reply's result, or the failure that ended it */
     int done;    /*!< 1 once result is final */
+    struct dsi_post *armed;  /*!< the post its end queues, or NULL */
 };
+
+#define DSI_SEND_NO_RECONNECT 0x01U
+/* A read ahead, refused while the session ends or suspends */
+#define DSI_SEND_ASK_AHEAD 0x02U
 
 /*! @brief One request a send puts on the wire, and where its reply goes */
 struct dsi_outgoing {
@@ -51,6 +71,9 @@ struct dsi_outgoing {
     /*! the reply's parser, or NULL for its AFP command's own */
     afpc_dsi_reply_handler reply_handler;
     struct afp_rx_buffer *stream_buffer;  /*!< a read's data, or NULL */
+    unsigned char flags;     /*!< DSI_SEND_* */
+    /*! a window's gate, which must read DSI_GATE_OPEN at the slot, or NULL */
+    const unsigned char *gate;
 };
 
 unsigned short afpc_dsi_command_wait(unsigned char command);
@@ -62,5 +85,18 @@ int afpc_dsi_call_wait(struct afp_server *server, struct dsi_call *call);
 int afpc_dsi_call_done(struct afp_server *server,
                        const struct dsi_call *call);
 void afpc_dsi_call_give_up(struct afp_server *server, struct dsi_call *call);
+
+void afpc_dsi_post_init(struct dsi_post *post, unsigned int number);
+void afpc_dsi_post_arm(struct afp_server *server, struct dsi_post *post,
+                       struct dsi_call *call);
+void afpc_dsi_post_queue(struct afp_server *server,
+                         struct dsi_post *const *posts, size_t count);
+uint64_t afpc_dsi_calls_done(struct afp_server *server, struct dsi_post *post,
+                             struct dsi_call *const *calls, unsigned int count,
+                             int *results);
+int afpc_dsi_port_take(struct afp_server *server);
+void afpc_dsi_port_drop(struct afp_server *server, unsigned int from,
+                        unsigned int to);
+void afpc_dsi_port_close(struct afp_server *server);
 
 #endif

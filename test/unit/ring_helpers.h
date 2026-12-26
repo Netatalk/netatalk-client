@@ -39,9 +39,17 @@ void ring_await_disconnected(struct afp_server *server);
 int ring_ask(struct afp_server *server, struct dsi_call *call,
              unsigned char command, unsigned short wait,
              afpc_dsi_reply_handler handler, void *other);
+int ring_ask_flags(struct afp_server *server, struct dsi_call *call,
+                   unsigned char command, unsigned short wait,
+                   afpc_dsi_reply_handler handler, void *other,
+                   unsigned char flags);
 int hold_the_loop(struct afp_server *server, char *buf, unsigned int size,
                   void *other);
-void await_held_loop(struct loop_hold *h);
+int await_held_loop(struct loop_hold *h);
 void release_loop(struct loop_hold *h);
+void note_port_take(const struct afp_server *server);
+void note_sender_stop(void);
+unsigned int noted_take_pops(void);
+int await_port(struct afp_server *server);
 
 #endif

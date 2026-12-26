@@ -14,6 +14,8 @@
 
 /* The fork number of every open the server grants. */
 #define AFP_FAKE_SERVER_FORK 42
+/* The seconds a wait for a case's event lasts, which only a hung case meets */
+#define AFP_FAKE_SERVER_DEAD_WAIT 60
 /* The signature of every status reply. */
 #define AFP_FAKE_SERVER_SIGNATURE "0123456789abcdef"
 /* The session token every login is given. */
@@ -35,22 +37,35 @@ struct afp_fake_server {
     struct afp_volume volume;
     int peer;
     pthread_t thread;
-    uint8_t refuse;         /*!< command refused, or 0 */
+    uint8_t refuse;         /*!< command refused, or 0; locked once running */
     /*! its requests answered before the only one refused; 0 refuses all */
     uint8_t refuse_skip;
     unsigned int refuse_seen; /*!< its requests so far */
     uint8_t refuse_privs;   /*!< whether a privileges change is refused */
     uint8_t refuse_unlock;  /*!< whether a byte-range unlock is refused */
+    /*! whether a refused FPSetForkParms cuts the data fork first */
+    uint8_t refuse_cuts;
     int32_t refusal;        /*!< their answer, kFPAccessDenied when 0 */
     uint8_t inspect;        /*!< command whose request copies listed, or 0 */
     uint8_t hold;           /*!< command held until released, or 0 */
     uint8_t hold_skip;      /*!< its requests answered before the one held */
+    /*! whether the held request waits aside as those after it are answered */
+    uint8_t hold_aside;
+    int aside_pipe[2];      /*!< the release's byte for a request aside */
     uint8_t hold_close;     /*!< whether a session's end is held too */
+    /*! command whose next answer an attention goes ahead of, or 0; locked */
+    uint8_t notice_on;
+    uint16_t notice_flags;  /*!< its flags, AFPATTN_SHUTDOWN when 0 */
+    uint32_t hold_unread;   /*!< a request longer is held unread, once, or 0 */
+    uint32_t max_request;   /*!< the longest request it reads, 64 KiB at 0 */
     int held;               /*!< whether the held request or end has arrived */
     int released;           /*!< whether the test let it go */
     pthread_mutex_t hold_mutex;
     pthread_cond_t hold_cond;
     uint8_t read_only;      /*!< whether to answer as a read-only filesystem */
+    uint16_t volume_id;     /*!< the ID FPOpenVol answers, or 1 when 0 */
+    /*! whether FPOpenVol answers a volume without fixed directory IDs */
+    uint8_t volume_variable;
     uint8_t second_volume;  /*!< whether FPGetSrvrParms lists vol2 after vol */
     uint8_t name_taken;     /*!< whether a soft create finds the name taken */
     uint8_t file_params;    /*!< whether FPGetFileDirParms answers an object */
@@ -61,6 +76,8 @@ struct afp_fake_server {
     uint16_t params_empty;
     unsigned int params_answers; /*!< FPGetFileDirParms answered so far */
     uint32_t params_cnid;   /*!< its node ID, or 0 for none in the answer */
+    /*! whether node IDs differ by name, the same in either case */
+    uint8_t cnid_by_name;
     /*! whether a node ID below the root is its directory's plus one */
     uint8_t params_chain;
     /*! the answer, from 1, whose node ID is 100 higher, or 0 */
@@ -70,6 +87,8 @@ struct afp_fake_server {
     uint32_t params_mode;   /*!< its mode, or 0 for 0644 and 0755 */
     uint32_t params_access; /*!< the user's rights, or 0 for ownership alone */
     uint32_t params_date;   /*!< its modification date, in network order */
+    uint8_t open_no_date;   /*!< whether FPOpenFork leaves the date out */
+    uint8_t open_no_length; /*!< and whether it leaves the length out */
     /*! the answer, from 1, from which the date is a second later, or 0 */
     unsigned int params_later;
     uint32_t listing_entries; /*!< the files FPEnumerateExt2 lists, or 0 */
@@ -93,10 +112,18 @@ struct afp_fake_server {
     uint16_t listing_counted;
     uint32_t listing_next;  /*!< the index a request goes on from, or 0 */
     uint32_t listing_at;    /*!< the name such a request starts at */
+    /*! whether each listed file carries data_length and params_date */
+    uint8_t listing_lengths;
     uint32_t listing_first; /*!< the first name the directory's read found */
     unsigned int listing_reads; /*!< the times the directory was read */
     uint32_t data_length;   /*!< that file's data fork length */
     uint32_t resource_length; /*!< and its resource fork length */
+    /*! FPOpenFork's and FPGetFileDirParms' 64-bit data fork length, or 0 */
+    uint64_t answered_length;
+    unsigned char *written; /*!< keeps the bytes FPWriteExt carries, or NULL */
+    size_t written_room;
+    /*! the bytes at its end an FPWriteExt leaves unwritten, with no error */
+    uint32_t write_short;
     /*! the bitmap of the last FPSetFileDirParms or FPSetDirParms */
     uint16_t set_bitmap;
     uint16_t set_bitmaps;   /*!< every bit those sets carried */
@@ -109,6 +136,18 @@ struct afp_fake_server {
     uint8_t comment_len;    /*!< its length, 0 for none */
     const char *read_data;  /*!< a link's target, which FPReadExt reads whole */
     uint8_t read_file;      /*!< whether FPReadExt reads data_length zeros */
+    /*! whether that file holds afp_fake_server_byte()'s bytes, not zeros */
+    uint8_t read_pattern;
+    /*! whether it holds the bytes written, which written keeps */
+    uint8_t read_written;
+    /*! the bytes one FPReadExt's reply leaves off at kFPNoErr, or 0 */
+    uint32_t read_short;
+    uint8_t read_short_skip; /*!< the FPReadExt requests answered whole first */
+    /*! the payload bytes one FPReadExt's reply sends before its connection
+     * ends, or 0 */
+    uint32_t read_cut;
+    uint8_t read_cut_skip;  /*!< the FPReadExt requests answered whole first */
+    unsigned int reads_seen;
     const char *xattr_value; /*!< FPGetExtAttr's value, or NULL */
     int inspected;          /*!< whether listed holds a copy */
     struct afp_file_info listed;
@@ -117,7 +156,10 @@ struct afp_fake_server {
     unsigned char requests[64][64]; /*!< the first 64 bytes of each */
     unsigned int ncommands;
     unsigned int tickles;     /*!< the DSITickle requests received */
-    unsigned int forks_open;  /*!< forks granted and not closed */
+    /*! atomic: a reconnect's connection answers beside the old one */
+    unsigned int forks_open;
+    /*! whether an open asking deny-write is refused while a fork is open */
+    uint8_t deny_conflicts;
     uint16_t status_flags;  /*!< the flags of the status reply */
     const char *machine_type; /*!< the type reported, or Netatalk4.2.3 */
     const char *server_name;  /*!< the Mac Roman name, or "fake" */
@@ -126,6 +168,8 @@ struct afp_fake_server {
     int hold_status_ms;     /*!< ms the status waits for a 2nd connection */
     unsigned int status_sent_after; /*!< connections when the status went */
     uint8_t busy;           /*!< how a session is refused as busy, or 0 */
+    /*! the quantum DSIOpenSession answers, or 0 for its default */
+    uint32_t session_quantum;
     unsigned int refused;   /*!< connections refused as busy */
     int listener;           /*!< the listening socket, or -1 */
     struct sockaddr_in listen_addr;
@@ -151,16 +195,30 @@ int afp_fake_server_start(struct afp_fake_server *fake);
 void afp_fake_server_stop(struct afp_fake_server *fake);
 int afp_fake_server_wait_held(struct afp_fake_server *fake);
 void afp_fake_server_release(struct afp_fake_server *fake);
+void afp_fake_server_release_aside(struct afp_fake_server *fake);
 unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake);
 int afp_fake_server_connect_within(int fd, const struct sockaddr_in *addr);
 int afp_fake_server_listen(struct afp_fake_server *fake);
+struct afp_server *afp_fake_server_connect(const struct afp_fake_server *fake);
+struct afp_server *afp_fake_server_mount(struct afp_fake_server *fake,
+                                         unsigned int readahead,
+                                         unsigned int writebehind,
+                                         unsigned int prefetch,
+                                         const char *path,
+                                         struct afp_volume **volume,
+                                         struct afp_file_info **fp);
 void afp_fake_server_drop(struct afp_fake_server *fake);
+void afp_fake_server_refuse(struct afp_fake_server *fake, uint8_t command);
+void afp_fake_server_busy(struct afp_fake_server *fake, uint8_t busy);
+void afp_fake_server_notice(struct afp_fake_server *fake, uint8_t command,
+                            uint16_t flags);
 void afp_fake_server_stop_listening(struct afp_fake_server *fake);
 unsigned int afp_fake_server_count(struct afp_fake_server *fake,
                                    uint8_t command);
 unsigned int afp_fake_server_received(const struct afp_fake_server *fake,
                                       uint8_t command);
 void afp_fake_server_listed_name(char name[101], uint32_t file, uint16_t len);
+unsigned char afp_fake_server_byte(uint64_t offset);
 void afp_fake_server_dirty_stack(void);
 
 #endif

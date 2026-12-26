@@ -100,7 +100,7 @@ int main(int argc, char **argv)
     memset(&volume, 0, sizeof(volume));
     volume.server = server;
     CHECK(pthread_mutex_init(&volume.open_forks_mutex, NULL) == 0);
-    left = calloc(1, sizeof(*left));
+    left = fork_record_new();
     CHECK(left != NULL);
     left->session = afp_server_session_generation(server);
     CHECK(add_opened_fork(&volume, left) == 0);

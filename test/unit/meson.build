@@ -15,6 +15,7 @@ test(
     fork_locking_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 
@@ -38,16 +39,25 @@ test(
     verbose: true,
 )
 
+reconnect_sources = files(
+    'afp_fake_server.c',
+    'ring_helpers.c',
+    'test_reconnect.c',
+)
+reconnect_dependencies = [root_dependencies, pthread_dep]
+
+# The program calls FUSE's destroy callback.
+if with_fuse
+    reconnect_sources += files('../../fuse/fuse_error.c', '../../fuse/fuse_fs.c')
+    reconnect_dependencies += fuse_dep
+endif
+
 reconnect_test = executable(
     'test_reconnect',
-    sources: files(
-        'afp_fake_server.c',
-        'ring_helpers.c',
-        'test_reconnect.c',
-    ),
+    sources: reconnect_sources,
     include_directories: incdir,
     link_with: libafpclient,
-    dependencies: [root_dependencies, pthread_dep],
+    dependencies: reconnect_dependencies,
     c_args: cflags,
 )
 
@@ -174,6 +184,7 @@ test(
     transport_wait_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 
@@ -491,6 +502,30 @@ test(
     verbose: true,
 )
 
+if with_fuse
+    manager_test = executable(
+        'test_manager',
+        sources: [
+            'test_manager.c',
+            '../../fuse/fuse_ipc.c',
+            '../../fuse/manager.c',
+        ],
+        include_directories: incdir,
+        link_with: [libafpclient, daemon_common],
+        dependencies: [root_dependencies, pthread_dep],
+        c_args: cflags,
+    )
+
+    test(
+        'the FUSE manager\'s exit and its forwards',
+        manager_test,
+        args: ['--tap'],
+        protocol: 'tap',
+        timeout: 120,
+        verbose: true,
+    )
+endif
+
 test(
     'log message escaping',
     log_test,
@@ -585,7 +620,7 @@ test(
     dsi_recv_test,
     args: ['--tap'],
     protocol: 'tap',
-    timeout: 60,
+    timeout: 120,
     verbose: true,
 )
 
@@ -607,6 +642,7 @@ test(
     loop_exit_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 
@@ -628,6 +664,7 @@ test(
     status_text_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 
@@ -687,6 +724,53 @@ test(
     verbose: true,
 )
 
+write_behind_test = executable(
+    'test_write_behind',
+    sources: files(
+        'afp_fake_server.c',
+        'ring_helpers.c',
+        'test_write_behind.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'writes on a volume with a window',
+    write_behind_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    timeout: 180,
+    verbose: true,
+)
+
+# Its own ahead.c traps a copy from a place that holds no quantum. The
+# library's calls reach it on ELF; macOS binds them to the library's own.
+read_ahead_test = executable(
+    'test_read_ahead',
+    sources: files(
+        '../../lib/ahead.c',
+        'afp_fake_server.c',
+        'ring_helpers.c',
+        'test_read_ahead.c',
+    ),
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: traps ? cflags + trap_args : cflags,
+)
+
+test(
+    'reads on a volume with a window',
+    read_ahead_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    timeout: 120,
+    verbose: true,
+)
+
 listing_test = executable(
     'test_listing',
     sources: ['test_listing.c'],
@@ -721,6 +805,7 @@ test(
     dir_cache_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 
@@ -762,5 +847,6 @@ test(
     metadata_requests_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )

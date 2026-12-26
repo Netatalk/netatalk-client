@@ -1682,6 +1682,27 @@ sub test_status {
        'no name or address of the status text is in its report');
     ok((grep { $_->[0] eq 'volume1' && $_->[1] eq 'cache hits' && $_->[2] == 6 } @rows), 'the changes are rows too');
 
+    my $rings = sub {
+        return
+            "Server \"s\"\n    read-ahead windows: $_[0] taken, $_[1] made\n"
+          . "    write-behind entries: $_[0] taken, $_[1] made\n"
+          . ($_[2] // '');
+    };
+    my ($was) = NetatalkClientDiag::parse_status($rings->(0, 1));
+    my $counts = "Volume \"v\"\n    readahead: 16 requests\n    writebehind: 8 requests\n";
+    my ($is, $is_facts) = NetatalkClientDiag::parse_status($rings->(2, 3, $counts));
+    my @levels;
+    NetatalkClientDiag::status_changes($was, $is, $is_facts, {}, \@levels, []);
+    $text = join("\n", @levels);
+    ok(
+       has(
+           $text, 'read-ahead windows made 1 -> 3', 'read-ahead windows taken 0 -> 2',
+           'write-behind entries taken 0 -> 2', 'readahead requests 0 -> 16',
+           'writebehind requests 0 -> 8'
+       ),
+       "the rings' entries and a mount's counts are levels, with both their values"
+    ) or diag($text);
+
     # the daemon lists its newest server first: one that leaves or joins
     # renumbers the others; each is [name, requests, signature, connection]
     my $listed = sub {
@@ -2440,12 +2461,13 @@ sub test_programs {
     my $lib = '/usr/lib/libafpclient.so.1';
     my $listing =
       join(
-           "\n",
-           map {"0000000000012340 T $_"} qw(afpc_dsi_send afpc_dsi_wait afp_readext afp_readext_async
-           afp_writeext afp_writeext_async ml_read ml_write ml_open ml_close ml_fsync ml_getattr afp_other)
+          "\n",
+          map {"0000000000012340 T $_"} qw(afpc_dsi_send afpc_dsi_wait afp_readext afp_readext_async
+          afp_readext_ask afp_writeext afp_writeext_async afp_writeext_ask ml_read ml_write ml_open ml_close ml_fsync
+          ml_flush ml_getattr afp_other)
       );
     my $calls = NetatalkClientDiag::library_calls($listing);
-    is(scalar @{$calls}, 11, 'the calls a trace probes are picked out of a symbol listing');
+    is(scalar @{$calls}, 14, 'the calls a trace probes are picked out of a symbol listing');
     my $bt = NetatalkClientDiag::program('operations.bt', pid => 4242, lib => $lib, symbols => $calls);
     ok(
        has(
@@ -2455,6 +2477,10 @@ sub test_programs {
        ),
        'a program for a library with the calls that wait apart and the requests sent apart'
     );
+    ok(has($bt, "uprobe:$lib:afp_readext_ask\n", "uprobe:$lib:afp_writeext_ask\n"),
+       "and the requests a window asks ahead and a write sends behind");
+    ok(has($bt, "uprobe:$lib:ml_flush\n", 'printf("CALL flush', "\@flush_f[\$k] = arg0;"),
+       "and the FLUSH, inside which the writes held behind leave, by its one argument");
     ok(!has($bt, 'afpc_dsi_send_data') && !has($bt, ":afp_read\n") && !has($bt, 'afpc_dsi_wait_all'),
        'holds no probe of a call the library lacks');
     ok(!grep({ !/nsecs\(monotonic\)/ || /\bnsecs\b(?!\(monotonic\))/ } $bt, NetatalkClientDiag::program('syscalls.bt')),
@@ -2471,7 +2497,7 @@ sub test_programs {
        has(
            $d, '#pragma D option zdefs', 'pid$target:libafpclient*:afpc_dsi_wait_all:entry', 'printf("CALL write',
            'printf("SEND read',
-           'copyin(self->open_f', 'printa("OPT '
+           'copyin(self->open_f', 'self->flush_f = arg0;', 'printa("OPT '
        ),
        'the D program names every call and lets the missing ones go'
     );
