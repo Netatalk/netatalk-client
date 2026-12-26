@@ -212,8 +212,8 @@ length field. `afpc_dsi_unanswered()` counts `AFP_NEVER_LEFT` as no answer, as i
 the AFP results from -5000 down, and `close_fork()` keeps a close that never left. A request sent and not
 answered ends with -EIO when its connection ends, or ETIMEDOUT at the connection's deadline.
 
-A frame leaves in pieces of at most 64 KiB. A frame of several pieces holds its partial segments until its last
-send, and only its last segment leaves short:
+A frame leaves in sends of at most 1 MiB of data. A frame of more than 64 KiB holds its partial segments until its
+last send, and only its last segment leaves short:
 
 | System | Holds with | Ends the hold |
 | --- | --- | --- |
@@ -231,11 +231,11 @@ logout, the length is `DSI_REPLY_WAIT` (120 seconds), whatever the ring holds. O
 out has no deadline, and the length is the oldest request's own wait: `DSI_REPLY_WAIT`, or none for FPCopyFile,
 FPSyncFork, FPFlushFork and FPMoveAndRename, whose work on the server's disks takes as long as it takes; once
 the server's session end or suspend has begun, `DSI_REPLY_WAIT` whatever the oldest request is. The clock
-restarts at a request written into a ring with none out, at each piece, of 64 KiB at most, that the socket takes
-of the oldest request's frame, at the end of every receive pass that took bytes of a reply, when a session end or
-a suspend begins, at the logout's half-close, and when a connecting connection gives a request up. The server's
-own frames, its tickles and attentions, restart nothing, and neither does a frame written behind the oldest. A
-thread that waits for a reply waits with no timer.
+restarts at a request written into a ring with none out, at each return of a send that took bytes of the oldest
+request's frame, at the end of every receive pass that took bytes of a reply, when a session end or a suspend
+begins, at the logout's half-close, and when a connecting connection gives a request up. The server's own frames,
+its tickles and attentions, restart nothing, and neither does a frame written behind the oldest. A thread that
+waits for a reply waits with no timer.
 
 At its deadline, a connection that is connecting gives its oldest request up with ETIMEDOUT, while that
 request's caller still waits for it, and restarts the clock. Every other expiry ends the connection, and every
@@ -285,6 +285,26 @@ Other topics
 - startup
 - metainformation
 - scheduling
+
+### Pages kept across opens
+
+An open for reading is answered with `keep_cache` where its date and length equal the ones the last reader's
+release recorded for the inode (`fuse/fuse_kept.c`). A release records them only where no other fork of the inode was
+open at that reader's open, and nothing since opened it for writing or set more than its access time.
+
+AFP dates count seconds, so an open counts only once the server's clock has passed its date's second: FPGetSrvrParms'
+time at the login plus the monotonic time since, less 1 s per 1,000 s for drift. A reconnect clears that time.
+
+### Writes past the page cache
+
+A write-only handle is answered with `direct_io`: the kernel hands afpfsd the caller's pages and caches none. It
+needs `locking=no` and a kernel that `kernel_writes_directly()` knows. An append, `O_SYNC` and `O_DSYNC` keep the
+cache on Linux, and `O_DIRECT` is left as it is. FreeBSD reports the access mode alone, and every create as
+read-write.
+
+A reader beside an io_uring or aio write can see the old bytes until the file's date or length changes or it is
+opened again. On FreeBSD every handle of the file passes the cache until its next ordinary open. A 1 MiB write whose
+buffer does not start on a page takes two requests.
 
 ## AFP Protocol Compliance
 

@@ -35,6 +35,8 @@
 #                        as root after the mount (default: the kernel's)
 #   AFP_TEST_DELAY_MS    lan, speed: ms each packet waits on loopback, decimals
 #                        allowed (default none; needs the host's sch_netem)
+#   AFP_LINK_CPU         lan, speed: the CPU, 0 to 31, that receives each packet
+#                        of the delayed loopback (default: the CPU releasing it)
 #   TEST_FLAGS           lan, speed: flags placed before the benchmark's own
 #   FLAMEGRAPH           lan, speed: profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             lan, speed: smbd port (default 445)
@@ -320,7 +322,14 @@ fi
 if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
     tc qdisc add dev lo root netem limit "$NETEM_LIMIT" delay "${AFP_TEST_DELAY_MS}ms" \
         || fatal "no delay on the loopback link; the host kernel needs the sch_netem module"
-    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way" >&2
+
+    # Both ends' CPUs release packets, so a burst can arrive out of order.
+    if [ -n "${AFP_LINK_CPU:-}" ]; then
+        printf '%x\n' "$((1 << AFP_LINK_CPU))" > /sys/class/net/lo/queues/rx-0/rps_cpus \
+            || fatal "no receiving CPU $AFP_LINK_CPU on the loopback link; it must be one of the machine's CPUs 0 to 31"
+    fi
+
+    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way${AFP_LINK_CPU:+, received on CPU $AFP_LINK_CPU}" >&2
 fi
 
 for m in ${MOUNTS:-afp}; do
@@ -349,10 +358,10 @@ for m in ${MOUNTS:-afp}; do
     esac
 done
 
-# The delayed run's log ends with netem's counters, its drops among them.
 if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
-    echo "*** loopback link's netem counters:" >&2
+    echo "*** loopback link's counters:" >&2
     tc -s qdisc show dev lo >&2
+    nstat -az TcpExtTCPOFOQueue >&2
 fi
 
 exit "$RC"

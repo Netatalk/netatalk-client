@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdalign.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <netdb.h>
@@ -179,6 +180,16 @@ struct afp_file_info {
     uint64_t run;           /*!< the bytes read in a row up to run_next */
     struct afp_stamp stamp;
     unsigned char stamped;
+    /*! The open's reply's stamp, which no window replaces, set with stamp */
+    struct afp_stamp open_stamp;
+    /*! The server's clock had passed open_stamp's second at the open's ask */
+    unsigned char open_settled;
+    /*! fuse's mark of the open in its record of pages kept across opens */
+    struct afp_kept_mark {
+        unsigned int gen;       /*!< its slot's generation at the open */
+        unsigned char alone;    /*!< its slot held its inode, no fork counted */
+        unsigned char counted;  /*!< it counts in its slot */
+    } kept;
     unsigned int refs;
     /*! Its write-behind entry, written under its send turn and the ring's
      * lock, stored with release */
@@ -272,6 +283,7 @@ struct dir_cache {
 #define VOLUME_EXTRA_FLAGS_READONLY 0x40
 #define VOLUME_EXTRA_FLAGS_FLUSH_ON_CLOSE 0x80
 #define VOLUME_EXTRA_FLAGS_DENY_WRITE 0x100
+#define VOLUME_EXTRA_FLAGS_KEEPCACHE 0x200
 
 #define AFP_VOLUME_UNMOUNTED 0
 #define AFP_VOLUME_MOUNTED 1
@@ -364,6 +376,14 @@ struct afpc_server_version {
 
 extern struct afp_versions afp_versions[];
 
+/* The cache line hot data starts on: Apple's arm64 cores have 128 bytes */
+#if defined(__aarch64__) || defined(__arm64__)
+#define AFP_LINE 128
+#else
+#define AFP_LINE 64
+#endif
+_Static_assert((AFP_LINE & (AFP_LINE - 1)) == 0, "AFP_LINE is a power of two");
+
 /* A connection never has more requests out than afpd's replay cache covers */
 #define DSI_RING_MAX 128U
 
@@ -421,11 +441,12 @@ struct dsi_ring {
     unsigned int half_closed;
     /*! the DSI_ENDING_* name of a session end's or suspend's setter, stored
      * with release under the state lock and loaded with acquire outside it */
-    unsigned char ending;
+    alignas(AFP_LINE) unsigned char ending;
     /*! the sleeping flag, 1 from a suspend's end until a resume takes it,
      * stored as the ending mark is */
     unsigned char suspended;
-    uint64_t place_waits;       /*!< the sends that waited for a place */
+    /*! the sends that waited for a place; the senders' and callers' line */
+    alignas(AFP_LINE) uint64_t place_waits;
     uint64_t place_wakes;
     uint64_t call_wakes;
     /*! CLOCK_MONOTONIC seconds of the last frame written, a tickle's too;
@@ -444,8 +465,6 @@ struct dsi_port {
     uint64_t pops;
 };
 
-/* The cache line that ring blocks, the spare list and the server align to */
-#define AFP_LINE 64
 #define AFP_RING_ENTRIES 128U
 #define AFP_SPARES 64U
 /* A mount's counts, readahead and writebehind from 0 (off), prefetch from 1;
@@ -520,12 +539,12 @@ struct afp_server {
     int fd;
     int hold_frames;    /*!< afpc_dsi_may_hold() of fd */
 
-    /* Some stats, for information only */
+    /* The loop's counters, then the senders' on a line of their own */
     struct {
         uint64_t runt_packets;
         uint64_t incoming_dsi;
         uint64_t rx_bytes;
-        uint64_t tx_bytes;
+        alignas(AFP_LINE) uint64_t tx_bytes;
         /* It counts AFP requests sent, by command code. */
         uint64_t commands[UINT8_MAX + 1];
     } stats;
@@ -550,6 +569,11 @@ struct afp_server {
 
     /* This is the time we connected */
     time_t connect_time;
+    /*! FPGetSrvrParms' Unix second in the high half, its arrival's monotonic
+     * time in sixteenths, rounded up, in the low; 0 for none */
+    uint64_t time_sample;
+    /*! The monotonic clock in nanoseconds, which a test may replace */
+    uint64_t (*monotonic)(void);
 
     /* AFP 2.x timestamps use the server's local clock.  This is the
      * server-minus-client offset calculated from FPGetSrvrParms. */
@@ -600,7 +624,8 @@ struct afp_server {
     /* The last request ID taken: written under send_mutex and the ring's
      * state lock, read under either */
     unsigned short lastrequestid;
-    unsigned int connection_generation;  /* Incremented on each reconnect */
+    /* Incremented on each reconnect; the loop's, off the senders' line */
+    alignas(AFP_LINE) unsigned int connection_generation;
     /* Incremented when a reconnect starts a new AFP session */
     unsigned int session_generation;
     /* Forks whose close never left, to close in the session they are in */
@@ -635,7 +660,7 @@ struct afp_server {
 
     /* The wire lock: a sender holds it to take its turn and ID and to write
      * its frame, never while it waits for a place */
-    pthread_mutex_t send_mutex;
+    alignas(AFP_LINE) pthread_mutex_t send_mutex;
 
     /* Serialises the stateless daemon's commands on this server */
     pthread_mutex_t op_mutex;
@@ -659,6 +684,19 @@ struct afp_server {
     unsigned int attention_quantum;
 
 };
+
+/* An offset is a line, as afp_server_init() aligns the record to AFP_LINE */
+#define AFP_STARTS_LINE(member) \
+    _Static_assert(offsetof(struct afp_server, member) % AFP_LINE == 0, \
+                   #member " starts a line")
+AFP_STARTS_LINE(stats);
+AFP_STARTS_LINE(stats.tx_bytes);
+AFP_STARTS_LINE(send_mutex);
+AFP_STARTS_LINE(ring);
+AFP_STARTS_LINE(ring.ending);
+AFP_STARTS_LINE(ring.place_waits);
+AFP_STARTS_LINE(connection_generation);
+#undef AFP_STARTS_LINE
 
 static inline int afp_server_reconnect_is_in_progress(
     const struct afp_server *server)
@@ -1359,6 +1397,11 @@ char *afp_get_command_name(unsigned char code);
 /* AFP dates are signed, network-order, seconds from 2000-01-01. */
 time_t afp_date_to_unix(const struct afp_server *server, uint32_t date);
 uint32_t afp_date_from_unix(const struct afp_server *server, time_t date);
+
+/* A server's time counts sixteenths of a second */
+#define AFP_SIXTEENTHS 16
+#define AFP_SIXTEENTH_NS ((uint64_t) AFP_NS_PER_SEC / AFP_SIXTEENTHS)
+int64_t afp_server_time_passed(const struct afp_server *s, uint64_t sample);
 
 /* The listing's records and pool (listing.c) */
 int afp_listing_reserve(struct afp_listing *l, uint32_t entries,

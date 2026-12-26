@@ -5359,6 +5359,44 @@ static void utest_a_copy_the_end_leaves_unanswered_loses_its_fork(void)
 }
 
 /*!
+ * @brief A resume clears the server's time, so an open after it settles
+ *        nothing where the same open before it settled
+ */
+static void utest_a_resume_leaves_no_server_time(void)
+{
+    struct afp_fake_server fake;
+    struct afp_server *server;
+    struct afp_volume *volume;
+    struct afp_file_info *fp;
+    char mesg[MAX_ERROR_LEN];
+    unsigned int len = 0;
+    time_t now = time(NULL);
+    memset(&fake, 0, sizeof(fake));
+    fake.server_time = afp_date_from_unix(NULL, now);
+    fake.params_date = afp_date_from_unix(NULL, now - 100);
+    CHECK(afp_fake_server_listen(&fake) == 0);
+    server = afp_fake_server_mount(&fake, 0, 0, 0, "/file", &volume, &fp);
+    CHECK(server != NULL);
+    afp_server_hold(server);
+    points_reset();
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    volume->extra_flags |= VOLUME_EXTRA_FLAGS_KEEPCACHE;
+    CHECK(ml_open(volume, "/file", O_RDONLY, &fp) == 0);
+    CHECK(fp->stamped && fp->open_settled);
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    CHECK(drop_live_session(&fake) == 0);
+    CHECK(afp_server_reconnect(server, mesg, &len, sizeof(mesg)) == 0);
+    CHECK(__atomic_load_n(&server->time_sample, __ATOMIC_ACQUIRE) == 0);
+    CHECK(ml_open(volume, "/file", O_RDONLY, &fp) == 0);
+    CHECK(fp->stamped && !fp->open_settled);
+    ml_close(volume, fp);
+    fork_record_put(fp);
+    end_case_session(&fake, server);
+}
+
+/*!
  * @brief Check the reconnect of a session against the fake AFP server
  *
  * @param[in] argc  argument count
@@ -7366,5 +7404,6 @@ int main(int argc, char **argv)
     utest_a_late_copy_behind_an_unanswered_delete_is_kept();
     utest_the_target_found_again_is_no_late_copy();
     utest_a_copy_the_end_leaves_unanswered_loses_its_fork();
+    utest_a_resume_leaves_no_server_time();
     return test_tap_finish();
 }

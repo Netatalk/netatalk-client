@@ -87,6 +87,17 @@ An open for reading denies nothing, and no read or write sends a byte-range
 lock.
 .Cm no
 is the default.
+.It Cm keepcache Ns = Ns Ar value
+Whether reading an unchanged file again takes it from the kernel's cache:
+.Cm 1
+(the default) or
+.Cm 0 .
+It needs a Netatalk server and AFP 3, and stops at a reconnect until the next
+mount.
+A file changed moments ago still comes from the server, and on a mount that is
+days old so does one changed minutes ago.
+The mount misses a change on the server that keeps the file's date and length.
+On FAT32 it can also miss a second save of the same length within two seconds.
 .It Cm readahead Ns = Ns Ar count
 How many requests a file's reads keep on their way to the server, from 0 to
 64 (default: 32).
@@ -182,6 +193,22 @@ How long the kernel on Linux and
 .Fx
 answers that a name does not exist (default: 0, asked every time).
 The client keeps an absence for one to two seconds.
+.It Cm directwrite Ns = Ns Ar value
+Whether programs that only write a file, such as
+.Xr cp 1 ,
+skip the kernel's cache, which is faster:
+.Cm 1
+(the default) or
+.Cm 0 .
+It needs Linux 6.19 or later, or at least 6.6.120, 6.12.64 or 6.18.3 in those
+series.
+On
+.Fx
+it needs 15.1 or later, or 14.5 in the 14 series, and applies to files that
+already exist.
+There, other programs read a file more slowly while one writes it.
+.Cm locking=yes
+turns this off too.
 .El
 .It Ar afp_url
 The AFP URL to mount, in the format:
