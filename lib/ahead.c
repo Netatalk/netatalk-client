@@ -20,7 +20,6 @@
 
 #include <pthread.h>
 #include <stdint.h>
-#include <string.h>
 
 #include "afp_internal.h"
 #include "afp_protocol.h"
@@ -508,34 +507,33 @@ static struct afp_window *open_window(struct afp_volume *volume,
 }
 
 /*!
- * @brief Read from a fork's open window, the read's reference held
+ * @brief Take a read from a fork's open window up to its bytes, the read's
+ *        reference held
  *
  * The places from the next offset through the read's last are sent before any
  * wait: the kernel may deliver the reads before it out of order.
  *
- * @param[in,out] w        the window, under its lock, which this lets go
- * @param[out]    buf      receives the bytes
- * @param[in]     size     the read's bytes
- * @param[in]     at       its first byte
- * @param[in]     run_end  the run's reach past the read
- * @param[in]     opened   1 where this read opened the window
- * @param[out]    eof      set to 1 where the read reaches the fork's end
- * @param[out]    closed   receives AHEAD_ELSEWHERE or AHEAD_RUN_ENDS where
- *                         the read closed it, or found it closed at entry
- * @param[in,out] g        the giver, left holding any quanta to unmap
- * @returns the bytes read, AHEAD_AS_ASKED, or -EIO where a place timed out
+ * @param[in,out] w       the window, under its lock, which this lets go
+ * @param[in]     opened  1 where this read opened the window
+ * @param[out]    closed  receives AHEAD_ELSEWHERE where the first test refuses
+ *                        the read, or AHEAD_RUN_ENDS where its replies close it
+ * @param[in,out] g       the giver, with any quanta of a window the read
+ *                        detached
+ * @param[in,out] t       the take, its read's at, size and run_end set,
+ *                        which receives its places and pieces
+ * @returns 0 with the read's pieces, none at the end, AHEAD_AS_ASKED, or
+ *          -EIO where a place timed out
  */
-static int read_window(struct afp_window *w, char *buf, uint64_t size,
-                       uint64_t at, uint64_t run_end, int opened, int *eof,
-                       int *closed, struct giving *g)
+static int take_read(struct afp_window *w, int opened, int *closed,
+                     struct giving *g, struct ahead_take *t)
 {
     const uint64_t q = w->quantum;
+    const uint64_t at = t->at;
+    const uint64_t size = t->size;
     const uint64_t places_end = w->start + (uint64_t) w->readahead * q;
     struct dsi_post *const window_post = &w->post;
-    struct afp_place *mine[AFP_SPARES];
+    struct afp_place **const mine = t->mine;
     struct afp_place *claimed[AFP_SPARES];
-    uint64_t from[AFP_SPARES];
-    uint64_t to[AFP_SPARES];
     int results[AFP_SPARES] = { 0 };
     unsigned int count;
     unsigned int nclaimed = 0;
@@ -675,35 +673,59 @@ static int read_window(struct afp_window *w, char *buf, uint64_t size,
 
     let_go(w, g, 0);
     unmap(g);
-    afpc_point(AFPC_POINT_AHEAD_COPY, w);
+    afpc_point(AFPC_POINT_AHEAD_TAKEN, w);
     end = mine[upto - 1]->at + mine[upto - 1]->rx.size;
     done = at < end ? (at + size < end ? at + size : end) - at : 0;
+    t->count = count;
+    t->upto = upto;
+    t->eof = results[upto - 1] == kFPEOFErr && at + size >= end;
+    t->npieces = 0;
 
     for (unsigned int i = 0; i < upto; i++) {
         const struct afp_place *p = mine[i];
-        from[i] = at > p->at ? at : p->at;
-        to[i] = at + done < p->at + p->rx.size ? at + done
-                : p->at + p->rx.size;
+        t->from[i] = at > p->at ? at : p->at;
+        t->to[i] = at + done < p->at + p->rx.size ? at + done
+                   : p->at + p->rx.size;
 
-        if (from[i] < to[i]) {
-            memcpy(buf + (from[i] - at), p->rx.data + (from[i] - p->at),
-                   to[i] - from[i]);
+        if (t->from[i] < t->to[i]) {
+            t->pieces[t->npieces].iov_base = p->rx.data
+                                             + (t->from[i] - p->at);
+            t->pieces[t->npieces].iov_len = (size_t)(t->to[i] - t->from[i]);
+            t->npieces++;
         }
     }
 
+    return 0;
+}
+
+/*!
+ * @brief Release a read the window answered, sliding the window past it
+ *
+ * @param[in]     t       the take
+ * @param[out]    closed  receives AHEAD_RUN_ENDS where the read closed the
+ *                        window
+ * @param[in,out] g       the giver
+ */
+static void release_window(const struct ahead_take *t, int *closed,
+                           struct giving *g)
+{
+    struct afp_window *w = t->w;
+    const uint64_t q = w->quantum;
+    struct dsi_post *const window_post = &w->post;
+    int post;
     pthread_mutex_lock(&w->lock);
     /* Before this read's growth: its replies' quanta go out at the next read,
      * and a window reopened at a read asks the opening's alone. */
-    w->reach = w->least > run_end ? w->least : run_end;
+    w->reach = w->least > t->run_end ? w->least : t->run_end;
 
-    for (unsigned int i = 0; i < upto; i++) {
-        struct afp_place *p = mine[i];
+    for (unsigned int i = 0; i < t->upto; i++) {
+        struct afp_place *p = t->mine[i];
 
-        if (from[i] < to[i]) {
-            p->given += to[i] - from[i];
+        if (t->from[i] < t->to[i]) {
+            p->given += t->to[i] - t->from[i];
 
-            if (to[i] - p->at > p->furthest) {
-                p->furthest = to[i] - p->at;
+            if (t->to[i] - p->at > p->furthest) {
+                p->furthest = t->to[i] - p->at;
             }
         }
 
@@ -713,14 +735,13 @@ static int read_window(struct afp_window *w, char *buf, uint64_t size,
         }
     }
 
-    if (results[upto - 1] == kFPEOFErr && at + size >= end) {
-        *eof = 1;
+    if (t->eof) {
         rings_close(w, NULL, 0);
         *closed = AHEAD_RUN_ENDS;
     }
 
-    for (unsigned int i = 0; i < count; i++) {
-        mine[i]->readers--;
+    for (unsigned int i = 0; i < t->count; i++) {
+        t->mine[i]->readers--;
     }
 
     slide(w, g);
@@ -737,23 +758,53 @@ static int read_window(struct afp_window *w, char *buf, uint64_t size,
     if (post) {
         afpc_dsi_post_queue(w->server, &window_post, 1);
     }
-
-    return (int) done;
 }
 
 /*!
- * @brief Read a data fork through its window, opening one where it may
+ * @brief Detach the window a read closed from its fork, where no reader has
+ *        opened again in the entry meanwhile
+ *
+ * @param[in] t       the read's take
+ * @param[in] closed  AHEAD_ELSEWHERE, where the run goes on from the read,
+ *                    or AHEAD_RUN_ENDS
+ */
+static void detach_closed(const struct ahead_take *t, int closed)
+{
+    struct afp_file_info *fp = t->fp;
+    struct giving g = { .count = 0 };
+    afpc_point(AFPC_POINT_AHEAD_DETACH, fp);
+    pthread_mutex_lock(&fp->ahead_lock);
+
+    if (fp->window == t->w && !rings_window_open(t->w)) {
+        detach(fp, &g);
+
+        if (closed == AHEAD_ELSEWHERE) {
+            fp->run = t->size;
+            fp->run_next = t->at + t->size;
+        }
+    }
+
+    pthread_mutex_unlock(&fp->ahead_lock);
+    unmap(&g);
+}
+
+/*!
+ * @brief Take a data fork's read from its window, opening one where its run
+ *        and the file's stamp allow
+ *
+ * A read the window answers holds its places and the window until
+ * ahead_release(); every other answer ends the read here.
  *
  * @param[in]     volume  volume of the fork
- * @param[out]    buf     receives the bytes
- * @param[in]     size    capacity of buf
+ * @param[in]     size    the read's bytes
  * @param[in]     offset  byte offset to read from
  * @param[in,out] fp      the open fork, which may read ahead
- * @param[out]    eof     set to 1 where the read reaches the fork's end
- * @returns the bytes read, -EIO where a place timed out, or AHEAD_AS_ASKED
+ * @param[out]    t       the take, the caller's
+ * @returns 0 with the read's pieces in t, none at the end, AHEAD_AS_ASKED,
+ *          or -EIO where a place of the window timed out
  */
-int ahead_read(struct afp_volume *volume, char *buf, size_t size,
-               off_t offset, struct afp_file_info *fp, int *eof)
+int ahead_take(struct afp_volume *volume, size_t size, off_t offset,
+               struct afp_file_info *fp, struct ahead_take *t)
 {
     struct giving g = { .count = 0 };
     struct afp_window *w;
@@ -803,28 +854,37 @@ int ahead_read(struct afp_volume *volume, char *buf, size_t size,
 
     w->refs++;
     pthread_mutex_unlock(&fp->ahead_lock); //NOSONAR c:S5489: the window's lock nests in the fork's, and no path takes the fork's under it
-    ret = read_window(w, buf, size, at, run_end, opened, eof, &closed, &g);
+    t->fp = fp;
+    t->w = w;
+    t->at = at;
+    t->size = size;
+    t->run_end = run_end;
+    ret = take_read(w, opened, &closed, &g, t);
     unmap(&g);
 
     if (closed) {
-        afpc_point(AFPC_POINT_AHEAD_DETACH, fp);
-        pthread_mutex_lock(&fp->ahead_lock);
-
-        /* A reader that opened again in the entry meanwhile holds it open. */
-        if (fp->window == w && !rings_window_open(w)) {
-            detach(fp, &g);
-
-            if (closed == AHEAD_ELSEWHERE) {
-                fp->run = size;
-                fp->run_next = at + size;
-            }
-        }
-
-        pthread_mutex_unlock(&fp->ahead_lock);
-        unmap(&g);
+        detach_closed(t, closed);
     }
 
     return ret;
+}
+
+/*!
+ * @brief Release a read ahead_take() answered from the window, once its
+ *        answer has its bytes
+ *
+ * @param[in] t  the take, ended here
+ */
+void ahead_release(const struct ahead_take *t)
+{
+    struct giving g = { .count = 0 };
+    int closed = 0;
+    release_window(t, &closed, &g);
+    unmap(&g);
+
+    if (closed) {
+        detach_closed(t, closed);
+    }
 }
 
 /*!

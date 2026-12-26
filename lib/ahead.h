@@ -14,15 +14,34 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
-struct afp_file_info;
-struct afp_server;
-struct afp_volume;
+#include "afp_internal.h"
+
+struct afp_place;
 
 #define AHEAD_AS_ASKED INT_MIN
 
-int ahead_read(struct afp_volume *volume, char *buf, size_t size,
-               off_t offset, struct afp_file_info *fp, int *eof);
+/*! @brief A read taken from its window, its places pinned to its release */
+struct ahead_take {
+    struct afp_file_info *fp;
+    struct afp_window *w;
+    uint64_t at;            /*!< the read's first byte */
+    uint64_t size;
+    uint64_t run_end;       /*!< the run's reach past it */
+    unsigned int count;     /*!< the places it pins */
+    unsigned int upto;      /*!< of them, those its bytes come from */
+    int eof;                /*!< the server's end is in its bytes */
+    struct afp_place *mine[AFP_SPARES];
+    uint64_t from[AFP_SPARES];      /*!< each place's first byte it gives */
+    uint64_t to[AFP_SPARES];        /*!< and the byte past its last */
+    struct iovec pieces[AFP_SPARES];
+    unsigned int npieces;   /*!< the pieces, none at the end */
+};
+
+int ahead_take(struct afp_volume *volume, size_t size, off_t offset,
+               struct afp_file_info *fp, struct ahead_take *t);
+void ahead_release(const struct ahead_take *t);
 void ahead_failed(struct afp_file_info *fp);
 void ahead_detach(struct afp_file_info *fp);
 void ahead_ask(struct afp_server *server, unsigned int number);
