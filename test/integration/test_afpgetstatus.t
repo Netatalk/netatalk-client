@@ -12,6 +12,7 @@ use strict;
 use warnings;
 
 use Test::More;
+use Time::HiRes ();
 
 my $AFP_HOST = 'localhost';
 
@@ -37,6 +38,13 @@ sub afpgetstatus_run {
     close $out_r;
     waitpid($pid, 0);
     return ($output // '', $?);
+}
+
+# The afpd processes running: the server's and one for each session.
+sub afpd_pids {
+    my @pids = `pgrep -x afpd`;
+    chomp @pids;
+    return @pids;
 }
 
 # -----------------------------------------------------------------------
@@ -94,6 +102,30 @@ sub afpgetstatus_run {
 
     like( $out, qr/\bafpfs_test\b/,
           'getstatus_url: afpfs_test volume listed');
+}
+
+# -----------------------------------------------------------------------
+# test_getstatus_logout: afpgetstatus logs its guest session out.
+# -----------------------------------------------------------------------
+SKIP: {
+    my %before = map { $_ => 1 } afpd_pids();
+
+    my ($out, $status) = afpgetstatus_run($AFP_HOST);
+
+    is($status, 0, 'getstatus_logout: exits 0');
+
+    like( $out, qr/\bafpfs_test\b/,
+          'getstatus_logout: the guest session listed the volume');
+
+    skip('getstatus_logout: pgrep lists no afpd here', 1) unless %before;
+    my $ended = 0;
+
+    for (1 .. 50) {
+        last if $ended = !grep { !$before{$_} } afpd_pids();
+        Time::HiRes::sleep(0.1);
+    }
+
+    ok($ended, 'getstatus_logout: the exit ends the session\'s afpd at once');
 }
 
 # -----------------------------------------------------------------------

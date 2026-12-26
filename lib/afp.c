@@ -24,6 +24,7 @@
 #include "config.h"
 #endif
 
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -45,6 +46,7 @@
 #include "did.h"
 #include "dsi.h"
 #include "forklist.h"
+#include "uam_registry.h"
 #include "utils.h"
 
 struct afp_versions      afp_versions[] = {
@@ -73,6 +75,9 @@ static void format_server_signature(const char signature[AFP_SIGNATURE_LEN],
         snprintf(text + (i * 2), 3, "%02x", (unsigned char)signature[i]);
     }
 }
+
+/* The seconds a TCP connect may take */
+#define AFP_CONNECT_WAIT 5
 
 /*!
  * @brief Start a TCP connection to an address
@@ -425,7 +430,7 @@ int afp_server_probe(struct addrinfo *address,
             continue;
         }
 
-        if (await_connection(fd, DSI_SERVER_DEFAULT_TIMEOUT) < 0) {
+        if (await_connection(fd, AFP_CONNECT_WAIT) < 0) {
             error = errno;
             close(fd);
             continue;
@@ -521,6 +526,45 @@ void afp_server_release(struct afp_server *s)
     if (__atomic_sub_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
         afp_free_server(&s);
     }
+}
+
+/*!
+ * @brief Hold every listed server, in one take of the list lock
+ *
+ * The caller releases every server in the array, then frees the array.
+ *
+ * @param[out] count  receives the number of servers held
+ * @returns the servers, in list order, or NULL with count 0 for no memory
+ */
+struct afp_server **afp_server_hold_listed(size_t *count)
+{
+    struct afp_server **held;
+    size_t listed = 0;
+    size_t n = 0;
+    pthread_mutex_lock(&server_list_mutex);
+
+    for (const struct afp_server *s = server_base; s; s = s->next) {
+        listed++;
+    }
+
+    /* One spare: an empty list still gets an array; NULL means no memory */
+    held = calloc(listed + 1, sizeof(*held));
+
+    for (struct afp_server *s = server_base;
+            held && s && n < listed; s = s->next) {
+        afp_server_hold(s);
+        held[n++] = s;
+    }
+
+    pthread_mutex_unlock(&server_list_mutex);
+    *count = n;
+
+    if (held == NULL) {
+        log_for_client(NULL, AFPFSD, LOG_ERR,
+                       "No memory to hold the listed servers; no session ends");
+    }
+
+    return held;
 }
 
 /*!
@@ -651,7 +695,8 @@ int something_is_mounted(struct afp_server * server)
     int i;
 
     for (i = 0; i < server->num_volumes; i++) {
-        if (server->volumes[i].mounted != AFP_VOLUME_UNMOUNTED) {
+        if (__atomic_load_n(&server->volumes[i].mounted, __ATOMIC_ACQUIRE)
+                != AFP_VOLUME_UNMOUNTED) {
             return 1;
         }
     }
@@ -660,15 +705,19 @@ int something_is_mounted(struct afp_server * server)
 }
 
 /*!
- * @brief Whether any of a server's volumes is attached
+ * @brief Whether any of a server's volumes, but one, is attached
  *
  * @param[in] server  the server
- * @returns 1 when one is
+ * @param[in] except  the volume left out, or NULL for none
+ * @returns 1 when one of the others is not detached, 0 otherwise
  */
-int something_is_attached(struct afp_server * server)
+int something_is_attached(const struct afp_server *server,
+                          const struct afp_volume *except)
 {
     for (int i = 0; i < server->num_volumes; i++) {
-        if (server->volumes[i].attached != AFP_VOLUME_DETACHED) {
+        if (&server->volumes[i] != except
+                && __atomic_load_n(&server->volumes[i].attached,
+                                   __ATOMIC_ACQUIRE) != AFP_VOLUME_DETACHED) {
             return 1;
         }
     }
@@ -694,7 +743,7 @@ int afp_detach_volume(struct afp_volume * volume)
     }
 
     server = volume->server;
-    volume->attached = AFP_VOLUME_DETACHING;
+    __atomic_store_n(&volume->attached, AFP_VOLUME_DETACHING, __ATOMIC_RELEASE);
     /* The forks' flushes tell the cache, which empties after them. */
     remove_fork_list(volume);
     dir_cache_purge(volume);
@@ -707,21 +756,23 @@ int afp_detach_volume(struct afp_volume * volume)
     }
 
     volume->dtrefnum = 0;
-    volume->attached = AFP_VOLUME_DETACHED;
+    __atomic_store_n(&volume->attached, AFP_VOLUME_DETACHED, __ATOMIC_RELEASE);
 
-    if (something_is_attached(server)) {
+    if (something_is_attached(server, NULL)) {
         return 0;
     }
 
     if (auto_disconnect_on_unmount) {
-        afp_server_logout(server, DSI_DONT_WAIT);
+        afp_server_logout(server);
     }
 
     return 0;
 }
 
 /*!
- * @brief Detach every attached volume of a server
+ * @brief Detach each volume of a server, or close the files of a detached one
+ *
+ * In afpsld, a client can open a file on a volume another client detached.
  *
  * @param[in,out] server  the server
  * @returns 0, or 1 when a detach fails
@@ -731,8 +782,10 @@ int afp_unmount_all_volumes(struct afp_server * server)
     int i;
 
     for (i = 0; i < server->num_volumes; i++) {
-        if (server->volumes[i].attached == AFP_VOLUME_ATTACHED
-                && afp_detach_volume(&server->volumes[i])) {
+        if (__atomic_load_n(&server->volumes[i].attached, __ATOMIC_ACQUIRE)
+                == AFP_VOLUME_DETACHED) {
+            remove_fork_list(&server->volumes[i]);
+        } else if (afp_detach_volume(&server->volumes[i])) {
             return 1;
         }
     }
@@ -743,12 +796,17 @@ int afp_unmount_all_volumes(struct afp_server * server)
 /*!
  * @brief Unmount a mounted volume and detach it
  *
+ * A server's last volume starts the session end before the front end's
+ * unmount, whose wait for the mount's requests the ending mark bounds.
+ *
  * @param[in,out] volume  the volume, or NULL
  * @returns 0, or -1 for a volume not mounted or one the front end keeps
  */
 int afp_unmount_volume(struct afp_volume * volume)
 {
     unsigned char mounted = AFP_VOLUME_MOUNTED;
+    unsigned char attached;
+    int ends;
 
     if (volume == NULL) {
         return -1;
@@ -761,10 +819,24 @@ int afp_unmount_volume(struct afp_volume * volume)
         return -1;
     }
 
+    attached = __atomic_load_n(&volume->attached, __ATOMIC_ACQUIRE);
+    ends = auto_disconnect_on_unmount
+           && !something_is_attached(volume->server, volume);
+
+    if (ends) {
+        afp_server_prepare_end(volume->server);
+    }
+
     if (libafpclient->unmount_volume && libafpclient->unmount_volume(volume) != 0) {
         log_for_client(NULL, AFPFSD, LOG_WARNING,
                        "FUSE unmount not supported - volume remains mounted on %s",
                        volume->mountpoint);
+
+        if (ends) {
+            __atomic_store_n(&volume->attached, attached, __ATOMIC_RELEASE);
+            afpc_dsi_clear_ending(volume->server);
+        }
+
         __atomic_store_n(&volume->mounted, AFP_VOLUME_MOUNTED,
                          __ATOMIC_RELEASE);
         return -1;
@@ -789,17 +861,18 @@ void afp_free_volumes(struct afp_volume *volumes, unsigned int count)
         dir_cache_destroy(&volumes[i]);
         pthread_rwlock_destroy(&volumes[i].open_lock);
         pthread_mutex_destroy(&volumes[i].open_forks_mutex);
+        pthread_mutex_destroy(&volumes[i].startup_mutex);
+        pthread_cond_destroy(&volumes[i].startup_condition_cond);
     }
 
     free(volumes);
 }
 
 /*!
- * @brief Free a server and its buffers
+ * @brief Free a server, its buffers and its address list
  *
- * A request lives on its sender's stack, and every sender is done before
- * the last hold goes, so none is queued. The saved password is cleared
- * before its memory is freed.
+ * No ring slot holds a request: each lives in its sender's storage, and every
+ * sender is done before the last hold goes.
  *
  * @param[in,out] sp  the server, set to NULL
  */
@@ -825,11 +898,14 @@ void afp_free_server(struct afp_server **sp)
     free(server->unclosed_forks);
     explicit_bzero(server->password, sizeof(server->password));
     pthread_mutex_destroy(&server->unclosed_forks_mutex);
-    pthread_mutex_destroy(&server->requestid_mutex);
-    pthread_mutex_destroy(&server->request_queue_mutex);
     pthread_mutex_destroy(&server->send_mutex);
     pthread_mutex_destroy(&server->op_mutex);
-    pthread_cond_destroy(&server->request_queue_cond);
+    afpc_dsi_ring_free(server);
+
+    if (server->address) {
+        freeaddrinfo(server->address);
+    }
+
     free(server);
     *sp = NULL;
 }
@@ -888,23 +964,28 @@ int afp_server_remove(struct afp_server *s)
 }
 
 /*!
- * @brief Log a server's session out and remove the server
+ * @brief Log a server's session out, end its connection and remove it
  *
- * @param[in,out] s     the server, whose connection may be down and which
- *                      may be off the list
- * @param[in]     wait  the logout reply's wait, as afp_logout() takes it
+ * The logout starts no reconnect; with the loop on another thread, the caller
+ * waits for afpd to end the logged-out session, or for the expiry.
+ *
+ * @param[in,out] s  the server, whose connection may be down and which may
+ *                   be off the list
  * @returns afp_server_remove()'s result
  */
-int afp_server_logout(struct afp_server *s, int wait)
+int afp_server_logout(struct afp_server *s)
 {
-    afp_logout(s, wait);
+    afp_logout(s);
+    afpc_dsi_half_close(s);
+    loop_disconnect(s);
     return afp_server_remove(s);
 }
 
 /*!
  * @brief Allocate a server for an address, neither listed nor connected
  *
- * @param[in] address  the server's address
+ * @param[in] address  the server's address list, which the server then owns
+ *                     and frees with itself, or NULL
  * @returns the server, holding one reference, or NULL when memory runs out
  */
 struct afp_server *afp_server_init(struct addrinfo * address)
@@ -918,7 +999,6 @@ struct afp_server *afp_server_init(struct addrinfo * address)
 
     memset((void *) s, 0, sizeof(*s));
     s->exit_flag = 0;
-    s->dsi_default_timeout = DSI_SERVER_DEFAULT_TIMEOUT;
     s->next = NULL;
     s->bufsize = 128 * 1024;
     s->incoming_buffer = malloc(s->bufsize);
@@ -936,15 +1016,12 @@ struct afp_server *afp_server_init(struct addrinfo * address)
     s->address = address;
     /* Initialize mutexes */
     pthread_mutex_init(&s->unclosed_forks_mutex, NULL);
-    pthread_mutex_init(&s->requestid_mutex, NULL);
-    pthread_mutex_init(&s->request_queue_mutex, NULL);
-    pthread_cond_init(&s->request_queue_cond, NULL);
     pthread_mutex_init(&s->send_mutex, NULL);
     pthread_mutex_init(&s->op_mutex, NULL);
+    afpc_dsi_ring_init(s);
     afp_server_connection_generation_init(s);
     s->refcount = 1;
     /* AFP 3.3+ replay cache - initialized to disabled */
-    s->replay_cache_size = 0;
     s->supports_replay_cache = 0;
     /* A user the passwd database lacks keeps the process's IDs, and a name
      * no server user has. getpwuid() answers in one buffer, which each call
@@ -1083,6 +1160,10 @@ int afp_server_login(struct afp_server *server,
                      char *mesg, unsigned int *l, unsigned int max)
 {
     int rc;
+    __atomic_store_n(&server->password_login,
+                     (unsigned char)(server->using_uam != UAM_NOUSERAUTHENT
+                                     && server->password[0] != '\0'),
+                     __ATOMIC_RELEASE);
     rc = afp_dologin(server, server->using_uam,
                      server->username, server->password);
 
@@ -1322,8 +1403,8 @@ int afp_connect_volume(struct afp_volume * volume, struct afp_server * server,
         return 1;
     }
 
-    volume->mounted = AFP_VOLUME_MOUNTED;
-    volume->attached = AFP_VOLUME_ATTACHED;
+    __atomic_store_n(&volume->mounted, AFP_VOLUME_MOUNTED, __ATOMIC_RELEASE);
+    __atomic_store_n(&volume->attached, AFP_VOLUME_ATTACHED, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -1338,6 +1419,41 @@ static _Thread_local const struct afp_server *reconnecting;
 int afp_server_reconnects_here(const struct afp_server *server)
 {
     return reconnecting == server;
+}
+
+/* Broadcast when any server's reconnect ends */
+static pthread_mutex_t reconnect_ends_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t reconnect_ends = PTHREAD_COND_INITIALIZER;
+
+/*!
+ * @brief End a reconnect this thread began, waking await_reconnect()
+ *
+ * @param[in,out] server  the server
+ */
+static void end_reconnect(struct afp_server *server)
+{
+    pthread_mutex_lock(&reconnect_ends_mutex);
+    afp_server_reconnect_end(server);
+    pthread_cond_broadcast(&reconnect_ends);
+    pthread_mutex_unlock(&reconnect_ends_mutex);
+}
+
+/*!
+ * @brief Wait while another thread reconnects a server
+ *
+ * A reconnect ends within the waits of its connect and of its requests.
+ *
+ * @param[in] server  the server
+ */
+static void await_reconnect(const struct afp_server *server)
+{
+    pthread_mutex_lock(&reconnect_ends_mutex);
+
+    while (afp_server_reconnect_is_in_progress(server)) {
+        pthread_cond_wait(&reconnect_ends, &reconnect_ends_mutex);
+    }
+
+    pthread_mutex_unlock(&reconnect_ends_mutex);
 }
 
 /*!
@@ -1368,8 +1484,8 @@ static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l,
     char expected_signature_text[AFP_SIGNATURE_LEN * 2 + 1];
     char peer_signature_text[AFP_SIGNATURE_LEN * 2 + 1];
     reconnecting = s;
-    /* Flush pending requests before reconnecting to avoid late reply confusion */
-    afpc_dsi_flush_request_queue(s);
+    /* The dropped connection's requests fail before the reconnect's waits. */
+    loop_disconnect(s);
 
     /* ServerSignature is optional in AFP, but a nonzero value is mandatory
      * for automatic session reuse.  FPGetSrvrInfo is performed before login
@@ -1496,7 +1612,7 @@ static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l,
             /* afpd's master hands the connection of an expired wait to the
              * old session, which reads this logout once it takes it over. */
             if (answer == ETIMEDOUT) {
-                afp_logout(s, DSI_DONT_WAIT);
+                afp_logout(s);
             }
 
             s->token.length = 0;
@@ -1531,7 +1647,9 @@ static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l,
 
             /* A volume an unmount is detaching stays closed, and the
              * reopen leaves the mount state an unmount may hold. */
-            if (v->attached == AFP_VOLUME_ATTACHED
+            if (ret == 0
+                    && __atomic_load_n(&v->attached, __ATOMIC_ACQUIRE)
+                    == AFP_VOLUME_ATTACHED
                     && open_volume(v, v->server, mesg, l, max)) {
                 *l += snprintf(mesg, max - *l,
                                "Could not mount %s\n",
@@ -1545,7 +1663,7 @@ static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l,
         if (ret == 0) {
             afp_server_take_token(s);
         } else {
-            afp_logout(s, DSI_DONT_WAIT);
+            afp_logout(s);
             errno = EIO;
         }
     }
@@ -1572,6 +1690,8 @@ static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l,
     __atomic_store_n(&s->connect_state, SERVER_STATE_CONNECTED,
                      __ATOMIC_RELEASE);
     pthread_mutex_unlock(&server_list_mutex);
+    /* A connected connection's tickles change the loop's timeout. */
+    signal_main_thread();
     reconnecting = NULL;
     return 0;
 error:
@@ -1583,16 +1703,14 @@ error:
 /*!
  * @brief Connect a disconnected server again, log in and reopen its volumes
  *
- * One thread reconnects a server at a time, as reconnect_held() says. The
- * closes kept from before go out once it ends, as no other request is sent
- * while it runs.
+ * Kept closes go out once it ends, as no other request goes while it runs.
  *
  * @param[in,out] s     the server
  * @param[out]    mesg  receives the reason for a failure
  * @param[in,out] l     bytes of mesg in use
  * @param[in]     max   capacity of mesg
  * @returns 0 once connected, or 1 when another thread reconnects it, and 1
- *          with errno set when the reconnect fails
+ *          with errno set otherwise, ECONNABORTED or EACCES for a refusal
  */
 int afp_server_reconnect(struct afp_server * s, char *mesg,
                          unsigned int *l, unsigned int max)
@@ -1603,8 +1721,29 @@ int afp_server_reconnect(struct afp_server * s, char *mesg,
         return 1;
     }
 
+    if (afpc_dsi_is_ending(s)) {
+        *l += snprintf(mesg + *l, max - *l,
+                       "Not reconnecting to %s: its session is ending or "
+                       "suspending\n",
+                       s->server_name_printable);
+        end_reconnect(s);
+        errno = ECONNABORTED;
+        return 1;
+    }
+
+    if (__atomic_load_n(&s->password_login, __ATOMIC_ACQUIRE)
+            && s->password[0] == '\0') {
+        *l += snprintf(mesg + *l, max - *l,
+                       "Not reconnecting to %s: no password is held for "
+                       "its login\n",
+                       s->server_name_printable);
+        end_reconnect(s);
+        errno = EACCES;
+        return 1;
+    }
+
     ret = reconnect_held(s, mesg, l, max);
-    afp_server_reconnect_end(s);
+    end_reconnect(s);
 
     if (ret == 0) {
         close_unclosed_forks(s);
@@ -1614,21 +1753,135 @@ int afp_server_reconnect(struct afp_server * s, char *mesg,
 }
 
 /*!
- * @brief Suspend a server's session
+ * @brief Test whether a server's session holds a fork open or a close kept
  *
- * The suspended mark stops a request from reconnecting the server.
+ * @param[in] s  the server
+ * @returns 1 when it holds either, 0 otherwise
+ */
+static int holds_forks(struct afp_server *s)
+{
+    int held = 0;
+
+    for (int i = 0; !held && i < s->num_volumes; i++) {
+        struct afp_volume *v = &s->volumes[i];
+        pthread_mutex_lock(&v->open_forks_mutex);
+        held = v->open_forks != NULL;
+        pthread_mutex_unlock(&v->open_forks_mutex);
+    }
+
+    if (!held) {
+        pthread_mutex_lock(&s->unclosed_forks_mutex);
+        held = s->num_unclosed_forks > 0;
+        pthread_mutex_unlock(&s->unclosed_forks_mutex);
+    }
+
+    return held;
+}
+
+/*!
+ * @brief Reconnect a server whose connection dropped, unless it is suspended
+ *
+ * @param[in,out] s           the server
+ * @param[in]     forks_only  1 to reconnect only a session that holds forks
+ * @returns 0, or -1 after a WARNING line for a server it cannot reach
+ */
+static int connect_dropped(struct afp_server *s, int forks_only)
+{
+    char mesg[MAX_ERROR_LEN];
+
+    for (int again = 0; ; again = 1) {
+        unsigned int l = 0;
+
+        if (afp_server_is_suspended(s)) {
+            return 0;
+        }
+
+        await_reconnect(s);
+
+        /* A resume whose reconnect failed has left its session asleep. */
+        if (afp_server_is_suspended(s)
+                || __atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+                != SERVER_STATE_DISCONNECTED
+                || (forks_only && !holds_forks(s))) {
+            return 0;
+        }
+
+        memset(mesg, 0, sizeof(mesg));
+
+        if (afp_server_reconnect(s, mesg, &l, sizeof(mesg)) == 0) {
+            return 0;
+        }
+
+        if (again || !afp_server_reconnect_is_in_progress(s)) {
+            break;
+        }
+    }
+
+    /* The reconnect that refused this one may have ended, connected. */
+    if (__atomic_load_n(&s->connect_state, __ATOMIC_ACQUIRE)
+            != SERVER_STATE_DISCONNECTED) {
+        return 0;
+    }
+
+    if (mesg[0] != '\0') {
+        log_for_client(NULL, AFPFSD, LOG_WARNING, "%s", mesg);
+    } else {
+        log_for_client(NULL, AFPFSD, LOG_WARNING, "Could not reconnect to %s",
+                       s->server_name_printable);
+    }
+
+    return -1;
+}
+
+/*!
+ * @brief Make a session end's first steps: its reconnect, then its mark
+ *
+ * No volume reopens in its reconnect, as each is marked detaching first; the
+ * caller holds no lock, and detaches every volume marked.
  *
  * @param[in,out] s  the server
- * @returns 0, or -1 when FPZzzzz is refused, not sent or not answered
+ */
+void afp_server_prepare_end(struct afp_server *s)
+{
+    for (int i = 0; i < s->num_volumes; i++) {
+        unsigned char attached = AFP_VOLUME_ATTACHED;
+        __atomic_compare_exchange_n(&s->volumes[i].attached, &attached,
+                                    AFP_VOLUME_DETACHING, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    (void) connect_dropped(s, 1);
+    afpc_dsi_mark_ending(s);
+    await_reconnect(s);
+}
+
+/*!
+ * @brief Suspend a server's session
+ *
+ * The ending mark puts every request under the expiry until the suspend ends;
+ * the suspended mark then stops reconnects, and the session is kept to resume.
+ *
+ * @param[in,out] s  the server
+ * @returns 0, or -1 when a dropped connection cannot be reconnected, or
+ *          FPZzzzz is refused, not sent or not answered
  */
 int afp_server_suspend(struct afp_server *s)
 {
+    if (connect_dropped(s, 0) != 0) {
+        return -1;
+    }
+
+    afpc_dsi_mark_ending(s);
+    await_reconnect(s);
+
     if (afp_zzzzz(s)) {
+        afpc_dsi_clear_ending(s);
         return -1;
     }
 
     afp_server_set_suspended(s, 1);
     loop_disconnect(s);
+    afpc_dsi_clear_ending(s);
     return 0;
 }
 
@@ -1726,7 +1979,7 @@ int afp_server_restart(struct afp_server *s, struct addrinfo *address,
     errno = 0;
     ret = reconnect_held(s, mesg, l, max) == 0 ? 0 : -1;
     explicit_bzero(s->password, sizeof(s->password));
-    afp_server_reconnect_end(s);
+    end_reconnect(s);
 
     if (ret == 0) {
         close_unclosed_forks(s);
@@ -1739,14 +1992,13 @@ int afp_server_restart(struct afp_server *s, struct addrinfo *address,
 /*!
  * @brief Connect a server's session socket to the first address that answers
  *
- * Replies of older connections are dropped, and the old descriptor is closed
- * once the frame being written on it ends.
+ * The standing connection ends first, failing its requests with EIO. The next
+ * generation restarts the request IDs where the server keeps no replay cache.
  *
  * @param[in,out] server  server to connect
  * @param[in]     full    1 to read the server's status first, 0 not
- * @returns 0, or a negative errno, which errno holds too: the connect's when
- *          no address connects, -ENOENT for a server removed meanwhile, or
- *          the status read's, -ETIMEDOUT when it timed out
+ * @returns 0, or a negative errno, also in errno: the connect's, -ENOENT once
+ *          removed, -EMFILE beyond select()'s set, or afpc_dsi_getstatus()'s
  */
 int afp_server_connect(struct afp_server *server, int full)
 {
@@ -1754,28 +2006,10 @@ int afp_server_connect(struct afp_server *server, int full)
     struct afp_server_status status;
     struct timeval t1, t2;
     int error = EINVAL;
-    int fd = __atomic_exchange_n(&server->fd, -1, __ATOMIC_ACQ_REL);
+    int fd = -1;
     unsigned int connection_generation;
-    /* The next generation starts before the old descriptor is shut down,
-     * so a receiver the shutdown wakes finds its connection replaced. A
-     * server without AFP 3.3's replay cache restarts the request IDs with
-     * it, under the lock a send holds to take an ID with its generation. */
-    pthread_mutex_lock(&server->requestid_mutex);
-    connection_generation = afp_server_next_connection_generation(server);
-
-    if (!server->supports_replay_cache) {
-        server->lastrequestid = 0;
-    }
-
-    pthread_mutex_unlock(&server->requestid_mutex);
-
-    if (fd >= 0) {
-        loop_close_descriptor(server, fd);
-        log_for_client(NULL, AFPFSD, LOG_INFO,
-                       "Closed old socket fd=%d before reconnection", fd);
-        fd = -1;
-    }
-
+    loop_disconnect(server);
+    connection_generation = afpc_dsi_next_generation(server);
     log_for_client(NULL, AFPFSD, LOG_INFO,
                    "Connection generation now %u", connection_generation);
 
@@ -1793,7 +2027,7 @@ int afp_server_connect(struct afp_server *server, int full)
             continue;
         }
 
-        if (await_connection(fd, DSI_SERVER_DEFAULT_TIMEOUT) < 0) {
+        if (await_connection(fd, AFP_CONNECT_WAIT) < 0) {
             error = errno;
             close(fd);
             fd = -1;
@@ -1812,8 +2046,7 @@ int afp_server_connect(struct afp_server *server, int full)
         close(fd);
 
         if (rc == 0 && (session < 0
-                        || await_connection(session,
-                                            DSI_SERVER_DEFAULT_TIMEOUT) < 0)) {
+                        || await_connection(session, AFP_CONNECT_WAIT) < 0)) {
             rc = -errno;
         }
 
@@ -1824,8 +2057,7 @@ int afp_server_connect(struct afp_server *server, int full)
             session = open_connection(address);
 
             if (session < 0
-                    || await_connection(session,
-                                        DSI_SERVER_DEFAULT_TIMEOUT) < 0) {
+                    || await_connection(session, AFP_CONNECT_WAIT) < 0) {
                 rc = -errno;
             }
         }
@@ -1854,6 +2086,12 @@ int afp_server_connect(struct afp_server *server, int full)
     if (fd < 0) {
         errno = error;
         return -error;
+    }
+
+    if (fd >= FD_SETSIZE) {
+        close(fd);
+        errno = EMFILE;
+        return -EMFILE;
     }
 
     server->exit_flag = 0;
@@ -1927,7 +2165,7 @@ int afp_server_open_session(struct afp_server *server)
 
     if (!owner) {
         reconnecting = NULL;
-        afp_server_reconnect_end(server);
+        end_reconnect(server);
     }
 
     return rc;

@@ -514,7 +514,7 @@ static void run_copy(void)
 }
 
 /*!
- * @brief ServerCopy: time a copy_file_range() run, Source to new Destination
+ * @brief ServerCopy test: Source copied into a new Destination, close timed
  */
 static void run_servercopy(void)
 {
@@ -532,9 +532,9 @@ static void run_servercopy(void)
         int out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL);
         vfs_timer_start();
         vfs_copy_range(in, out, (size_t)size, dst);
+        vfs_close(out, dst);
         finish_run(OP_SERVERCOPY, i);
         vfs_close(in, src);
-        vfs_close(out, dst);
         vfs_unlink(dst);
     }
 

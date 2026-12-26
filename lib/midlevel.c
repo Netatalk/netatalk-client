@@ -31,7 +31,6 @@
 
 #include "afp_internal.h"
 #include "did.h"
-#include "dsi.h"
 #include "codepage.h"
 #include "compat.h"
 #include "lowlevel.h"
@@ -434,6 +433,29 @@ int ml_entry(struct afp_volume *volume, const char *path, int how,
 }
 
 /*!
+ * @brief Give the entries the cache counts for a resolved directory
+ *
+ * The count holds as long as the directory's other parameters: a change the
+ * client makes in the directory ends them.
+ *
+ * @param[in] volume  volume of the directory
+ * @param[in] t       the resolved path
+ * @returns the count, AFP's 65 535 at most, or -1 while the cache holds no
+ *          parameters of the directory
+ */
+static int held_count(struct afp_volume *volume, const struct ml_target *t)
+{
+    struct afp_dirent e;
+
+    if ((dir_cache_lookup(volume, t->did, t->name, &e) & DIR_CACHE_STAT)
+            && e.isdir && (e.valid & kFPOffspringCountBit)) {
+        return e.offspring;
+    }
+
+    return -1;
+}
+
+/*!
  * @brief List the directory at a UNIX path
  *
  * A listing refused under cached IDs is retried once if a fresh walk finds
@@ -459,7 +481,7 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
     }
 
     sent = dir_cache_changes(volume);
-    ret = ll_readdir(volume, t.did, t.afp_name, l);
+    ret = ll_readdir(volume, t.did, t.afp_name, held_count(volume, &t), l);
 
     if (ret == -ENOENT) {
         refused_did = t.did;
@@ -473,7 +495,8 @@ int ml_list_directory(struct afp_volume *volume, const char *path,
             ret = -ENOENT;
         } else {
             sent = dir_cache_changes(volume);
-            ret = ll_readdir(volume, t.did, t.afp_name, l);
+            ret = ll_readdir(volume, t.did, t.afp_name,
+                             held_count(volume, &t), l);
         }
     }
 
@@ -1249,9 +1272,6 @@ int ml_close(struct afp_volume * volume, struct afp_file_info * fp)
     return ret ? -ret : synced;
 }
 
-/* The write speed of the slowest disk the server flushes or copies to. */
-#define AFP_DISK_BYTES_PER_SECOND (1024U * 1024U)
-
 /*!
  * @brief Flush an open data or resource fork to the server's disk
  *
@@ -1268,7 +1288,6 @@ int ml_close(struct afp_volume * volume, struct afp_file_info * fp)
 int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp)
 {
     unsigned char was_dirty = fp->dirty;
-    int wait;
     int rc;
 
     if (fp->resource > AFP_META_RESOURCE) {
@@ -1281,16 +1300,13 @@ int ml_fsync(struct afp_volume * volume, struct afp_file_info * fp)
 
     /* A write that completes during the flush marks the fork again. */
     fp->dirty = 0;
-    /* The reply follows the server's fsync(2) of what the fork holds. */
-    wait = afpc_dsi_transfer_wait(volume->server, fp->size,
-                                  AFP_DISK_BYTES_PER_SECOND);
     /* A server without FPSyncFork answers kFPCallNotSupported. */
     rc = volume->server->using_version->av_number >= 31
-         ? afp_syncfork(volume, fork_number(volume, fp), wait)
+         ? afp_syncfork(volume, fork_number(volume, fp))
          : kFPCallNotSupported;
 
     if (rc == kFPCallNotSupported) {
-        rc = afp_flushfork(volume, fork_number(volume, fp), wait);
+        rc = afp_flushfork(volume, fork_number(volume, fp));
     }
 
     /* Netatalk dates a written resource fork at its flush. */
@@ -1595,10 +1611,7 @@ static ssize_t copy_into_destination(struct afp_volume *volume,
 
     if (deleted) {
         rc = afp_copyfile(volume, in->did, in->afp_name, out->did,
-                          out->afp_name,
-                          afpc_dsi_transfer_wait(volume->server,
-                                                 src->size + src->resourcesize,
-                                                 AFP_DISK_BYTES_PER_SECOND));
+                          out->afp_name);
     }
 
     /* The name holds a file, never truncated. It is a copy whose reply timed
