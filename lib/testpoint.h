@@ -102,6 +102,7 @@ enum afpc_point {
     AFPC_POINT_SHORT_FORK,
     AFPC_POINT_READ_GROW,
     AFPC_POINT_SEND_FILLED,
+    AFPC_POINT_FRAME_PIECE,
 };
 
 typedef int (*afpc_point_fn)(enum afpc_point point, void *object);
