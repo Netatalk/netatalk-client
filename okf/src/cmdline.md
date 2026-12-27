@@ -5,7 +5,7 @@ description: "6 files, 145 functions."
 resource: "https://github.com/Netatalk/netatalk-client/tree/main/cmdline"
 tags: ["cmdline"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 # Files
@@ -19,14 +19,14 @@ generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
 
 # Includes headers from
 
-* [lib](lib.md): 6 includes
+* [lib](lib.md): 7 includes
 * [include/netatalk-client](include/netatalk-client.md): 2 includes
 * [discovery](discovery.md): 1 includes
 
 # Calls into
 
 * [daemon](daemon.md): 93 calls
-* [lib](lib.md): 23 calls
+* [lib](lib.md): 25 calls
 * [discovery](discovery.md): 6 calls
 
 # Most called functions

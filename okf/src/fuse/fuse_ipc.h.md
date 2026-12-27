@@ -5,7 +5,7 @@ description: "afpfsd's IPC: its socket, commands, requests and response"
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/fuse/fuse_ipc.h"
 tags: ["fuse"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [fuse](../fuse.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -26,7 +26,7 @@ Part of the [fuse](../fuse.md) subsystem. Built from the commit recorded in [bui
 
 ### struct afpfsd_ipc_mount_request
 
-Defined at line 52.
+Defined at line 53.
 * `struct afpc_url url`
 * `unsigned int uam_mask`
 * `char mountpoint`
@@ -37,37 +37,37 @@ Defined at line 52.
 
 ### struct afpfsd_ipc_response
 
-Defined at line 76.
+Defined at line 77.
 * `char result`
 * `unsigned int len`
 
 ### struct afpfsd_ipc_resume_request
 
-Defined at line 40.
+Defined at line 41.
 * `char mountpoint`
 
 ### struct afpfsd_ipc_spawn_mount_request
 
-Defined at line 70.
+Defined at line 71.
 * `char mountpoint`
 * `char socket_id`
 * `char volumename`
 
 ### struct afpfsd_ipc_status_request
 
-Defined at line 64.
+Defined at line 65.
 * `char volumename`
 * `char servername`
 * `char mountpoint`
 
 ### struct afpfsd_ipc_suspend_request
 
-Defined at line 44.
+Defined at line 45.
 * `char mountpoint`
 
 ### struct afpfsd_ipc_unmount_request
 
-Defined at line 48.
+Defined at line 49.
 * `char mountpoint`
 
 # Macros

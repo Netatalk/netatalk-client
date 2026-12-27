@@ -5,7 +5,7 @@ description: "The SRP UAM."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/uams_srp.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -69,7 +69,7 @@ int srp_login(struct afp_server *server, char *username, char *passwd)
 
 Defined at lines 145 to 546. Declared in [lib/uams.h](uams.h.md).
 
-Calls: [afp_logincont](proto_login.c.md#afp_logincont), [afp_loginext](proto_login.c.md#afp_loginext), [log_for_client](log.c.md#log_for_client), [mgf1_sha1](uams_srp.c.md#mgf1_sha1), [read_uint16_be](uams_srp.c.md#read_uint16_be), [sha1_multi](uams_srp.c.md#sha1_multi), [strip_leading_zeros](uams_srp.c.md#strip_leading_zeros)
+Calls: [afp_login_initial](proto_login.c.md#afp_login_initial), [afp_logincont](proto_login.c.md#afp_logincont), [log_for_client](log.c.md#log_for_client), [mgf1_sha1](uams_srp.c.md#mgf1_sha1), [read_uint16_be](uams_srp.c.md#read_uint16_be), [sha1_multi](uams_srp.c.md#sha1_multi), [strip_leading_zeros](uams_srp.c.md#strip_leading_zeros)
 
 Called through [`afp_uam::do_server_login`](uams.c.md#struct-afp_uam) by: [afp_dologin](uams.c.md#afp_dologin)
 

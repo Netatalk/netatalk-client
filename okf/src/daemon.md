@@ -5,7 +5,7 @@ description: "11 files, 231 functions."
 resource: "https://github.com/Netatalk/netatalk-client/tree/main/daemon"
 tags: ["daemon"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 # Files
@@ -30,7 +30,7 @@ generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
 
 # Calls into
 
-* [lib](lib.md): 206 calls
+* [lib](lib.md): 214 calls
 * [common](common.md): 2 calls
 
 # Called from

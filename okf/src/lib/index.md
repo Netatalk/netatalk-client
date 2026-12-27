@@ -38,6 +38,7 @@
 * [proto_files.c](proto_files.c.md) - AFP file and parameter requests, reads, writes and copies, and the parsers of the replies that carry data.
 * [proto_fork.c](proto_fork.c.md) - AFP fork requests and the parsing of their replies.
 * [proto_login.c](proto_login.c.md) - FPLogin, FPLoginExt, FPLoginCont, FPLogout and FPChangePassword.
+* [proto_login.h](proto_login.h.md) - No functions or types.
 * [proto_map.c](proto_map.c.md) - FPGetUserInfo, FPMapID and FPMapName: user and group IDs and names.
 * [proto_reply.c](proto_reply.c.md) - The table that gives a reply to its AFP command's parser.
 * [proto_replyblock.c](proto_replyblock.c.md) - The parser of the file and directory parameters a reply carries.

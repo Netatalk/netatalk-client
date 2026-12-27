@@ -1,11 +1,11 @@
 ---
 type: Subsystem
 title: "lib"
-description: "65 files, 576 functions."
+description: "66 files, 586 functions."
 resource: "https://github.com/Netatalk/netatalk-client/tree/main/lib"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 # Files
@@ -48,6 +48,7 @@ generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
 * [lib/proto_files.c](lib/proto_files.c.md): AFP file and parameter requests, reads, writes and copies, and the parsers of the replies that carry data.
 * [lib/proto_fork.c](lib/proto_fork.c.md): AFP fork requests and the parsing of their replies.
 * [lib/proto_login.c](lib/proto_login.c.md): FPLogin, FPLoginExt, FPLoginCont, FPLogout and FPChangePassword.
+* [lib/proto_login.h](lib/proto_login.h.md): No functions or types.
 * [lib/proto_map.c](lib/proto_map.c.md): FPGetUserInfo, FPMapID and FPMapName: user and group IDs and names.
 * [lib/proto_reply.c](lib/proto_reply.c.md): The table that gives a reply to its AFP command's parser.
 * [lib/proto_replyblock.c](lib/proto_replyblock.c.md): The parser of the file and directory parameters a reply carries.
@@ -84,26 +85,26 @@ generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
 
 * [daemon](daemon.md): 32 includes
 * [fuse](fuse.md): 27 includes
-* [cmdline](cmdline.md): 6 includes
+* [cmdline](cmdline.md): 7 includes
 
 # Called from
 
-* [daemon](daemon.md): 206 calls
-* [fuse](fuse.md): 167 calls
-* [cmdline](cmdline.md): 23 calls
+* [daemon](daemon.md): 214 calls
+* [fuse](fuse.md): 169 calls
+* [cmdline](cmdline.md): 25 calls
 
 # Most called functions
 
-* [log_for_client](lib/log.c.md#log_for_client): 140 callers
-* [afpc_dsi_setup_header](lib/dsi.c.md#afpc_dsi_setup_header): 50 callers
-* [afpc_dsi_send](lib/dsi.c.md#afpc_dsi_send): 46 callers
+* [log_for_client](lib/log.c.md#log_for_client): 139 callers
+* [afpc_dsi_setup_header](lib/dsi.c.md#afpc_dsi_setup_header): 49 callers
+* [afpc_dsi_send](lib/dsi.c.md#afpc_dsi_send): 45 callers
 * [afp_server_release](lib/afp.c.md#afp_server_release): 39 callers
 * [afp_volume_find_by_pointer_hold](lib/afp.c.md#afp_volume_find_by_pointer_hold): 21 callers
+* [afp_validate_username](lib/utils.c.md#afp_validate_username): 19 callers
 * [copy_path](lib/utils.c.md#copy_path): 19 callers
 * [sizeof_path_header](lib/utils.c.md#sizeof_path_header): 19 callers
 * [unixpath_to_afppath](lib/utils.c.md#unixpath_to_afppath): 19 callers
 * [dir_cache_remove](lib/did.c.md#dir_cache_remove): 17 callers
-* [ml_resolve](lib/midlevel.c.md#ml_resolve): 17 callers
 
 # Functions without a static caller
 

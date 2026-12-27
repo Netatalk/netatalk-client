@@ -12,7 +12,7 @@ Generated from Doxygen XML; see [Build record](build.md) for the commit and coun
 
 # Build
 
-* [Build record](build.md) - Netatalk Client commit b9e355722bae rendered by process:okf-from-doxygen/1 from Doxygen 1.15.0.
+* [Build record](build.md) - Netatalk Client commit 7bdddf39ab8d rendered by process:okf-from-doxygen/1 from Doxygen 1.15.0.
 
 # Subsystems
 
@@ -24,7 +24,7 @@ Generated from Doxygen XML; see [Build record](build.md) for the commit and coun
 * [discovery/client](src/discovery/client.md) - 2 files, 26 functions.
 * [fuse](src/fuse.md) - 11 files, 144 functions.
 * [include/netatalk-client](src/include/netatalk-client.md) - 5 files, 0 functions.
-* [lib](src/lib.md) - 65 files, 576 functions.
+* [lib](src/lib.md) - 66 files, 586 functions.
 
 # Sources
 

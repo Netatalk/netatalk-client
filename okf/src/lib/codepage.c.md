@@ -5,7 +5,7 @@ description: "Name conversion between client UTF-8 and the AFP name encodings."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/codepage.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -38,7 +38,7 @@ Parameters:
 
 Returns: 1 when a four-byte sequence is present, else 0
 
-Called by: [convert_path_to_afp](codepage.c.md#convert_path_to_afp), [copy_if_supplementary_utf8](codepage.c.md#copy_if_supplementary_utf8)
+Called by: [convert_utf8_to_mac_roman](codepage.c.md#convert_utf8_to_mac_roman), [copy_if_supplementary_utf8](codepage.c.md#copy_if_supplementary_utf8)
 
 ### utf8_is_ascii
 
@@ -106,7 +106,7 @@ Called by: [convert_name_to_unix](codepage.c.md#convert_name_to_unix), [convert_
 static char16 * ucs2_buffer_get(struct ucs2_buffer *buffer, size_t chars)
 ```
 
-Defined at lines 147 to 157.
+Defined at lines 147 to 161.
 
 Take a UCS-2 buffer, on the stack when it fits.
 
@@ -126,7 +126,7 @@ Mentioned in the documentation of: [ucs2_buffer_put](codepage.c.md#ucs2_buffer_p
 static void ucs2_buffer_put(struct ucs2_buffer *buffer)
 ```
 
-Defined at lines 164 to 167.
+Defined at lines 168 to 171.
 
 Release a buffer [ucs2_buffer_get()](codepage.c.md#ucs2_buffer_get) took.
 
@@ -143,7 +143,7 @@ Mentioned in the documentation of: [ucs2_buffer_get](codepage.c.md#ucs2_buffer_g
 static int utf8_decodes_whole(const char *src, int src_len)
 ```
 
-Defined at lines 176 to 198.
+Defined at lines 180 to 202.
 
 Tell whether a UTF-8 string decodes whole and unchanged.
 
@@ -163,7 +163,7 @@ Called by: [convert_path_to_afp](codepage.c.md#convert_path_to_afp)
 int convert_mac_roman_to_utf8(const char *src, int src_len, char *dest, int dest_len)
 ```
 
-Defined at lines 209 to 235.
+Defined at lines 213 to 239.
 
 Convert a Mac Roman string to UTF-8.
 
@@ -187,7 +187,7 @@ Uses file-scope variables: `mac_roman_2uni` in [lib/mac_roman.h](mac_roman.h.md)
 static unsigned char unicode_to_mac_roman(char16 uc)
 ```
 
-Defined at lines 243 to 270.
+Defined at lines 247 to 274.
 
 Map a UCS-2 character to its Mac Roman byte.
 
@@ -203,26 +203,24 @@ Uses file-scope variables: `mac_roman_page00` in [lib/mac_roman.h](mac_roman.h.m
 ### convert_utf8_to_mac_roman
 
 ```c
-static int convert_utf8_to_mac_roman(const char *src, int src_len, char *dest, int dest_len)
+int convert_utf8_to_mac_roman(const char *src, size_t src_len, char *dest, size_t dest_len)
 ```
 
-Defined at lines 285 to 337.
+Defined at lines 285 to 342.
 
 Convert a UTF-8 string to Mac Roman.
-
-A result is never longer than its source, so a dest_len above src_len holds it.
 
 Parameters:
 * `src`: UTF-8 string
 * `src_len`: bytes of src to convert
 * `dest`: receives the Mac Roman string, "" on refusal
-* `dest_len`: capacity of dest, above src_len
+* `dest_len`: capacity of dest
 
-Returns: 0, or -1 for a string that does not decode whole or has a character Mac Roman lacks
+Returns: 0, or -1 when the string cannot be represented in dest
 
-Calls: [UTF8toUCS2](unicode.c.md#utf8toucs2), [ucs2_buffer_get](codepage.c.md#ucs2_buffer_get), [ucs2_buffer_put](codepage.c.md#ucs2_buffer_put), [unicode_to_mac_roman](codepage.c.md#unicode_to_mac_roman)
+Calls: [UTF8toUCS2](unicode.c.md#utf8toucs2), [contains_supplementary_utf8](codepage.c.md#contains_supplementary_utf8), [ucs2_buffer_get](codepage.c.md#ucs2_buffer_get), [ucs2_buffer_put](codepage.c.md#ucs2_buffer_put), [unicode_to_mac_roman](codepage.c.md#unicode_to_mac_roman)
 
-Called by: [convert_path_to_afp](codepage.c.md#convert_path_to_afp)
+Called by: [afp_dopasswd](uams.c.md#afp_dopasswd), [afp_login_build_payload](proto_login.c.md#afp_login_build_payload), [convert_path_to_afp](codepage.c.md#convert_path_to_afp)
 
 ### convert_name_to_unix
 
@@ -230,7 +228,7 @@ Called by: [convert_path_to_afp](codepage.c.md#convert_path_to_afp)
 int convert_name_to_unix(char encoding, const char *src, size_t src_len, char *dest, size_t dest_len)
 ```
 
-Defined at lines 353 to 401.
+Defined at lines 358 to 406.
 
 Convert a name from an AFP encoding to the UNIX form.
 
@@ -257,7 +255,7 @@ Mentioned in the documentation of: [convert_path_to_unix](codepage.c.md#convert_
 int convert_path_to_unix(char encoding, char *dest, char *src, int dest_len)
 ```
 
-Defined at lines 412 to 422.
+Defined at lines 417 to 427.
 
 Convert a NUL-terminated AFP path to the UNIX form.
 
@@ -281,7 +279,7 @@ Mentioned in the documentation of: [restore_link_separators](midlevel.c.md#resto
 int convert_path_to_afp(char encoding, char *dest, const char *src, int dest_len)
 ```
 
-Defined at lines 437 to 508.
+Defined at lines 442 to 512.
 
 Convert a UTF-8 path to the volume's AFP name encoding.
 
@@ -295,7 +293,7 @@ Parameters:
 
 Returns: 0, or -1 when the path does not convert or fit, or a Mac Roman result exceeds 255 bytes
 
-Calls: [contains_supplementary_utf8](codepage.c.md#contains_supplementary_utf8), [convert_utf8_to_mac_roman](codepage.c.md#convert_utf8_to_mac_roman), [convert_utf8pre_to_utf8dec](codepage.c.md#convert_utf8pre_to_utf8dec), [copy_identity](codepage.c.md#copy_identity), [copy_if_supplementary_utf8](codepage.c.md#copy_if_supplementary_utf8), [utf8_decodes_whole](codepage.c.md#utf8_decodes_whole), [utf8_is_ascii](codepage.c.md#utf8_is_ascii)
+Calls: [convert_utf8_to_mac_roman](codepage.c.md#convert_utf8_to_mac_roman), [convert_utf8pre_to_utf8dec](codepage.c.md#convert_utf8pre_to_utf8dec), [copy_identity](codepage.c.md#copy_identity), [copy_if_supplementary_utf8](codepage.c.md#copy_if_supplementary_utf8), [utf8_decodes_whole](codepage.c.md#utf8_decodes_whole), [utf8_is_ascii](codepage.c.md#utf8_is_ascii)
 
 Called by: [appledouble_readdir](resource.c.md#appledouble_readdir), [convert_path_to_afp_alloc](midlevel.c.md#convert_path_to_afp_alloc), [ll_wire_name](lowlevel.c.md#ll_wire_name)
 
@@ -305,7 +303,7 @@ Called by: [appledouble_readdir](resource.c.md#appledouble_readdir), [convert_pa
 int convert_utf8dec_to_utf8pre(const char *src, int src_len, char *dest, int dest_len)
 ```
 
-Defined at lines 524 to 618.
+Defined at lines 528 to 622.
 
 Precompose a decomposed UTF-8 string, the AFP form, into the form the client shows.
 
@@ -329,7 +327,7 @@ Called by: [afp_getsrvrparms_reply](proto_server.c.md#afp_getsrvrparms_reply), [
 static void decompose_char(char16 c, char16 **dest)
 ```
 
-Defined at lines 626 to 637.
+Defined at lines 630 to 641.
 
 Append the full decomposition of a character.
 
@@ -347,7 +345,7 @@ Called by: [convert_utf8pre_to_utf8dec](codepage.c.md#convert_utf8pre_to_utf8dec
 int convert_utf8pre_to_utf8dec(const char *src, int src_len, char *dest, int dest_len)
 ```
 
-Defined at lines 650 to 718.
+Defined at lines 654 to 722.
 
 Decompose a precomposed UTF-8 string, the client's form, into the AFP form.
 

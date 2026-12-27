@@ -5,7 +5,7 @@ description: "Servers and volumes: connecting, attaching, detaching, server list
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/afp.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -795,7 +795,7 @@ Called by: [afpc_dsi_incoming_closesession](dsi.c.md#afpc_dsi_incoming_closesess
 int afp_server_login(struct afp_server *server, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1082 to 1149.
+Defined at lines 1082 to 1180.
 
 Log in with the server's UAM, user name and password.
 
@@ -807,7 +807,7 @@ Parameters:
 
 Returns: 0, also for kFPMiscErr and kFPCallNotSupported, which it takes for a session already logged in, or 1 when the login fails
 
-Calls: [afp_dologin](uams.c.md#afp_dologin)
+Calls: [afp_dologin](uams.c.md#afp_dologin), [afp_validate_username](utils.c.md#afp_validate_username)
 
 Called by: [afp_server_complete_connection](server.c.md#afp_server_complete_connection), [reconnect_held](afp.c.md#reconnect_held)
 
@@ -817,7 +817,7 @@ Called by: [afp_server_complete_connection](server.c.md#afp_server_complete_conn
 int afp_server_passwd(struct afp_server *server, char *username, char *oldpasswd, char *newpasswd)
 ```
 
-Defined at lines 1160 to 1165.
+Defined at lines 1191 to 1196.
 
 Change a user's password with the session's UAM.
 
@@ -839,7 +839,7 @@ Called by: [process_changepw](../daemon/commands.c.md#process_changepw)
 struct afp_volume * find_volume_by_name(struct afp_server *server, char *volname)
 ```
 
-Defined at lines 1176 to 1208.
+Defined at lines 1207 to 1239.
 
 Find a volume by the name a URL gives.
 
@@ -859,7 +859,7 @@ Called by: [command_sub_attach_volume](../daemon/commands.c.md#command_sub_attac
 static int open_volume(struct afp_volume *volume, struct afp_server *server, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1223 to 1306.
+Defined at lines 1254 to 1337.
 
 Open a volume and take its name encoding and attributes.
 
@@ -884,7 +884,7 @@ Called by: [afp_connect_volume](afp.c.md#afp_connect_volume), [reconnect_held](a
 int afp_connect_volume(struct afp_volume *volume, struct afp_server *server, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1318 to 1328.
+Defined at lines 1349 to 1359.
 
 Open a volume, and mark it mounted and attached.
 
@@ -907,7 +907,7 @@ Called by: [volopen](../daemon/commands.c.md#volopen), [volopen](../fuse/command
 int afp_server_reconnects_here(const struct afp_server *server)
 ```
 
-Defined at lines 1338 to 1341.
+Defined at lines 1369 to 1372.
 
 Test whether this thread runs the server's reconnect.
 
@@ -926,7 +926,7 @@ Uses file-scope variables: `reconnecting`
 static int reconnect_held(struct afp_server *s, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1358 to 1581.
+Defined at lines 1389 to 1612.
 
 Connect a disconnected server again, log in and reopen its volumes, for the thread that owns its reconnect.
 
@@ -954,7 +954,7 @@ Mentioned in the documentation of: [afp_server_reconnect](afp.c.md#afp_server_re
 int afp_server_reconnect(struct afp_server *s, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1597 to 1614.
+Defined at lines 1628 to 1645.
 
 Connect a disconnected server again, log in and reopen its volumes.
 
@@ -980,7 +980,7 @@ Mentioned in the documentation of: [afp_server_resume](afp.c.md#afp_server_resum
 int afp_server_suspend(struct afp_server *s)
 ```
 
-Defined at lines 1624 to 1633.
+Defined at lines 1655 to 1664.
 
 Suspend a server's session.
 
@@ -1001,7 +1001,7 @@ Called by: [process_suspend](../fuse/commands.c.md#process_suspend)
 int afp_server_resume(struct afp_server *s, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1647 to 1663.
+Defined at lines 1678 to 1694.
 
 Resume a suspended server's session with a reconnect.
 
@@ -1025,7 +1025,7 @@ Called by: [afp_server_resume_loud](../fuse/commands.c.md#afp_server_resume_loud
 void afp_server_set_restart_hook(void(*hook)(struct afp_server *server))
 ```
 
-Defined at lines 1674 to 1677.
+Defined at lines 1705 to 1708.
 
 Set the function [afp_server_restart()](afp.c.md#afp_server_restart) runs once the password is written, before the reconnect, for the unit tests.
 
@@ -1040,7 +1040,7 @@ Uses file-scope variables: `restart_hook`
 int afp_server_restart(struct afp_server *s, struct addrinfo *address, const char *password, char *mesg, unsigned int *l, unsigned int max)
 ```
 
-Defined at lines 1698 to 1736.
+Defined at lines 1729 to 1767.
 
 Restart a disconnected server's session at an address, with a password.
 
@@ -1070,7 +1070,7 @@ Mentioned in the documentation of: [afp_server_set_restart_hook](afp.c.md#afp_se
 int afp_server_connect(struct afp_server *server, int full)
 ```
 
-Defined at lines 1751 to 1893.
+Defined at lines 1782 to 1924.
 
 Connect a server's session socket to the first address that answers.
 
@@ -1094,7 +1094,7 @@ Uses file-scope variables: `server_base`, `server_list_mutex`
 int afp_server_open_session(struct afp_server *server)
 ```
 
-Defined at lines 1907 to 1934.
+Defined at lines 1938 to 1965.
 
 Open a DSI session, once more on a fresh connection when refused.
 
@@ -1117,7 +1117,7 @@ Uses file-scope variables: `reconnecting`
 struct afp_versions * pick_version(unsigned char *versions, unsigned char requested)
 ```
 
-Defined at lines 1943 to 1977.
+Defined at lines 1974 to 2008.
 
 The highest AFP version both sides speak, at most the one asked for.
 
@@ -1135,7 +1135,7 @@ Called by: [afp_server_complete_connection](server.c.md#afp_server_complete_conn
 int pick_uam(unsigned int uam2, unsigned int uam1)
 ```
 
-Defined at lines 1986 to 1997.
+Defined at lines 2017 to 2028.
 
 The highest UAM both masks hold.
 
@@ -1153,7 +1153,7 @@ Called by: [afp_server_complete_connection](server.c.md#afp_server_complete_conn
 int afp_list_volnames(struct afp_server *server, char *names, int max)
 ```
 
-Defined at lines 2009 to 2028.
+Defined at lines 2040 to 2059.
 
 Write a server's volume names, comma-separated.
 

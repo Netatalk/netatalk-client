@@ -5,7 +5,7 @@ description: "The public transport: one AFP session that library consumers drive
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/transport.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -19,13 +19,14 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 * [dsi_protocol.h](dsi_protocol.h.md)
 * [netatalk-client/transport.h](../include/netatalk-client/transport.h.md)
 * [uam_registry.h](uam_registry.h.md)
+* [utils.h](utils.h.md)
 * System headers: `errno.h`, `limits.h`, `pthread.h`, `stdint.h`, `stdio.h`, `stdlib.h`, `string.h`
 
 # Function tables
 
 ### transport_client
 
-Initialized at line 79 as `struct libafpclient`. Assigns:
+Initialized at line 80 as `struct libafpclient`. Assigns:
 
 * `log_for_client`: [transport_log](transport.c.md#transport_log)
 
@@ -37,7 +38,7 @@ Initialized at line 79 as `struct libafpclient`. Assigns:
 static void transport_log(void *priv, enum logtypes logtype, int loglevel, const char *message)
 ```
 
-Defined at lines 62 to 77.
+Defined at lines 63 to 78.
 
 Called through [`libafpclient::log_for_client`](client.h.md#struct-libafpclient) by: [log_for_clientf](log.c.md#log_for_clientf)
 
@@ -51,7 +52,7 @@ Dispatched via: [transport_client](transport.c.md#transport_client)
 static int ensure_transport_initialized(void)
 ```
 
-Defined at lines 87 to 106.
+Defined at lines 88 to 107.
 
 Calls: [afp_main_quick_startup](loop.c.md#afp_main_quick_startup), [init_uams](uams.c.md#init_uams), [libafpclient_register](client.c.md#libafpclient_register)
 
@@ -65,7 +66,7 @@ Uses file-scope variables: `init_mutex`, `transport_client`, `transport_initiali
 int afpc_transport_init(afpc_transport_log_callback callback, void *context)
 ```
 
-Defined at lines 108 to 115.
+Defined at lines 109 to 116.
 
 Calls: [ensure_transport_initialized](transport.c.md#ensure_transport_initialized)
 
@@ -77,7 +78,7 @@ Uses file-scope variables: `log_mutex`, `transport_log_callback`, `transport_log
 unsigned int afpc_transport_default_uams(void)
 ```
 
-Defined at lines 117 to 124.
+Defined at lines 118 to 125.
 
 Calls: [default_uams_mask](uams.c.md#default_uams_mask), [ensure_transport_initialized](transport.c.md#ensure_transport_initialized)
 
@@ -87,7 +88,7 @@ Calls: [default_uams_mask](uams.c.md#default_uams_mask), [ensure_transport_initi
 unsigned int afpc_transport_uam_mask(const char *name)
 ```
 
-Defined at lines 126 to 133.
+Defined at lines 127 to 134.
 
 Calls: [ensure_transport_initialized](transport.c.md#ensure_transport_initialized), [find_uam_by_name](uams.c.md#find_uam_by_name)
 
@@ -97,7 +98,7 @@ Calls: [ensure_transport_initialized](transport.c.md#ensure_transport_initialize
 const char * afpc_transport_uam_name(unsigned int mask)
 ```
 
-Defined at lines 135 to 142.
+Defined at lines 136 to 143.
 
 Calls: [ensure_transport_initialized](transport.c.md#ensure_transport_initialized), [uam_bitmap_to_string](uams_def.c.md#uam_bitmap_to_string)
 
@@ -107,7 +108,7 @@ Calls: [ensure_transport_initialized](transport.c.md#ensure_transport_initialize
 static int copy_option(char *destination, size_t capacity, const char *source)
 ```
 
-Defined at lines 144 to 159.
+Defined at lines 145 to 160.
 
 Called by: [afpc_transport_connect](transport.c.md#afpc_transport_connect)
 
@@ -117,9 +118,9 @@ Called by: [afpc_transport_connect](transport.c.md#afpc_transport_connect)
 int afpc_transport_connect(const struct afpc_transport_options *options, struct afpc_transport **transport)
 ```
 
-Defined at lines 161 to 227.
+Defined at lines 162 to 234.
 
-Calls: [afp_default_url](afp_url.c.md#afp_default_url), [afp_server_full_connect](connect.c.md#afp_server_full_connect), [afp_server_logout](afp.c.md#afp_server_logout), [copy_option](transport.c.md#copy_option), [default_uams_mask](uams.c.md#default_uams_mask), [ensure_transport_initialized](transport.c.md#ensure_transport_initialized)
+Calls: [afp_default_url](afp_url.c.md#afp_default_url), [afp_server_full_connect](connect.c.md#afp_server_full_connect), [afp_server_logout](afp.c.md#afp_server_logout), [afp_validate_username](utils.c.md#afp_validate_username), [copy_option](transport.c.md#copy_option), [default_uams_mask](uams.c.md#default_uams_mask), [ensure_transport_initialized](transport.c.md#ensure_transport_initialized)
 
 ### afpc_transport_close
 
@@ -127,7 +128,7 @@ Calls: [afp_default_url](afp_url.c.md#afp_default_url), [afp_server_full_connect
 void afpc_transport_close(struct afpc_transport **transport)
 ```
 
-Defined at lines 229 to 245.
+Defined at lines 236 to 252.
 
 Calls: [afp_server_logout](afp.c.md#afp_server_logout)
 
@@ -137,7 +138,7 @@ Calls: [afp_server_logout](afp.c.md#afp_server_logout)
 unsigned int afpc_transport_supported_uams(const struct afpc_transport *transport)
 ```
 
-Defined at lines 247 to 252.
+Defined at lines 254 to 259.
 
 ### afpc_transport_using_uam
 
@@ -145,7 +146,7 @@ Defined at lines 247 to 252.
 unsigned int afpc_transport_using_uam(const struct afpc_transport *transport)
 ```
 
-Defined at lines 254 to 258.
+Defined at lines 261 to 265.
 
 ### afpc_transport_using_version
 
@@ -153,7 +154,7 @@ Defined at lines 254 to 258.
 int afpc_transport_using_version(const struct afpc_transport *transport)
 ```
 
-Defined at lines 260 to 264.
+Defined at lines 267 to 271.
 
 ### afpc_transport_socket
 
@@ -161,7 +162,7 @@ Defined at lines 260 to 264.
 int afpc_transport_socket(const struct afpc_transport *transport)
 ```
 
-Defined at lines 266 to 269.
+Defined at lines 273 to 276.
 
 ### afpc_transport_tx_quantum
 
@@ -169,7 +170,7 @@ Defined at lines 266 to 269.
 unsigned int afpc_transport_tx_quantum(const struct afpc_transport *transport)
 ```
 
-Defined at lines 277 to 281.
+Defined at lines 284 to 288.
 
 Report the largest write one request may carry.
 
@@ -184,7 +185,7 @@ Returns: the session's quantum, 0 without a session
 unsigned int afpc_transport_rx_quantum(const struct afpc_transport *transport)
 ```
 
-Defined at lines 289 to 293.
+Defined at lines 296 to 300.
 
 Report the largest read one request may ask for.
 
@@ -199,7 +200,7 @@ Returns: the session's quantum, 0 without a session
 unsigned int afpc_transport_attention_quantum(const struct afpc_transport *transport)
 ```
 
-Defined at lines 295 to 300.
+Defined at lines 302 to 307.
 
 ### afpc_transport_get_server_parameters
 
@@ -207,7 +208,7 @@ Defined at lines 295 to 300.
 int afpc_transport_get_server_parameters(struct afpc_transport *transport)
 ```
 
-Defined at lines 302 to 312.
+Defined at lines 309 to 319.
 
 Calls: [afp_getsrvrparms](proto_server.c.md#afp_getsrvrparms)
 
@@ -217,7 +218,7 @@ Calls: [afp_getsrvrparms](proto_server.c.md#afp_getsrvrparms)
 static int raw_reply(struct afp_server *server, char *buffer, unsigned int size, void *context)
 ```
 
-Defined at lines 314 to 334.
+Defined at lines 321 to 341.
 
 Called by: [afpc_transport_raw_command](transport.c.md#afpc_transport_raw_command)
 
@@ -227,7 +228,7 @@ Called by: [afpc_transport_raw_command](transport.c.md#afpc_transport_raw_comman
 static size_t raw_read_size(const void *payload, size_t payload_len, unsigned char subcommand)
 ```
 
-Defined at lines 336 to 366.
+Defined at lines 343 to 373.
 
 Called by: [afpc_transport_raw_command](transport.c.md#afpc_transport_raw_command)
 
@@ -237,7 +238,7 @@ Called by: [afpc_transport_raw_command](transport.c.md#afpc_transport_raw_comman
 static int raw_wait(int timeout)
 ```
 
-Defined at lines 378 to 385.
+Defined at lines 385 to 392.
 
 Turn a raw command's timeout into the send's wait.
 
@@ -256,7 +257,7 @@ Called by: [afpc_transport_raw_command](transport.c.md#afpc_transport_raw_comman
 int afpc_transport_raw_command(struct afpc_transport *transport, const void *payload, size_t payload_len, unsigned char dsi_command, uint32_t data_offset, int timeout, int *afp_result, void *reply, size_t reply_capacity, size_t *reply_len)
 ```
 
-Defined at lines 408 to 526.
+Defined at lines 415 to 533.
 
 Send an AFP command the caller built and take its reply.
 
@@ -282,12 +283,12 @@ Calls: [afpc_dsi_send_with_reply](dsi.c.md#afpc_dsi_send_with_reply), [afpc_dsi_
 
 ### struct afpc_transport
 
-Defined at line 45.
+Defined at line 46.
 * `struct afp_server * server`
 
 ### struct raw_reply_context
 
-Defined at line 49.
+Defined at line 50.
 * `void * data`
 * `size_t capacity`
 * `size_t size`

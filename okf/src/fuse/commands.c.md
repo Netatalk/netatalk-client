@@ -5,7 +5,7 @@ description: "A mount daemon's commands, and the threads of its FUSE mounts."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/fuse/commands.c"
 tags: ["fuse"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [fuse](../fuse.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -30,7 +30,7 @@ Part of the [fuse](../fuse.md) subsystem. Built from the commit recorded in [bui
 
 ### client
 
-Initialized at line 1224 as `struct libafpclient`. Assigns:
+Initialized at line 1232 as `struct libafpclient`. Assigns:
 
 * `forced_ending_hook`: [fuse_forced_ending_hook](daemon.c.md#fuse_forced_ending_hook)
 * `log_enabled`: [fuse_log_enabled](commands.c.md#fuse_log_enabled)
@@ -46,7 +46,7 @@ Initialized at line 1224 as `struct libafpclient`. Assigns:
 static int ends_without_servers(void)
 ```
 
-Defined at lines 89 to 100.
+Defined at lines 90 to 101.
 
 Decide, under mount_mutex, whether a daemon with no server left ends.
 
@@ -66,7 +66,7 @@ Uses file-scope variables: `daemon_ending`, `mounts_waiting`
 static unsigned int fuse_client_response_len(struct afpfsd_client *c)
 ```
 
-Defined at lines 107 to 117.
+Defined at lines 108 to 118.
 
 Called by: [fuse_client_append](commands.c.md#fuse_client_append), [fuse_client_append_line](commands.c.md#fuse_client_append_line), [run_command](commands.c.md#run_command)
 
@@ -76,7 +76,7 @@ Called by: [fuse_client_append](commands.c.md#fuse_client_append), [fuse_client_
 static void fuse_client_append(struct afpfsd_client *c, const char *text)
 ```
 
-Defined at lines 119 to 133.
+Defined at lines 120 to 134.
 
 Calls: [fuse_client_response_len](commands.c.md#fuse_client_response_len)
 
@@ -88,7 +88,7 @@ Called by: [fuse_client_append_line](commands.c.md#fuse_client_append_line), [pr
 static void fuse_client_append_line(struct afpfsd_client *c, const char *text)
 ```
 
-Defined at lines 135 to 147.
+Defined at lines 136 to 148.
 
 Calls: [fuse_client_append](commands.c.md#fuse_client_append), [fuse_client_response_len](commands.c.md#fuse_client_response_len)
 
@@ -100,7 +100,7 @@ Called by: [fuse_log_for_client](commands.c.md#fuse_log_for_client)
 void fuse_set_log_method(int new_method)
 ```
 
-Defined at lines 149 to 152.
+Defined at lines 150 to 153.
 
 Called by: [main](daemon.c.md#main)
 
@@ -112,7 +112,7 @@ Uses file-scope variables: `fuse_log_method`
 void fuse_set_log_level(int loglevel)
 ```
 
-Defined at lines 154 to 157.
+Defined at lines 155 to 158.
 
 Calls: [loglevel_to_rank](../lib/utils.c.md#loglevel_to_rank)
 
@@ -126,7 +126,7 @@ Uses file-scope variables: `fuse_log_min_rank`
 static int fuse_scan_extra_fds(int command_fd, fd_set *set, int *max_fd)
 ```
 
-Defined at lines 171 to 207.
+Defined at lines 172 to 208.
 
 Accept a ready connection and start a thread to answer its command.
 
@@ -151,7 +151,7 @@ Dispatched via: [client](commands.c.md#client)
 static int fuse_log_enabled(void *priv, int loglevel)
 ```
 
-Defined at lines 216 to 219.
+Defined at lines 217 to 220.
 
 Test whether the daemon logs a message at a level.
 
@@ -175,7 +175,7 @@ Dispatched via: [client](commands.c.md#client)
 static void fuse_log_for_client(void *priv, enum logtypes logtype, int loglevel, const char *message)
 ```
 
-Defined at lines 229 to 246.
+Defined at lines 230 to 247.
 
 Add a message to its client's reply, or write it to the daemon's log.
 
@@ -199,7 +199,7 @@ Dispatched via: [client](commands.c.md#client)
 static void start_fuse_thread_release(struct start_fuse_thread_arg *arg)
 ```
 
-Defined at lines 266 to 271.
+Defined at lines 267 to 272.
 
 Let go of a mount thread's argument, which the last holder frees.
 
@@ -214,7 +214,7 @@ Called by: [end_fuse_thread](commands.c.md#end_fuse_thread), [process_mount](com
 static int end_fuse_thread(struct start_fuse_thread_arg *arg, int result, int error)
 ```
 
-Defined at lines 281 to 295.
+Defined at lines 282 to 296.
 
 End a mount thread's start with its result and let go of its argument.
 
@@ -235,7 +235,7 @@ Called by: [start_fuse_thread](commands.c.md#start_fuse_thread)
 static void fsname_remove_commas(char *fsname)
 ```
 
-Defined at lines 300 to 314.
+Defined at lines 301 to 315.
 
 Called by: [start_fuse_thread](commands.c.md#start_fuse_thread)
 
@@ -245,7 +245,7 @@ Called by: [start_fuse_thread](commands.c.md#start_fuse_thread)
 static char * fsname_escape_commas(char *fsnameold)
 ```
 
-Defined at lines 316 to 333.
+Defined at lines 317 to 334.
 
 Called by: [start_fuse_thread](commands.c.md#start_fuse_thread)
 
@@ -255,7 +255,7 @@ Called by: [start_fuse_thread](commands.c.md#start_fuse_thread)
 static void * start_fuse_thread(void *other)
 ```
 
-Defined at lines 344 to 477.
+Defined at lines 345 to 478.
 
 Run a volume's FUSE mount until it ends.
 
@@ -278,7 +278,7 @@ Uses file-scope variables: `mount_mutex`
 static int volopen(struct afpfsd_client *c, struct afp_volume *volume)
 ```
 
-Defined at lines 479 to 491.
+Defined at lines 480 to 492.
 
 Calls: [afp_connect_volume](../lib/afp.c.md#afp_connect_volume), [log_for_client](../lib/log.c.md#log_for_client)
 
@@ -290,7 +290,7 @@ Called by: [mount_volume](commands.c.md#mount_volume)
 static unsigned char process_suspend(struct afpfsd_client *c)
 ```
 
-Defined at lines 501 to 528.
+Defined at lines 502 to 529.
 
 Suspend the session of a mount's server, for afpc fs suspend.
 
@@ -309,7 +309,7 @@ Called by: [run_command](commands.c.md#run_command)
 static int afp_server_resume_loud(struct afpfsd_client *c, struct afp_server *s)
 ```
 
-Defined at lines 531 to 545.
+Defined at lines 532 to 546.
 
 Calls: [afp_server_resume](../lib/afp.c.md#afp_server_resume), [log_for_client](../lib/log.c.md#log_for_client)
 
@@ -321,7 +321,7 @@ Called by: [process_resume](commands.c.md#process_resume)
 static unsigned char process_resume(struct afpfsd_client *c)
 ```
 
-Defined at lines 555 to 589.
+Defined at lines 556 to 590.
 
 Resume the session of a mount's server, for afpc fs resume.
 
@@ -340,7 +340,7 @@ Called by: [run_command](commands.c.md#run_command)
 static unsigned char process_unmount(struct afpfsd_client *c)
 ```
 
-Defined at lines 598 to 655.
+Defined at lines 599 to 656.
 
 Unmount the volume at a mount point, for afpc fs unmount.
 
@@ -361,7 +361,7 @@ Uses file-scope variables: `mount_mutex`
 static unsigned char process_ping(struct afpfsd_client *c)
 ```
 
-Defined at lines 657 to 662.
+Defined at lines 658 to 663.
 
 Calls: [log_for_client](../lib/log.c.md#log_for_client)
 
@@ -373,7 +373,7 @@ Called by: [run_command](commands.c.md#run_command)
 static unsigned char process_exit(struct afpfsd_client *c)
 ```
 
-Defined at lines 664 to 669.
+Defined at lines 665 to 670.
 
 Calls: [log_for_client](../lib/log.c.md#log_for_client)
 
@@ -385,7 +385,7 @@ Called by: [run_command](commands.c.md#run_command)
 static unsigned char process_status(struct afpfsd_client *c)
 ```
 
-Defined at lines 678 to 715.
+Defined at lines 679 to 716.
 
 Answer a status command with the status of every server.
 
@@ -404,7 +404,7 @@ Called by: [run_command](commands.c.md#run_command)
 static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
 ```
 
-Defined at lines 727 to 787.
+Defined at lines 728 to 788.
 
 Check that a mount point and the FUSE device can take a mount.
 
@@ -426,7 +426,7 @@ Called by: [process_mount](commands.c.md#process_mount)
 static int process_mount(struct afpfsd_client *c)
 ```
 
-Defined at lines 796 to 996.
+Defined at lines 797 to 1003.
 
 Connect to a mount command's server and mount its volume.
 
@@ -435,7 +435,7 @@ Parameters:
 
 Returns: AFPFSD_IPC_RESULT_OK, also for a mount still starting when its wait ends, or AFPFSD_IPC_RESULT_ERROR
 
-Calls: [afp_detect_mapping](../lib/users.c.md#afp_detect_mapping), [afp_server_full_connect](../lib/connect.c.md#afp_server_full_connect), [afp_server_hold](../lib/afp.c.md#afp_server_hold), [afp_server_logout](../lib/afp.c.md#afp_server_logout), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_volume_find_by_mountpoint_hold](../lib/afp.c.md#afp_volume_find_by_mountpoint_hold), [check_mountpoint](commands.c.md#check_mountpoint), [fuse_result_to_string](fuse_error.c.md#fuse_result_to_string), [log_for_client](../lib/log.c.md#log_for_client), [mount_errno_to_string](fuse_error.c.md#mount_errno_to_string), [mount_volume](commands.c.md#mount_volume), [report_fuse_errors](fuse_error.c.md#report_fuse_errors), [server_still_valid](../lib/afp.c.md#server_still_valid), [signal_main_thread](../lib/loop.c.md#signal_main_thread), [something_is_mounted](../lib/afp.c.md#something_is_mounted), [start_fuse_thread](commands.c.md#start_fuse_thread), [start_fuse_thread_release](commands.c.md#start_fuse_thread_release)
+Calls: [afp_detect_mapping](../lib/users.c.md#afp_detect_mapping), [afp_server_full_connect](../lib/connect.c.md#afp_server_full_connect), [afp_server_hold](../lib/afp.c.md#afp_server_hold), [afp_server_logout](../lib/afp.c.md#afp_server_logout), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [afp_volume_find_by_mountpoint_hold](../lib/afp.c.md#afp_volume_find_by_mountpoint_hold), [check_mountpoint](commands.c.md#check_mountpoint), [fuse_result_to_string](fuse_error.c.md#fuse_result_to_string), [log_for_client](../lib/log.c.md#log_for_client), [mount_errno_to_string](fuse_error.c.md#mount_errno_to_string), [mount_volume](commands.c.md#mount_volume), [report_fuse_errors](fuse_error.c.md#report_fuse_errors), [server_still_valid](../lib/afp.c.md#server_still_valid), [signal_main_thread](../lib/loop.c.md#signal_main_thread), [something_is_mounted](../lib/afp.c.md#something_is_mounted), [start_fuse_thread](commands.c.md#start_fuse_thread), [start_fuse_thread_release](commands.c.md#start_fuse_thread_release)
 
 Called by: [run_command](commands.c.md#run_command)
 
@@ -445,7 +445,7 @@ Called by: [run_command](commands.c.md#run_command)
 static void run_command(struct afpfsd_client *c)
 ```
 
-Defined at lines 1004 to 1092.
+Defined at lines 1011 to 1100.
 
 Run a client's whole command and write its answer.
 
@@ -464,7 +464,7 @@ Uses file-scope variables: `daemon_ending`, `mount_mutex`, `mounts_waiting`
 static size_t command_length(unsigned char command)
 ```
 
-Defined at lines 1100 to 1121.
+Defined at lines 1108 to 1129.
 
 Give a command's length: its command byte and its request.
 
@@ -481,7 +481,7 @@ Called by: [read_command](commands.c.md#read_command)
 static int read_command(struct afpfsd_client *c)
 ```
 
-Defined at lines 1131 to 1142.
+Defined at lines 1139 to 1150.
 
 Read a client's command until it is whole.
 
@@ -500,7 +500,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static void * process_command_thread(void *other)
 ```
 
-Defined at lines 1150 to 1161.
+Defined at lines 1158 to 1169.
 
 Read a client's command, run it, and end the connection.
 
@@ -519,7 +519,7 @@ Called by: [fuse_scan_extra_fds](commands.c.md#fuse_scan_extra_fds)
 static struct afp_volume * mount_volume(struct afpfsd_client *c, struct afp_server *server, char *volname, char *volpassword)
 ```
 
-Defined at lines 1164 to 1221.
+Defined at lines 1172 to 1229.
 
 Calls: [afp_list_volnames](../lib/afp.c.md#afp_list_volnames), [find_volume_by_name](../lib/afp.c.md#find_volume_by_name), [log_for_client](../lib/log.c.md#log_for_client), [volopen](commands.c.md#volopen)
 
@@ -531,7 +531,7 @@ Called by: [process_mount](commands.c.md#process_mount)
 int fuse_register_afpclient(void)
 ```
 
-Defined at lines 1232 to 1236.
+Defined at lines 1240 to 1244.
 
 Calls: [libafpclient_register](../lib/client.c.md#libafpclient_register)
 
@@ -541,14 +541,14 @@ Called by: [main](daemon.c.md#main)
 
 ### struct afpfsd_client
 
-Defined at line 65.
+Defined at line 66.
 * `char incoming_string`
 * `char client_string`
 * `int fd`
 
 ### struct start_fuse_thread_arg
 
-Defined at line 248.
+Defined at line 249.
 * `struct afp_volume * volume`
 * `int fuse_result`
 * `int fuse_errno`

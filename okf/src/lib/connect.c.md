@@ -5,7 +5,7 @@ description: "Address lookup and the full connection of a server, through login.
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/connect.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -41,7 +41,7 @@ Called by: [afp_server_full_connect](connect.c.md#afp_server_full_connect), [fin
 struct afp_server * afp_server_full_connect(void *priv, struct afp_connection_request *req)
 ```
 
-Defined at lines 67 to 122. Declared in [lib/afp_internal.h](afp_internal.h.md).
+Defined at lines 67 to 128. Declared in [lib/afp_internal.h](afp_internal.h.md).
 
 Connect to a server and log in, as a mount or a session needs.
 
@@ -51,6 +51,6 @@ Parameters:
 
 Returns: the connected server, or NULL with errno set
 
-Calls: [afp_get_address](connect.c.md#afp_get_address), [afp_server_complete_connection](server.c.md#afp_server_complete_connection), [afp_server_connect](afp.c.md#afp_server_connect), [afp_server_init](afp.c.md#afp_server_init), [afp_server_release](afp.c.md#afp_server_release), [afp_server_remove](afp.c.md#afp_server_remove), [log_for_client](log.c.md#log_for_client)
+Calls: [afp_get_address](connect.c.md#afp_get_address), [afp_server_complete_connection](server.c.md#afp_server_complete_connection), [afp_server_connect](afp.c.md#afp_server_connect), [afp_server_init](afp.c.md#afp_server_init), [afp_server_release](afp.c.md#afp_server_release), [afp_server_remove](afp.c.md#afp_server_remove), [afp_validate_username](utils.c.md#afp_validate_username), [log_for_client](log.c.md#log_for_client)
 
 Called by: [afpc_transport_connect](transport.c.md#afpc_transport_connect), [list_authenticated_volumes](../fuse/client.c.md#list_authenticated_volumes), [process_connect](../daemon/commands.c.md#process_connect), [process_mount](../fuse/commands.c.md#process_mount)

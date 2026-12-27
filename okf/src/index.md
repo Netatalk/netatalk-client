@@ -7,4 +7,4 @@
 * [discovery](discovery.md) - 7 files, 51 functions. Files in [discovery/](discovery/).
 * [fuse](fuse.md) - 11 files, 144 functions. Files in [fuse/](fuse/).
 * [include/](include/) - directory
-* [lib](lib.md) - 65 files, 576 functions. Files in [lib/](lib/).
+* [lib](lib.md) - 66 files, 586 functions. Files in [lib/](lib/).

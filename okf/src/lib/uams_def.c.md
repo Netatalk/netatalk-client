@@ -5,7 +5,7 @@ description: "The names of the UAMs: text to bitmap, bitmap to text, short forms
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/uams_def.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -50,7 +50,7 @@ char * uam_bitmap_to_string(unsigned int bitmap)
 
 Defined at lines 81 to 95. Declared in [lib/afp_internal.h](afp_internal.h.md).
 
-Called by: [afp_status_server](status.c.md#afp_status_server), [afpc_transport_uam_name](transport.c.md#afpc_transport_uam_name), [getstatus](../cmdline/getstatus.c.md#getstatus)
+Called by: [afp_server_complete_connection](server.c.md#afp_server_complete_connection), [afp_status_server](status.c.md#afp_status_server), [afpc_transport_uam_name](transport.c.md#afpc_transport_uam_name), [getstatus](../cmdline/getstatus.c.md#getstatus)
 
 Uses file-scope variables: `afp_strings`
 

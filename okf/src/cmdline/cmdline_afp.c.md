@@ -5,7 +5,7 @@ description: "afpcmd's commands, run on a server and its volumes through libafps
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/cmdline/cmdline_afp.c"
 tags: ["cmdline"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [cmdline](../cmdline.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -13,6 +13,7 @@ Part of the [cmdline](../cmdline.md) subsystem. Built from the commit recorded i
 # Includes
 
 * [cmdline_afp.h](cmdline_afp.h.md)
+* [lib/utils.h](../lib/utils.h.md)
 * [netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md)
 * System headers: `bsd/string.h`, `ctype.h`, `dirent.h`, `errno.h`, `fcntl.h`, `inttypes.h`, `libgen.h`, `limits.h`, `readline/readline.h`, `stdint.h`, `stdio.h`, `stdlib.h`, `string.h`, `sys/ioctl.h`, `sys/stat.h`, `sys/time.h`, `sys/types.h`, `syslog.h`, `termios.h`, `time.h`, `unistd.h`
 
@@ -24,7 +25,7 @@ Part of the [cmdline](../cmdline.md) subsystem. Built from the commit recorded i
 static void cmdline_secure_clear(void *data, size_t size)
 ```
 
-Defined at lines 101 to 108.
+Defined at lines 102 to 109.
 
 Called by: [attach_volume_with_password_prompt](cmdline_afp.c.md#attach_volume_with_password_prompt), [cmdline_get_volpass](cmdline_afp.c.md#cmdline_get_volpass), [cmdline_getpass](cmdline_afp.c.md#cmdline_getpass), [com_disconnect](cmdline_afp.c.md#com_disconnect), [com_exit](cmdline_afp.c.md#com_exit), [com_pass](cmdline_afp.c.md#com_pass), [recover_session](cmdline_afp.c.md#recover_session)
 
@@ -34,7 +35,7 @@ Called by: [attach_volume_with_password_prompt](cmdline_afp.c.md#attach_volume_w
 static int cmdline_log_rank(int loglevel)
 ```
 
-Defined at lines 110 to 131.
+Defined at lines 111 to 132.
 
 Called by: [cmdline_set_log_level](cmdline_afp.c.md#cmdline_set_log_level), [cmdline_stateless_log](cmdline_afp.c.md#cmdline_stateless_log)
 
@@ -44,7 +45,7 @@ Called by: [cmdline_set_log_level](cmdline_afp.c.md#cmdline_set_log_level), [cmd
 static void cmdline_sanitize_text(const char *text, char *sanitized, size_t size)
 ```
 
-Defined at lines 133 to 173.
+Defined at lines 134 to 174.
 
 Called by: [display_text](cmdline_afp.c.md#display_text)
 
@@ -54,7 +55,7 @@ Called by: [display_text](cmdline_afp.c.md#display_text)
 static const char * current_directory(void)
 ```
 
-Defined at lines 188 to 191.
+Defined at lines 189 to 192.
 
 Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generator), [com_cd](cmdline_afp.c.md#com_cd), [com_dir](cmdline_afp.c.md#com_dir), [com_pwd](cmdline_afp.c.md#com_pwd), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [recover_session](cmdline_afp.c.md#recover_session)
 
@@ -66,7 +67,7 @@ Uses file-scope variables: `curdir`
 static int set_current_directory(const char *path)
 ```
 
-Defined at lines 193 to 200.
+Defined at lines 194 to 201.
 
 Calls: [afpc_path_set](../lib/path.c.md#afpc_path_set)
 
@@ -80,7 +81,7 @@ Uses file-scope variables: `curdir`
 static char * duplicate_remote_path(const char *path)
 ```
 
-Defined at lines 202 to 215.
+Defined at lines 203 to 216.
 
 Calls: [afpc_path_set](../lib/path.c.md#afpc_path_set)
 
@@ -92,7 +93,7 @@ Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generato
 static char * join_remote_path(const char *parent, const char *name)
 ```
 
-Defined at lines 217 to 235.
+Defined at lines 218 to 236.
 
 Calls: [afpc_path_join](../lib/path.c.md#afpc_path_join), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path)
 
@@ -104,7 +105,7 @@ Called by: [chmod_remote_tree](cmdline_afp.c.md#chmod_remote_tree), [cmdline_bat
 static char * join_local_path(const char *parent, const char *name)
 ```
 
-Defined at lines 237 to 246.
+Defined at lines 238 to 247.
 
 Calls: [afpc_path_join](../lib/path.c.md#afpc_path_join)
 
@@ -116,7 +117,7 @@ Called by: [cmdline_batch_transfer](cmdline_afp.c.md#cmdline_batch_transfer), [d
 static const char * display_text(const char *text, char *buf, size_t size)
 ```
 
-Defined at lines 248 to 252.
+Defined at lines 249 to 253.
 
 Calls: [cmdline_sanitize_text](cmdline_afp.c.md#cmdline_sanitize_text)
 
@@ -128,7 +129,7 @@ Called by: [chmod_remote_tree](cmdline_afp.c.md#chmod_remote_tree), [com_appl](c
 static const char * remote_display(const char *path)
 ```
 
-Defined at lines 263 to 267.
+Defined at lines 264 to 268.
 
 A remote path or name for a message, its controls escaped.
 
@@ -151,7 +152,7 @@ Mentioned in the documentation of: [local_display](cmdline_afp.c.md#local_displa
 static const char * local_display(const char *path)
 ```
 
-Defined at lines 278 to 282.
+Defined at lines 279 to 283.
 
 A local path for a message, its controls escaped.
 
@@ -172,7 +173,7 @@ Called by: [upload_directory](cmdline_afp.c.md#upload_directory), [upload_file](
 static int metadata_sidecar_entry(const char *name)
 ```
 
-Defined at lines 287 to 303.
+Defined at lines 288 to 304.
 
 Called by: [upload_directory](cmdline_afp.c.md#upload_directory)
 
@@ -184,7 +185,7 @@ Uses file-scope variables: `transfer_metadata_mode`
 static int command_recursive_option(char **arg)
 ```
 
-Defined at lines 308 to 329.
+Defined at lines 309 to 330.
 
 Called by: [com_chmod](cmdline_afp.c.md#com_chmod), [com_copy](cmdline_afp.c.md#com_copy), [com_delete](cmdline_afp.c.md#com_delete), [com_get](cmdline_afp.c.md#com_get), [com_put](cmdline_afp.c.md#com_put)
 
@@ -194,7 +195,7 @@ Called by: [com_chmod](cmdline_afp.c.md#com_chmod), [com_copy](cmdline_afp.c.md#
 static unsigned int get_uam_mask_for_url(void)
 ```
 
-Defined at lines 335 to 342.
+Defined at lines 336 to 343.
 
 Calls: [afp_sl_default_uams](../daemon/stateless.c.md#afp_sl_default_uams), [afp_sl_uam_by_name](../daemon/stateless.c.md#afp_sl_uam_by_name)
 
@@ -208,7 +209,7 @@ Uses file-scope variables: `url`
 static int is_recoverable_session_error(int ret)
 ```
 
-Defined at lines 344 to 347.
+Defined at lines 345 to 348.
 
 Calls: [afp_sl_recovery_for_error](../daemon/stateless.c.md#afp_sl_recovery_for_error)
 
@@ -220,7 +221,7 @@ Called by: [attach_named_volume](cmdline_afp.c.md#attach_named_volume), [com_cd]
 static void report_reconnect_identity_failure(void)
 ```
 
-Defined at lines 349 to 353.
+Defined at lines 350 to 354.
 
 Called by: [recover_session](cmdline_afp.c.md#recover_session)
 
@@ -230,7 +231,7 @@ Called by: [recover_session](cmdline_afp.c.md#recover_session)
 static int recover_session(int restore_volume, int restore_dir)
 ```
 
-Defined at lines 363 to 481.
+Defined at lines 364 to 482.
 
 Reconnect the session the daemon lost, and attach its volume and directory again.
 
@@ -252,7 +253,7 @@ Uses file-scope variables: `attach_options`, `connect_servername`, `connected`, 
 static int escape_paths_alloc(char **outgoing1, char **outgoing2, const char *incoming)
 ```
 
-Defined at lines 485 to 577.
+Defined at lines 486 to 578.
 
 Called by: [com_cd](cmdline_afp.c.md#com_cd), [com_chmod](cmdline_afp.c.md#com_chmod), [com_copy](cmdline_afp.c.md#com_copy), [com_delete](cmdline_afp.c.md#com_delete), [com_dir](cmdline_afp.c.md#com_dir), [com_get](cmdline_afp.c.md#com_get), [com_get_file](cmdline_afp.c.md#com_get_file), [com_mkdir](cmdline_afp.c.md#com_mkdir), [com_put](cmdline_afp.c.md#com_put), [com_rename](cmdline_afp.c.md#com_rename), [com_rmdir](cmdline_afp.c.md#com_rmdir), [com_touch](cmdline_afp.c.md#com_touch), [com_view](cmdline_afp.c.md#com_view)
 
@@ -262,7 +263,7 @@ Called by: [com_cd](cmdline_afp.c.md#com_cd), [com_chmod](cmdline_afp.c.md#com_c
 static unsigned int tvdiff(struct timeval *starttv, struct timeval *endtv)
 ```
 
-Defined at lines 579 to 585.
+Defined at lines 580 to 586.
 
 Called by: [printdiff](cmdline_afp.c.md#printdiff)
 
@@ -272,7 +273,7 @@ Called by: [printdiff](cmdline_afp.c.md#printdiff)
 static void printdiff(struct timeval *starttv, struct timeval *endtv, unsigned long long *amount_written)
 ```
 
-Defined at lines 587 to 600.
+Defined at lines 588 to 601.
 
 Calls: [tvdiff](cmdline_afp.c.md#tvdiff)
 
@@ -284,7 +285,7 @@ Called by: [retrieve_file](cmdline_afp.c.md#retrieve_file)
 static int cmdline_getpass(void)
 ```
 
-Defined at lines 602 to 634.
+Defined at lines 603 to 635.
 
 Calls: [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear)
 
@@ -298,7 +299,7 @@ Uses file-scope variables: `url`
 static int cmdline_get_volpass(void)
 ```
 
-Defined at lines 636 to 649.
+Defined at lines 637 to 650.
 
 Calls: [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear)
 
@@ -312,7 +313,7 @@ Uses file-scope variables: `url`
 static int attach_volume_with_password_prompt(afpc_server_t attach_server_id, afpc_volume_t *vol_id_ptr, unsigned int volume_options)
 ```
 
-Defined at lines 651 to 679.
+Defined at lines 652 to 680.
 
 Calls: [afp_sl_attach](../daemon/stateless.c.md#afp_sl_attach), [cmdline_get_volpass](cmdline_afp.c.md#cmdline_get_volpass), [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear)
 
@@ -326,7 +327,7 @@ Uses file-scope variables: `url`
 static char * get_server_path_alloc(const char *filename)
 ```
 
-Defined at lines 682 to 693.
+Defined at lines 683 to 694.
 
 Calls: [current_directory](cmdline_afp.c.md#current_directory), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path), [join_remote_path](cmdline_afp.c.md#join_remote_path)
 
@@ -338,7 +339,7 @@ Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generato
 static void metadata_warn(unsigned int warnings)
 ```
 
-Defined at lines 695 to 702.
+Defined at lines 696 to 703.
 
 Called by: [copy_local_metadata_to_remote](cmdline_afp.c.md#copy_local_metadata_to_remote), [copy_remote_metadata](cmdline_afp.c.md#copy_remote_metadata), [copy_remote_metadata_to_local](cmdline_afp.c.md#copy_remote_metadata_to_local)
 
@@ -350,7 +351,7 @@ Uses file-scope variables: `metadata_warning_emitted`
 static int metadata_list_next(const char *list, size_t size, size_t *pos, const char **name)
 ```
 
-Defined at lines 704 to 722.
+Defined at lines 705 to 723.
 
 Called by: [com_xattr](cmdline_afp.c.md#com_xattr)
 
@@ -360,7 +361,7 @@ Called by: [com_xattr](cmdline_afp.c.md#com_xattr)
 static int remote_xattr_list(const char *path, char **list, size_t *size)
 ```
 
-Defined at lines 724 to 754.
+Defined at lines 725 to 755.
 
 Calls: [afp_sl_listxattr](../daemon/stateless.c.md#afp_sl_listxattr)
 
@@ -374,7 +375,7 @@ Uses file-scope variables: `vol_id`
 static int remote_xattr_get(const char *path, const char *name, void **value, size_t *size)
 ```
 
-Defined at lines 756 to 791.
+Defined at lines 757 to 792.
 
 Calls: [afp_sl_getxattr](../daemon/stateless.c.md#afp_sl_getxattr)
 
@@ -388,7 +389,7 @@ Uses file-scope variables: `vol_id`
 static int remote_readdir_all(const char *path, struct afpc_file_info **files, unsigned int *count)
 ```
 
-Defined at lines 801 to 863.
+Defined at lines 802 to 864.
 
 Read a whole directory through the daemon, a page at a time.
 
@@ -411,7 +412,7 @@ Uses file-scope variables: `vol_id`
 static int apply_remote_posix_metadata(const char *path, const struct stat *st)
 ```
 
-Defined at lines 865 to 879.
+Defined at lines 866 to 880.
 
 Calls: [afp_sl_chmod](../daemon/stateless.c.md#afp_sl_chmod), [afp_sl_utime](../daemon/stateless.c.md#afp_sl_utime)
 
@@ -425,7 +426,7 @@ Uses file-scope variables: `vol_id`
 static int copy_local_metadata_to_remote(const char *local_path, const char *remote_path, const struct stat *st)
 ```
 
-Defined at lines 881 to 903.
+Defined at lines 882 to 904.
 
 Calls: [afp_sl_metadata_copy_local_to_remote](../daemon/metadata.c.md#afp_sl_metadata_copy_local_to_remote), [apply_remote_posix_metadata](cmdline_afp.c.md#apply_remote_posix_metadata), [metadata_warn](cmdline_afp.c.md#metadata_warn)
 
@@ -439,7 +440,7 @@ Uses file-scope variables: `transfer_metadata_mode`, `vol_id`
 static int copy_remote_metadata_to_local(const char *remote_path, const char *local_path, const struct stat *st)
 ```
 
-Defined at lines 905 to 936.
+Defined at lines 906 to 937.
 
 Calls: [afp_sl_metadata_copy_remote_to_local](../daemon/metadata.c.md#afp_sl_metadata_copy_remote_to_local), [metadata_warn](cmdline_afp.c.md#metadata_warn)
 
@@ -453,7 +454,7 @@ Uses file-scope variables: `transfer_metadata_mode`, `vol_id`
 static int copy_remote_metadata(const char *source, const char *target, const struct stat *st)
 ```
 
-Defined at lines 938 to 956.
+Defined at lines 939 to 957.
 
 Calls: [afp_sl_metadata_copy_remote_to_remote](../daemon/metadata.c.md#afp_sl_metadata_copy_remote_to_remote), [apply_remote_posix_metadata](cmdline_afp.c.md#apply_remote_posix_metadata), [metadata_warn](cmdline_afp.c.md#metadata_warn)
 
@@ -467,7 +468,7 @@ Uses file-scope variables: `transfer_metadata_mode`, `vol_id`
 static void print_file_details_basic(struct afpc_file_info *p, int size_width)
 ```
 
-Defined at lines 958 to 1013.
+Defined at lines 959 to 1014.
 
 Called by: [com_dir](cmdline_afp.c.md#com_dir)
 
@@ -477,7 +478,7 @@ Called by: [com_dir](cmdline_afp.c.md#com_dir)
 static enum directory_prompt_result prompt_next_directory_page(unsigned int shown)
 ```
 
-Defined at lines 1015 to 1087.
+Defined at lines 1016 to 1088.
 
 Called by: [com_dir](cmdline_afp.c.md#com_dir)
 
@@ -487,7 +488,7 @@ Called by: [com_dir](cmdline_afp.c.md#com_dir)
 static unsigned int directory_entries_per_screen(void)
 ```
 
-Defined at lines 1089 to 1103.
+Defined at lines 1090 to 1104.
 
 Called by: [com_dir](cmdline_afp.c.md#com_dir)
 
@@ -497,7 +498,7 @@ Called by: [com_dir](cmdline_afp.c.md#com_dir)
 static int attach_named_volume(const char *volume_name)
 ```
 
-Defined at lines 1112 to 1158.
+Defined at lines 1113 to 1159.
 
 Attach a volume of the connected server by its name, and start at its root.
 
@@ -518,7 +519,7 @@ Uses file-scope variables: `attach_options`, `server_id`, `stale_daemon_hint`, `
 static int parse_volume_slot(const char *line, unsigned int numvols, unsigned int *index)
 ```
 
-Defined at lines 1160 to 1189.
+Defined at lines 1161 to 1190.
 
 Called by: [pick_volume](cmdline_afp.c.md#pick_volume)
 
@@ -528,7 +529,7 @@ Called by: [pick_volume](cmdline_afp.c.md#pick_volume)
 static void render_volume_picker(const struct afpc_volume_info *vols, unsigned int numvols)
 ```
 
-Defined at lines 1191 to 1201.
+Defined at lines 1192 to 1202.
 
 Called by: [pick_volume](cmdline_afp.c.md#pick_volume)
 
@@ -540,7 +541,7 @@ Uses file-scope variables: `url`
 static int pick_volume(void)
 ```
 
-Defined at lines 1203 to 1268.
+Defined at lines 1204 to 1269.
 
 Calls: [afp_sl_getvols](../daemon/stateless.c.md#afp_sl_getvols), [attach_named_volume](cmdline_afp.c.md#attach_named_volume), [cmdline_afp_exit](cmdline_afp.c.md#cmdline_afp_exit), [is_recoverable_session_error](cmdline_afp.c.md#is_recoverable_session_error), [parse_volume_slot](cmdline_afp.c.md#parse_volume_slot), [recover_session](cmdline_afp.c.md#recover_session), [render_volume_picker](cmdline_afp.c.md#render_volume_picker)
 
@@ -554,7 +555,7 @@ Uses file-scope variables: `quit_requested`, `server_id`, `url`
 int com_pass(char *unused)
 ```
 
-Defined at lines 1270 to 1372.
+Defined at lines 1271 to 1373.
 
 Calls: [afp_sl_changepw](../daemon/stateless.c.md#afp_sl_changepw), [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear)
 
@@ -568,7 +569,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_dir(char *arg)
 ```
 
-Defined at lines 1374 to 1554.
+Defined at lines 1375 to 1555.
 
 Calls: [afp_sl_readdir](../daemon/stateless.c.md#afp_sl_readdir), [current_directory](cmdline_afp.c.md#current_directory), [directory_entries_per_screen](cmdline_afp.c.md#directory_entries_per_screen), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [is_recoverable_session_error](cmdline_afp.c.md#is_recoverable_session_error), [pick_volume](cmdline_afp.c.md#pick_volume), [print_file_details_basic](cmdline_afp.c.md#print_file_details_basic), [prompt_next_directory_page](cmdline_afp.c.md#prompt_next_directory_page), [recover_session](cmdline_afp.c.md#recover_session)
 
@@ -582,7 +583,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_touch(char *arg)
 ```
 
-Defined at lines 1556 to 1603.
+Defined at lines 1557 to 1604.
 
 Calls: [afp_sl_creat](../daemon/stateless.c.md#afp_sl_creat), [afp_sl_utime](../daemon/stateless.c.md#afp_sl_utime), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -596,7 +597,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static int chmod_remote_tree(const char *server_path, mode_t mode)
 ```
 
-Defined at lines 1605 to 1669.
+Defined at lines 1606 to 1670.
 
 Calls: [afp_sl_chmod](../daemon/stateless.c.md#afp_sl_chmod), [display_text](cmdline_afp.c.md#display_text), [join_remote_path](cmdline_afp.c.md#join_remote_path), [remote_readdir_all](cmdline_afp.c.md#remote_readdir_all)
 
@@ -610,7 +611,7 @@ Uses file-scope variables: `vol_id`
 int com_chmod(char *arg)
 ```
 
-Defined at lines 1671 to 1751.
+Defined at lines 1672 to 1752.
 
 Calls: [afp_sl_chmod](../daemon/stateless.c.md#afp_sl_chmod), [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [chmod_remote_tree](cmdline_afp.c.md#chmod_remote_tree), [command_recursive_option](cmdline_afp.c.md#command_recursive_option), [display_text](cmdline_afp.c.md#display_text), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -624,7 +625,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static int open_created_file(const char *path, int created, int truncate, unsigned int *fileid)
 ```
 
-Defined at lines 1765 to 1776.
+Defined at lines 1766 to 1777.
 
 Open a file after its create, removing one the create made on failure.
 
@@ -650,7 +651,7 @@ Uses file-scope variables: `vol_id`
 static int upload_file(const char *local_filename, const char *server_fullname, unsigned long long *bytes_transferred)
 ```
 
-Defined at lines 1789 to 1963.
+Defined at lines 1790 to 1964.
 
 Upload a local file to its path on the volume.
 
@@ -675,7 +676,7 @@ Uses file-scope variables: `verbose_mode`, `vol_id`
 static int make_remote_directory(const char *path, mode_t mode)
 ```
 
-Defined at lines 1975 to 2001.
+Defined at lines 1976 to 2002.
 
 Make a remote directory, or take the directory at its path.
 
@@ -699,7 +700,7 @@ Uses file-scope variables: `vol_id`
 static int upload_directory(const char *local_dirname, const char *server_parent_path, unsigned long long *total_bytes)
 ```
 
-Defined at lines 2014 to 2140.
+Defined at lines 2015 to 2141.
 
 Upload a local directory tree to its path on the volume.
 
@@ -722,7 +723,7 @@ Called by: [cmdline_batch_transfer](cmdline_afp.c.md#cmdline_batch_transfer), [c
 int com_put(char *arg)
 ```
 
-Defined at lines 2142 to 2207.
+Defined at lines 2143 to 2208.
 
 Calls: [command_recursive_option](cmdline_afp.c.md#command_recursive_option), [display_text](cmdline_afp.c.md#display_text), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [upload_directory](cmdline_afp.c.md#upload_directory), [upload_file](cmdline_afp.c.md#upload_file)
 
@@ -736,7 +737,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static int retrieve_file(const char *arg, int fd, struct stat *stat, unsigned long long *amount_written)
 ```
 
-Defined at lines 2209 to 2303.
+Defined at lines 2210 to 2304.
 
 Calls: [afp_sl_close](../daemon/stateless.c.md#afp_sl_close), [afp_sl_open](../daemon/stateless.c.md#afp_sl_open), [afp_sl_read](../daemon/stateless.c.md#afp_sl_read), [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [printdiff](cmdline_afp.c.md#printdiff), [write_all_fd](cmdline_afp.c.md#write_all_fd)
 
@@ -750,7 +751,7 @@ Uses file-scope variables: `verbose_mode`, `vol_id`
 static int download_directory(const char *server_path, const char *local_path, unsigned long long *total_bytes)
 ```
 
-Defined at lines 2305 to 2455.
+Defined at lines 2306 to 2456.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [copy_remote_metadata_to_local](cmdline_afp.c.md#copy_remote_metadata_to_local), [display_text](cmdline_afp.c.md#display_text), [join_local_path](cmdline_afp.c.md#join_local_path), [join_remote_path](cmdline_afp.c.md#join_remote_path), [remote_readdir_all](cmdline_afp.c.md#remote_readdir_all), [retrieve_file](cmdline_afp.c.md#retrieve_file)
 
@@ -764,7 +765,7 @@ Uses file-scope variables: `verbose_mode`, `vol_id`
 static int com_get_file(char *arg, unsigned long long *total)
 ```
 
-Defined at lines 2457 to 2533.
+Defined at lines 2458 to 2534.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [copy_remote_metadata_to_local](cmdline_afp.c.md#copy_remote_metadata_to_local), [display_text](cmdline_afp.c.md#display_text), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [retrieve_file](cmdline_afp.c.md#retrieve_file)
 
@@ -778,7 +779,7 @@ Uses file-scope variables: `verbose_mode`, `vol_id`
 int com_get(char *arg)
 ```
 
-Defined at lines 2535 to 2601.
+Defined at lines 2536 to 2602.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [com_get_file](cmdline_afp.c.md#com_get_file), [command_recursive_option](cmdline_afp.c.md#command_recursive_option), [display_text](cmdline_afp.c.md#display_text), [download_directory](cmdline_afp.c.md#download_directory), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -792,7 +793,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_view(char *arg)
 ```
 
-Defined at lines 2604 to 2627.
+Defined at lines 2605 to 2628.
 
 Calls: [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [retrieve_file](cmdline_afp.c.md#retrieve_file)
 
@@ -806,7 +807,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_rename(char *arg)
 ```
 
-Defined at lines 2629 to 2675.
+Defined at lines 2630 to 2676.
 
 Calls: [afp_sl_rename](../daemon/stateless.c.md#afp_sl_rename), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -820,7 +821,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static void free_command_words(char **words, int count)
 ```
 
-Defined at lines 2677 to 2688.
+Defined at lines 2678 to 2689.
 
 Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_comment](cmdline_afp.c.md#com_comment), [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_icon](cmdline_afp.c.md#com_icon), [com_resourcefork](cmdline_afp.c.md#com_resourcefork), [com_xattr](cmdline_afp.c.md#com_xattr), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc)
 
@@ -830,7 +831,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_comment](cmdline_afp.c.md
 static int parse_command_words_alloc(const char *input, char ***words, int max_words)
 ```
 
-Defined at lines 2690 to 2776.
+Defined at lines 2691 to 2777.
 
 Calls: [free_command_words](cmdline_afp.c.md#free_command_words)
 
@@ -842,7 +843,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_comment](cmdline_afp.c.md
 static int write_all_fd(int fd, const void *data, size_t size)
 ```
 
-Defined at lines 2778 to 2798.
+Defined at lines 2779 to 2799.
 
 Called by: [com_resourcefork](cmdline_afp.c.md#com_resourcefork), [retrieve_file](cmdline_afp.c.md#retrieve_file), [write_binary_file](cmdline_afp.c.md#write_binary_file), [write_icon_file_exclusive](cmdline_afp.c.md#write_icon_file_exclusive)
 
@@ -852,7 +853,7 @@ Called by: [com_resourcefork](cmdline_afp.c.md#com_resourcefork), [retrieve_file
 static int read_binary_file(const char *path, void **data, size_t *size, size_t maximum)
 ```
 
-Defined at lines 2800 to 2855.
+Defined at lines 2801 to 2856.
 
 Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_xattr](cmdline_afp.c.md#com_xattr)
 
@@ -862,7 +863,7 @@ Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_xattr](cmdlin
 static int write_binary_file(const char *path, const void *data, size_t size)
 ```
 
-Defined at lines 2857 to 2873.
+Defined at lines 2858 to 2874.
 
 Calls: [write_all_fd](cmdline_afp.c.md#write_all_fd)
 
@@ -874,7 +875,7 @@ Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_xattr](cmdlin
 static void print_bounded_hex(const void *data, size_t shown, size_t total)
 ```
 
-Defined at lines 2875 to 2892.
+Defined at lines 2876 to 2893.
 
 Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_resourcefork](cmdline_afp.c.md#com_resourcefork), [com_xattr](cmdline_afp.c.md#com_xattr)
 
@@ -884,7 +885,7 @@ Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_resourcefork]
 static int metadata_command_error(const char *operation, int ret)
 ```
 
-Defined at lines 2894 to 2903.
+Defined at lines 2895 to 2904.
 
 Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_resourcefork](cmdline_afp.c.md#com_resourcefork), [com_xattr](cmdline_afp.c.md#com_xattr), [desktop_command_error](cmdline_afp.c.md#desktop_command_error)
 
@@ -894,7 +895,7 @@ Called by: [com_finderinfo](cmdline_afp.c.md#com_finderinfo), [com_resourcefork]
 static int parse_finder_code(const char *text, uint32_t *code)
 ```
 
-Defined at lines 2905 to 2956.
+Defined at lines 2906 to 2957.
 
 Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#com_icon)
 
@@ -904,7 +905,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#co
 static void format_finder_code(uint32_t code, char *text, size_t text_size)
 ```
 
-Defined at lines 2958 to 2987.
+Defined at lines 2959 to 2988.
 
 Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#com_icon)
 
@@ -914,7 +915,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#co
 static int parse_decimal_u16(const char *text, uint16_t *value)
 ```
 
-Defined at lines 2989 to 3007.
+Defined at lines 2990 to 3008.
 
 Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#com_icon)
 
@@ -924,7 +925,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_icon](cmdline_afp.c.md#co
 static int desktop_command_error(const char *operation, int ret)
 ```
 
-Defined at lines 3009 to 3018.
+Defined at lines 3010 to 3019.
 
 Calls: [metadata_command_error](cmdline_afp.c.md#metadata_command_error)
 
@@ -936,7 +937,7 @@ Called by: [com_appl](cmdline_afp.c.md#com_appl), [com_comment](cmdline_afp.c.md
 static int write_icon_file_exclusive(const char *path, const void *data, size_t size)
 ```
 
-Defined at lines 3020 to 3042.
+Defined at lines 3021 to 3043.
 
 Calls: [write_all_fd](cmdline_afp.c.md#write_all_fd)
 
@@ -948,7 +949,7 @@ Called by: [com_icon](cmdline_afp.c.md#com_icon)
 int com_comment(char *arg)
 ```
 
-Defined at lines 3044 to 3117.
+Defined at lines 3045 to 3118.
 
 Calls: [afp_sl_desktop_get_comment](../daemon/stateless.c.md#afp_sl_desktop_get_comment), [afp_sl_desktop_set_comment](../daemon/stateless.c.md#afp_sl_desktop_set_comment), [desktop_command_error](cmdline_afp.c.md#desktop_command_error), [free_command_words](cmdline_afp.c.md#free_command_words), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc)
 
@@ -962,7 +963,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_icon(char *arg)
 ```
 
-Defined at lines 3119 to 3248.
+Defined at lines 3120 to 3249.
 
 Calls: [afp_sl_desktop_get_icon](../daemon/stateless.c.md#afp_sl_desktop_get_icon), [afp_sl_desktop_get_icon_info](../daemon/stateless.c.md#afp_sl_desktop_get_icon_info), [desktop_command_error](cmdline_afp.c.md#desktop_command_error), [format_finder_code](cmdline_afp.c.md#format_finder_code), [free_command_words](cmdline_afp.c.md#free_command_words), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc), [parse_decimal_u16](cmdline_afp.c.md#parse_decimal_u16), [parse_finder_code](cmdline_afp.c.md#parse_finder_code), [write_icon_file_exclusive](cmdline_afp.c.md#write_icon_file_exclusive)
 
@@ -976,7 +977,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_appl(char *arg)
 ```
 
-Defined at lines 3250 to 3320.
+Defined at lines 3251 to 3321.
 
 Calls: [afp_sl_desktop_get_appl](../daemon/stateless.c.md#afp_sl_desktop_get_appl), [desktop_command_error](cmdline_afp.c.md#desktop_command_error), [display_text](cmdline_afp.c.md#display_text), [format_finder_code](cmdline_afp.c.md#format_finder_code), [free_command_words](cmdline_afp.c.md#free_command_words), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc), [parse_decimal_u16](cmdline_afp.c.md#parse_decimal_u16), [parse_finder_code](cmdline_afp.c.md#parse_finder_code)
 
@@ -990,7 +991,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_xattr(char *arg)
 ```
 
-Defined at lines 3322 to 3410.
+Defined at lines 3323 to 3411.
 
 Calls: [afp_sl_removexattr](../daemon/stateless.c.md#afp_sl_removexattr), [afp_sl_setxattr](../daemon/stateless.c.md#afp_sl_setxattr), [free_command_words](cmdline_afp.c.md#free_command_words), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [metadata_command_error](cmdline_afp.c.md#metadata_command_error), [metadata_list_next](cmdline_afp.c.md#metadata_list_next), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc), [print_bounded_hex](cmdline_afp.c.md#print_bounded_hex), [read_binary_file](cmdline_afp.c.md#read_binary_file), [remote_xattr_get](cmdline_afp.c.md#remote_xattr_get), [remote_xattr_list](cmdline_afp.c.md#remote_xattr_list), [write_binary_file](cmdline_afp.c.md#write_binary_file)
 
@@ -1004,7 +1005,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_finderinfo(char *arg)
 ```
 
-Defined at lines 3412 to 3478.
+Defined at lines 3413 to 3479.
 
 Calls: [afp_sl_getfinderinfo](../daemon/stateless.c.md#afp_sl_getfinderinfo), [afp_sl_removefinderinfo](../daemon/stateless.c.md#afp_sl_removefinderinfo), [afp_sl_setfinderinfo](../daemon/stateless.c.md#afp_sl_setfinderinfo), [free_command_words](cmdline_afp.c.md#free_command_words), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [metadata_command_error](cmdline_afp.c.md#metadata_command_error), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc), [print_bounded_hex](cmdline_afp.c.md#print_bounded_hex), [read_binary_file](cmdline_afp.c.md#read_binary_file), [write_binary_file](cmdline_afp.c.md#write_binary_file)
 
@@ -1018,7 +1019,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_resourcefork(char *arg)
 ```
 
-Defined at lines 3480 to 3633.
+Defined at lines 3481 to 3634.
 
 Calls: [afp_sl_getresourcefork](../daemon/stateless.c.md#afp_sl_getresourcefork), [afp_sl_removeresourcefork](../daemon/stateless.c.md#afp_sl_removeresourcefork), [afp_sl_setresourcefork](../daemon/stateless.c.md#afp_sl_setresourcefork), [afp_sl_truncateresourcefork](../daemon/stateless.c.md#afp_sl_truncateresourcefork), [free_command_words](cmdline_afp.c.md#free_command_words), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [metadata_command_error](cmdline_afp.c.md#metadata_command_error), [parse_command_words_alloc](cmdline_afp.c.md#parse_command_words_alloc), [print_bounded_hex](cmdline_afp.c.md#print_bounded_hex), [write_all_fd](cmdline_afp.c.md#write_all_fd)
 
@@ -1032,7 +1033,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static int copy_remote_file(const char *source, const char *target, const struct stat *source_stat)
 ```
 
-Defined at lines 3646 to 3760.
+Defined at lines 3647 to 3761.
 
 Copy a file within the volume to a path.
 
@@ -1057,7 +1058,7 @@ Uses file-scope variables: `transfer_metadata_mode`, `vol_id`
 static int copy_remote_tree(const char *source, const char *target, const struct stat *source_stat)
 ```
 
-Defined at lines 3773 to 3839.
+Defined at lines 3774 to 3840.
 
 Copy a directory tree within the volume.
 
@@ -1082,7 +1083,7 @@ Uses file-scope variables: `vol_id`
 static int remote_path_within(const char *path, const struct stat *dir)
 ```
 
-Defined at lines 3852 to 3882.
+Defined at lines 3853 to 3883.
 
 Whether a remote path is a directory or lies in it, by its node.
 
@@ -1106,7 +1107,7 @@ Uses file-scope variables: `vol_id`
 static char * join_source_name(const char *target, const char *source)
 ```
 
-Defined at lines 3891 to 3909.
+Defined at lines 3892 to 3910.
 
 The path of a source's name in a target directory.
 
@@ -1126,7 +1127,7 @@ Called by: [com_copy](cmdline_afp.c.md#com_copy)
 int com_copy(char *arg)
 ```
 
-Defined at lines 3920 to 4037.
+Defined at lines 3921 to 4038.
 
 Copy a file or, with -r, a directory tree within the volume.
 
@@ -1149,7 +1150,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 static int delete_directory(const char *server_path)
 ```
 
-Defined at lines 4045 to 4101.
+Defined at lines 4046 to 4102.
 
 Remove a directory and what it holds.
 
@@ -1170,7 +1171,7 @@ Uses file-scope variables: `vol_id`
 int com_delete(char *arg)
 ```
 
-Defined at lines 4103 to 4167.
+Defined at lines 4104 to 4168.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [afp_sl_unlink](../daemon/stateless.c.md#afp_sl_unlink), [command_recursive_option](cmdline_afp.c.md#command_recursive_option), [delete_directory](cmdline_afp.c.md#delete_directory), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -1184,7 +1185,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_mkdir(char *arg)
 ```
 
-Defined at lines 4169 to 4213.
+Defined at lines 4170 to 4214.
 
 Calls: [afp_sl_mkdir](../daemon/stateless.c.md#afp_sl_mkdir), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -1198,7 +1199,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_rmdir(char *arg)
 ```
 
-Defined at lines 4215 to 4278.
+Defined at lines 4216 to 4279.
 
 Calls: [afp_sl_rmdir](../daemon/stateless.c.md#afp_sl_rmdir), [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -1212,7 +1213,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_status(char *unused)
 ```
 
-Defined at lines 4280 to 4295.
+Defined at lines 4281 to 4296.
 
 Calls: [afp_sl_status](../daemon/stateless.c.md#afp_sl_status)
 
@@ -1224,7 +1225,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_statvfs(char *unused)
 ```
 
-Defined at lines 4297 to 4351.
+Defined at lines 4298 to 4352.
 
 Calls: [afp_sl_statfs](../daemon/stateless.c.md#afp_sl_statfs), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc)
 
@@ -1238,7 +1239,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_lcd(char *path)
 ```
 
-Defined at lines 4354 to 4374.
+Defined at lines 4355 to 4375.
 
 Dispatched via: [commands](cmdline_main.c.md#commands)
 
@@ -1248,7 +1249,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_cd(char *arg)
 ```
 
-Defined at lines 4377 to 4516.
+Defined at lines 4378 to 4517.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [attach_named_volume](cmdline_afp.c.md#attach_named_volume), [current_directory](cmdline_afp.c.md#current_directory), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path), [escape_paths_alloc](cmdline_afp.c.md#escape_paths_alloc), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [is_recoverable_session_error](cmdline_afp.c.md#is_recoverable_session_error), [pick_volume](cmdline_afp.c.md#pick_volume), [recover_session](cmdline_afp.c.md#recover_session), [set_current_directory](cmdline_afp.c.md#set_current_directory)
 
@@ -1262,7 +1263,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_disconnect(char *unused)
 ```
 
-Defined at lines 4519 to 4543.
+Defined at lines 4520 to 4544.
 
 Calls: [afp_sl_detach](../daemon/stateless.c.md#afp_sl_detach), [afp_sl_disconnect](../daemon/stateless.c.md#afp_sl_disconnect), [afp_sl_exit](../daemon/stateless.c.md#afp_sl_exit), [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear)
 
@@ -1276,7 +1277,7 @@ Uses file-scope variables: `connected`, `server_id`, `url`, `vol_id`
 int com_exit(char *unused)
 ```
 
-Defined at lines 4546 to 4567.
+Defined at lines 4547 to 4568.
 
 Calls: [afp_sl_detach](../daemon/stateless.c.md#afp_sl_detach), [cmdline_secure_clear](cmdline_afp.c.md#cmdline_secure_clear), [pick_volume](cmdline_afp.c.md#pick_volume), [set_current_directory](cmdline_afp.c.md#set_current_directory)
 
@@ -1290,7 +1291,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_lpwd(char *unused)
 ```
 
-Defined at lines 4570 to 4584.
+Defined at lines 4571 to 4585.
 
 Dispatched via: [commands](cmdline_main.c.md#commands)
 
@@ -1300,7 +1301,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 int com_pwd(char *unused)
 ```
 
-Defined at lines 4587 to 4598.
+Defined at lines 4588 to 4599.
 
 Calls: [current_directory](cmdline_afp.c.md#current_directory)
 
@@ -1314,7 +1315,7 @@ Dispatched via: [commands](cmdline_main.c.md#commands)
 void cmdline_set_log_level(int loglevel)
 ```
 
-Defined at lines 4600 to 4603.
+Defined at lines 4601 to 4604.
 
 Calls: [cmdline_log_rank](cmdline_afp.c.md#cmdline_log_rank)
 
@@ -1328,7 +1329,7 @@ Uses file-scope variables: `cmdline_log_min_rank`
 void cmdline_set_verbose(int verbose)
 ```
 
-Defined at lines 4605 to 4608.
+Defined at lines 4606 to 4609.
 
 Called by: [main](cmdline_main.c.md#main)
 
@@ -1340,7 +1341,7 @@ Uses file-scope variables: `verbose_mode`
 int cmdline_set_metadata_mode(const char *mode)
 ```
 
-Defined at lines 4610 to 4613.
+Defined at lines 4611 to 4614.
 
 Calls: [afp_metadata_mode_parse](../daemon/metadata.c.md#afp_metadata_mode_parse)
 
@@ -1354,7 +1355,7 @@ Uses file-scope variables: `transfer_metadata_mode`
 int cmdline_set_locking(const char *mode)
 ```
 
-Defined at lines 4621 to 4632.
+Defined at lines 4622 to 4633.
 
 Choose whether a file open for writing refuses a second open.
 
@@ -1373,7 +1374,7 @@ Uses file-scope variables: `attach_options`
 void cmdline_log_metadata_mode(void)
 ```
 
-Defined at lines 4634 to 4653.
+Defined at lines 4635 to 4654.
 
 Calls: [afp_metadata_mode_name](../daemon/metadata.c.md#afp_metadata_mode_name), [cmdline_stateless_log](cmdline_afp.c.md#cmdline_stateless_log)
 
@@ -1387,7 +1388,7 @@ Uses file-scope variables: `transfer_metadata_mode`
 static void cmdline_stateless_log(void *user_data, int loglevel, const char *message)
 ```
 
-Defined at lines 4655 to 4672.
+Defined at lines 4656 to 4673.
 
 Calls: [cmdline_log_rank](cmdline_afp.c.md#cmdline_log_rank)
 
@@ -1401,7 +1402,7 @@ Uses file-scope variables: `cmdline_log_min_rank`, `last_log_message`, `verbose_
 static int cmdline_server_startup(int batch_mode)
 ```
 
-Defined at lines 4681 to 4762.
+Defined at lines 4682 to 4763.
 
 Connect to the URL's server, and attach its volume when it names one.
 
@@ -1422,7 +1423,7 @@ Uses file-scope variables: `attach_options`, `connect_servername`, `connected`, 
 int cmdline_batch_transfer(char *local_path, int direction, int recursive)
 ```
 
-Defined at lines 4764 to 4946.
+Defined at lines 4765 to 4947.
 
 Calls: [afp_sl_stat](../daemon/stateless.c.md#afp_sl_stat), [copy_remote_metadata_to_local](cmdline_afp.c.md#copy_remote_metadata_to_local), [download_directory](cmdline_afp.c.md#download_directory), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path), [join_local_path](cmdline_afp.c.md#join_local_path), [join_remote_path](cmdline_afp.c.md#join_remote_path), [retrieve_file](cmdline_afp.c.md#retrieve_file), [upload_directory](cmdline_afp.c.md#upload_directory), [upload_file](cmdline_afp.c.md#upload_file)
 
@@ -1436,7 +1437,7 @@ Uses file-scope variables: `connected`, `metadata_warning_emitted`, `url`, `vol_
 void cmdline_afp_exit(void)
 ```
 
-Defined at lines 4948 to 4958.
+Defined at lines 4949 to 4959.
 
 Calls: [afp_sl_url_clear](../daemon/stateless.c.md#afp_sl_url_clear), [afpc_path_clear](../lib/path.c.md#afpc_path_clear)
 
@@ -1450,7 +1451,7 @@ Uses file-scope variables: `connected`, `curdir`, `server_id`, `url`, `vol_id`
 int cmdline_afp_quit_requested(void)
 ```
 
-Defined at lines 4960 to 4963.
+Defined at lines 4961 to 4964.
 
 Called by: [cmdline_ui](cmdline_main.c.md#cmdline_ui)
 
@@ -1462,7 +1463,7 @@ Uses file-scope variables: `quit_requested`
 void cmdline_afp_setup_logging(void)
 ```
 
-Defined at lines 4965 to 4970.
+Defined at lines 4966 to 4971.
 
 Calls: [afp_sl_set_log_callback](../daemon/stateless.c.md#afp_sl_set_log_callback), [cmdline_stateless_log](cmdline_afp.c.md#cmdline_stateless_log)
 
@@ -1476,9 +1477,9 @@ Uses file-scope variables: `last_log_message`
 int cmdline_afp_setup(int batch_mode, char *url_string, const char *username_override, int requested_version)
 ```
 
-Defined at lines 4973 to 5027.
+Defined at lines 4974 to 5030.
 
-Calls: [afp_sl_url_clear](../daemon/stateless.c.md#afp_sl_url_clear), [afp_sl_url_init](../daemon/stateless.c.md#afp_sl_url_init), [afp_sl_url_parse](../daemon/stateless.c.md#afp_sl_url_parse), [cmdline_getpass](cmdline_afp.c.md#cmdline_getpass), [cmdline_server_startup](cmdline_afp.c.md#cmdline_server_startup), [set_current_directory](cmdline_afp.c.md#set_current_directory)
+Calls: [afp_sl_url_clear](../daemon/stateless.c.md#afp_sl_url_clear), [afp_sl_url_init](../daemon/stateless.c.md#afp_sl_url_init), [afp_sl_url_parse](../daemon/stateless.c.md#afp_sl_url_parse), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [cmdline_getpass](cmdline_afp.c.md#cmdline_getpass), [cmdline_server_startup](cmdline_afp.c.md#cmdline_server_startup), [set_current_directory](cmdline_afp.c.md#set_current_directory)
 
 Called by: [main](cmdline_main.c.md#main)
 
@@ -1490,7 +1491,7 @@ Uses file-scope variables: `connect_servername`, `url`
 static char * escape_spaces(const char *str)
 ```
 
-Defined at lines 5029 to 5085.
+Defined at lines 5032 to 5088.
 
 Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generator)
 
@@ -1500,7 +1501,7 @@ Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generato
 static char * unescape_spaces(const char *str)
 ```
 
-Defined at lines 5088 to 5134.
+Defined at lines 5091 to 5137.
 
 Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generator)
 
@@ -1510,7 +1511,7 @@ Called by: [afp_remote_file_generator](cmdline_afp.c.md#afp_remote_file_generato
 char * afp_remote_file_generator(const char *text, int state)
 ```
 
-Defined at lines 5136 to 5439.
+Defined at lines 5139 to 5442.
 
 Calls: [afp_sl_getvols](../daemon/stateless.c.md#afp_sl_getvols), [afp_sl_readdir](../daemon/stateless.c.md#afp_sl_readdir), [current_directory](cmdline_afp.c.md#current_directory), [duplicate_remote_path](cmdline_afp.c.md#duplicate_remote_path), [escape_spaces](cmdline_afp.c.md#escape_spaces), [get_server_path_alloc](cmdline_afp.c.md#get_server_path_alloc), [unescape_spaces](cmdline_afp.c.md#unescape_spaces)
 

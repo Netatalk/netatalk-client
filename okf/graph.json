@@ -1,10 +1,15 @@
 {
-"commit": "b9e355722bae1c0a648dfc7ab69bf7154416133e",
+"commit": "7bdddf39ab8d9af7f33bf75befda17c295b36635",
 "edges": [
 {
 "from": "cmdline/cmdline_afp.c",
 "kind": "include",
 "to": "cmdline/cmdline_afp.h"
+},
+{
+"from": "cmdline/cmdline_afp.c",
+"kind": "include",
+"to": "lib/utils.h"
 },
 {
 "from": "cmdline/cmdline_afp.c",
@@ -742,6 +747,11 @@
 "to": "lib/uam_registry.h"
 },
 {
+"from": "lib/afp_url.c",
+"kind": "include",
+"to": "lib/utils.h"
+},
+{
 "from": "lib/client.c",
 "kind": "include",
 "to": "lib/afp_internal.h"
@@ -1294,6 +1304,11 @@
 {
 "from": "lib/proto_login.c",
 "kind": "include",
+"to": "lib/codepage.h"
+},
+{
+"from": "lib/proto_login.c",
+"kind": "include",
 "to": "lib/compat.h"
 },
 {
@@ -1305,6 +1320,11 @@
 "from": "lib/proto_login.c",
 "kind": "include",
 "to": "lib/dsi_protocol.h"
+},
+{
+"from": "lib/proto_login.c",
+"kind": "include",
+"to": "lib/proto_login.h"
 },
 {
 "from": "lib/proto_login.c",
@@ -1637,9 +1657,19 @@
 "to": "lib/uam_registry.h"
 },
 {
+"from": "lib/transport.c",
+"kind": "include",
+"to": "lib/utils.h"
+},
+{
 "from": "lib/uams.c",
 "kind": "include",
 "to": "lib/afp_internal.h"
+},
+{
+"from": "lib/uams.c",
+"kind": "include",
+"to": "lib/codepage.h"
 },
 {
 "from": "lib/uams.c",
@@ -2391,6 +2421,21 @@
 {
 "from": "lib/uams.c#afp_dopasswd",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_legacy_username"
+},
+{
+"from": "lib/uams.c#afp_dopasswd",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_utf8_name"
+},
+{
+"from": "lib/uams.c#afp_dopasswd",
+"kind": "call",
+"to": "lib/codepage.c#convert_utf8_to_mac_roman"
+},
+{
+"from": "lib/uams.c#afp_dopasswd",
+"kind": "call",
 "to": "lib/uams.c#find_uam_by_bitmap"
 },
 {
@@ -2983,24 +3028,59 @@
 "to": "lib/afp.c#server_list_mutex"
 },
 {
-"from": "lib/proto_login.c#afp_login",
+"from": "lib/proto_login.c#afp_login_build_payload",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_utf8_name"
+},
+{
+"from": "lib/proto_login.c#afp_login_build_payload",
+"kind": "call",
+"to": "lib/codepage.c#convert_utf8_to_mac_roman"
+},
+{
+"from": "lib/proto_login.c#afp_login_build_payload",
+"kind": "call",
+"to": "lib/proto_login.c#write_pascal_string"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial",
+"kind": "call",
+"to": "lib/proto_login.c#afp_login_initial_build_payload"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial",
+"kind": "call",
+"to": "lib/proto_login.c#afp_loginext_payload_free"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial",
 "kind": "call",
 "to": "lib/dsi.c#afpc_dsi_send"
 },
 {
-"from": "lib/proto_login.c#afp_login",
+"from": "lib/proto_login.c#afp_login_initial",
 "kind": "call",
 "to": "lib/dsi.c#afpc_dsi_setup_header"
 },
 {
-"from": "lib/proto_login.c#afp_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
-},
-{
-"from": "lib/proto_login.c#afp_login",
+"from": "lib/proto_login.c#afp_login_initial",
 "kind": "call",
 "to": "lib/log.c#log_for_client"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial_build_payload",
+"kind": "call",
+"to": "lib/proto_login.c#afp_login_build_payload"
+},
+{
+"from": "lib/proto_login.c#afp_login_initial_build_payload",
+"kind": "call",
+"to": "lib/proto_login.c#afp_loginext_build_payload"
 },
 {
 "from": "lib/proto_login.c#afp_login_reply",
@@ -3023,24 +3103,29 @@
 "to": "lib/log.c#log_for_client"
 },
 {
-"from": "lib/proto_login.c#afp_loginext",
+"from": "lib/proto_login.c#afp_loginext_build_payload",
 "kind": "call",
-"to": "lib/dsi.c#afpc_dsi_send"
+"to": "lib/utils.c#afp_validate_username"
 },
 {
-"from": "lib/proto_login.c#afp_loginext",
+"from": "lib/proto_login.c#afp_loginext_build_payload",
 "kind": "call",
-"to": "lib/dsi.c#afpc_dsi_setup_header"
+"to": "lib/utils.c#afp_validate_utf8_name"
 },
 {
-"from": "lib/proto_login.c#afp_loginext",
+"from": "lib/proto_login.c#afp_loginext_build_payload",
 "kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
+"to": "lib/proto_login.c#write_loginext_name"
 },
 {
-"from": "lib/proto_login.c#afp_loginext",
+"from": "lib/proto_login.c#afp_loginext_build_payload",
 "kind": "call",
-"to": "lib/log.c#log_for_client"
+"to": "lib/proto_login.c#write_pascal_string"
+},
+{
+"from": "lib/proto_login.c#afp_loginext_build_payload",
+"kind": "call",
+"to": "lib/proto_login.c#write_uint16_be"
 },
 {
 "from": "lib/proto_login.c#afp_logout",
@@ -3592,6 +3677,11 @@
 {
 "from": "lib/server.c#afp_server_complete_connection",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "lib/server.c#afp_server_complete_connection",
+"kind": "call",
 "to": "lib/log.c#log_for_client"
 },
 {
@@ -3603,6 +3693,21 @@
 "from": "lib/server.c#afp_server_complete_connection",
 "kind": "call",
 "to": "lib/afp.c#pick_version"
+},
+{
+"from": "lib/server.c#afp_server_complete_connection",
+"kind": "call",
+"to": "lib/uams_def.c#uam_bitmap_to_string"
+},
+{
+"from": "lib/server.c#afp_server_complete_connection",
+"kind": "call",
+"to": "lib/uams.c#uam_min_afp_version"
+},
+{
+"from": "lib/server.c#afp_server_complete_connection",
+"kind": "call",
+"to": "lib/uams.c#uams_for_afp_version"
 },
 {
 "from": "lib/afp.c#afp_server_connect",
@@ -3727,6 +3832,11 @@
 {
 "from": "lib/connect.c#afp_server_full_connect",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "lib/connect.c#afp_server_full_connect",
+"kind": "call",
 "to": "lib/log.c#log_for_client"
 },
 {
@@ -3788,6 +3898,11 @@
 "from": "lib/afp.c#afp_server_login",
 "kind": "call",
 "to": "lib/uams.c#afp_dologin"
+},
+{
+"from": "lib/afp.c#afp_server_login",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "lib/afp.c#afp_server_logout",
@@ -4162,6 +4277,11 @@
 {
 "from": "daemon/stateless.c#afp_sl_changepw",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "daemon/stateless.c#afp_sl_changepw",
+"kind": "call",
 "to": "daemon/stateless.c#copy_url_for_ipc"
 },
 {
@@ -4208,6 +4328,11 @@
 "from": "daemon/stateless.c#afp_sl_connect",
 "kind": "call",
 "to": "daemon/stateless.c#afp_sl_connect_with_flags"
+},
+{
+"from": "daemon/stateless.c#afp_sl_connect_with_flags",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "daemon/stateless.c#afp_sl_connect_with_flags",
@@ -5252,6 +5377,11 @@
 "via": "libafpclient::unmount_volume"
 },
 {
+"from": "lib/utils.c#afp_validate_username",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_utf8_name"
+},
+{
 "from": "lib/proto_volume.c#afp_volclose",
 "kind": "call",
 "to": "lib/dsi.c#afpc_dsi_send"
@@ -5842,16 +5972,6 @@
 "to": "lib/dsi.c#afpc_dsi_send"
 },
 {
-"from": "lib/proto_login.c#afp_login",
-"kind": "doc",
-"to": "lib/dsi.c#afpc_dsi_send"
-},
-{
-"from": "lib/proto_login.c#afp_loginext",
-"kind": "doc",
-"to": "lib/dsi.c#afpc_dsi_send"
-},
-{
 "from": "lib/proto_login.c#afp_logout",
 "kind": "doc",
 "to": "lib/dsi.c#afpc_dsi_send"
@@ -6150,6 +6270,11 @@
 "from": "lib/transport.c#afpc_transport_connect",
 "kind": "call",
 "to": "lib/afp.c#afp_server_logout"
+},
+{
+"from": "lib/transport.c#afpc_transport_connect",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "lib/transport.c#afpc_transport_connect",
@@ -6829,12 +6954,7 @@
 {
 "from": "lib/uams_clrtxt.c#cleartxt_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
-},
-{
-"from": "lib/uams_clrtxt.c#cleartxt_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_clrtxt.c#cleartxt_passwd",
@@ -7015,6 +7135,11 @@
 "from": "cmdline/cmdline_afp.c#cmdline_afp_setup",
 "kind": "call",
 "to": "daemon/stateless.c#afp_sl_url_parse"
+},
+{
+"from": "cmdline/cmdline_afp.c#cmdline_afp_setup",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "cmdline/cmdline_afp.c#cmdline_afp_setup",
@@ -8469,11 +8594,6 @@
 {
 "from": "lib/codepage.c#convert_path_to_afp",
 "kind": "call",
-"to": "lib/codepage.c#contains_supplementary_utf8"
-},
-{
-"from": "lib/codepage.c#convert_path_to_afp",
-"kind": "call",
 "to": "lib/codepage.c#convert_utf8_to_mac_roman"
 },
 {
@@ -8525,6 +8645,11 @@
 "from": "lib/codepage.c#convert_utf8_to_mac_roman",
 "kind": "call",
 "to": "lib/unicode.c#UTF8toUCS2"
+},
+{
+"from": "lib/codepage.c#convert_utf8_to_mac_roman",
+"kind": "call",
+"to": "lib/codepage.c#contains_supplementary_utf8"
 },
 {
 "from": "lib/codepage.c#convert_utf8_to_mac_roman",
@@ -9214,17 +9339,12 @@
 {
 "from": "lib/uams_dhx2.c#dhx2_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_dhx2.c#dhx2_login",
 "kind": "call",
 "to": "lib/proto_login.c#afp_logincont"
-},
-{
-"from": "lib/uams_dhx2.c#dhx2_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
 },
 {
 "from": "lib/uams_dhx2.c#dhx2_login",
@@ -9264,17 +9384,12 @@
 {
 "from": "lib/uams_dhx.c#dhx_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_dhx.c#dhx_login",
 "kind": "call",
 "to": "lib/proto_login.c#afp_logincont"
-},
-{
-"from": "lib/uams_dhx.c#dhx_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
 },
 {
 "from": "lib/uams_dhx.c#dhx_login",
@@ -9944,6 +10059,11 @@
 {
 "from": "fuse/client.c#do_mount",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "fuse/client.c#do_mount",
+"kind": "call",
 "to": "discovery/client/discover.c#afpc_discover_resolve_service"
 },
 {
@@ -10310,11 +10430,6 @@
 "from": "lib/proto_directory.c#afp_enumerateext2_reply",
 "kind": "doc",
 "to": "lib/proto_directory.c#enumerate_reply"
-},
-{
-"from": "lib/afp_url.c#escape_url",
-"kind": "call",
-"to": "lib/afp_url.c#escape_string"
 },
 {
 "from": "lib/did.c#evict_one",
@@ -12554,6 +12669,11 @@
 {
 "from": "cmdline/cmdline_main.c#main",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "cmdline/cmdline_main.c#main",
+"kind": "call",
 "to": "cmdline/cmdline_afp.c#cmdline_afp_exit"
 },
 {
@@ -14199,7 +14319,7 @@
 {
 "from": "lib/uams.c#noauth_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "discovery/client/discover.c#normalize_device_types",
@@ -14459,6 +14579,11 @@
 {
 "from": "lib/afp_url.c#parse_url",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "lib/afp_url.c#parse_url",
+"kind": "call",
 "to": "lib/path.c#afpc_path_clear"
 },
 {
@@ -14489,12 +14614,12 @@
 {
 "from": "lib/afp_url.c#parse_url",
 "kind": "call",
-"to": "lib/afp_url.c#escape_strrchr"
+"to": "lib/afp_url.c#escape_string"
 },
 {
 "from": "lib/afp_url.c#parse_url",
 "kind": "call",
-"to": "lib/afp_url.c#escape_url"
+"to": "lib/afp_url.c#escape_strrchr"
 },
 {
 "from": "lib/proto_volume.c#parse_volbitmap_reply",
@@ -14699,6 +14824,11 @@
 {
 "from": "daemon/commands.c#process_attach",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "daemon/commands.c#process_attach",
+"kind": "call",
 "to": "daemon/commands.c#command_sub_attach_volume"
 },
 {
@@ -14740,6 +14870,11 @@
 "from": "daemon/commands.c#process_changepw",
 "kind": "call",
 "to": "lib/afp.c#afp_server_release"
+},
+{
+"from": "daemon/commands.c#process_changepw",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "daemon/commands.c#process_changepw",
@@ -15080,6 +15215,11 @@
 "from": "daemon/commands.c#process_connect",
 "kind": "call",
 "to": "lib/afp.c#afp_unlock_server_list"
+},
+{
+"from": "daemon/commands.c#process_connect",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "daemon/commands.c#process_connect",
@@ -15454,6 +15594,11 @@
 {
 "from": "daemon/commands.c#process_getvolid",
 "kind": "call",
+"to": "lib/utils.c#afp_validate_username"
+},
+{
+"from": "daemon/commands.c#process_getvolid",
+"kind": "call",
 "to": "lib/afp.c#find_server_by_pointer"
 },
 {
@@ -15475,6 +15620,11 @@
 "from": "daemon/commands.c#process_getvols",
 "kind": "call",
 "to": "lib/afp.c#afp_server_release"
+},
+{
+"from": "daemon/commands.c#process_getvols",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "daemon/commands.c#process_getvols",
@@ -15645,6 +15795,11 @@
 "from": "fuse/commands.c#process_mount",
 "kind": "call",
 "to": "lib/afp.c#afp_server_release"
+},
+{
+"from": "fuse/commands.c#process_mount",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "fuse/commands.c#process_mount",
@@ -15980,6 +16135,11 @@
 "from": "daemon/commands.c#process_serverinfo",
 "kind": "call",
 "to": "lib/afp.c#afp_server_release"
+},
+{
+"from": "daemon/commands.c#process_serverinfo",
+"kind": "call",
+"to": "lib/utils.c#afp_validate_username"
 },
 {
 "from": "daemon/commands.c#process_serverinfo",
@@ -16339,17 +16499,12 @@
 {
 "from": "lib/uams_randnum.c#randnum2_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_randnum.c#randnum2_login",
 "kind": "call",
 "to": "lib/proto_login.c#afp_logincont"
-},
-{
-"from": "lib/uams_randnum.c#randnum2_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
 },
 {
 "from": "lib/uams_randnum.c#randnum2_login",
@@ -16359,17 +16514,12 @@
 {
 "from": "lib/uams_randnum.c#randnum_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_login"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_randnum.c#randnum_login",
 "kind": "call",
 "to": "lib/proto_login.c#afp_logincont"
-},
-{
-"from": "lib/uams_randnum.c#randnum_login",
-"kind": "call",
-"to": "lib/utils.c#copy_to_pascal"
 },
 {
 "from": "lib/uams_randnum.c#randnum_login",
@@ -17754,12 +17904,12 @@
 {
 "from": "lib/uams_srp.c#srp_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_logincont"
+"to": "lib/proto_login.c#afp_login_initial"
 },
 {
 "from": "lib/uams_srp.c#srp_login",
 "kind": "call",
-"to": "lib/proto_login.c#afp_loginext"
+"to": "lib/proto_login.c#afp_logincont"
 },
 {
 "from": "lib/uams_srp.c#srp_login",
@@ -18342,6 +18492,11 @@
 "to": "lib/uams_def.c#afp_strings"
 },
 {
+"from": "lib/uams.c#uam_min_afp_version",
+"kind": "call",
+"to": "lib/uams.c#find_uam_by_bitmap"
+},
+{
 "from": "lib/uams_def.c#uam_string_to_bitmap",
 "kind": "call",
 "to": "lib/uams_def.c#resolve_uam_shorthand"
@@ -18350,6 +18505,11 @@
 "from": "lib/uams_def.c#uam_string_to_bitmap",
 "kind": "use",
 "to": "lib/uams_def.c#afp_strings"
+},
+{
+"from": "lib/uams.c#uams_for_afp_version",
+"kind": "use",
+"to": "lib/uams.c#uam_base"
 },
 {
 "from": "lib/codepage.c#ucs2_buffer_put",
@@ -18650,6 +18810,11 @@
 "from": "cmdline/cmdline_afp.c#write_icon_file_exclusive",
 "kind": "call",
 "to": "cmdline/cmdline_afp.c#write_all_fd"
+},
+{
+"from": "lib/proto_login.c#write_loginext_name",
+"kind": "call",
+"to": "lib/proto_login.c#write_uint16_be"
 },
 {
 "from": "lib/midlevel.c#write_resource_fork",
@@ -19774,6 +19939,11 @@
 "subsystem": "lib"
 },
 {
+"id": "lib/proto_login.h",
+"kind": "file",
+"subsystem": "lib"
+},
+{
 "id": "lib/proto_map.c",
 "kind": "file",
 "subsystem": "lib"
@@ -20105,7 +20275,7 @@
 "file": "lib/proto_login.c",
 "id": "lib/proto_login.c#afp_changepassword",
 "kind": "function",
-"line": 82,
+"line": 338,
 "static": false
 },
 {
@@ -20113,7 +20283,7 @@
 "file": "lib/proto_login.c",
 "id": "lib/proto_login.c#afp_changepassword_reply",
 "kind": "function",
-"line": 127,
+"line": 383,
 "static": false
 },
 {
@@ -20137,7 +20307,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_connect_volume",
 "kind": "function",
-"line": 1318,
+"line": 1349,
 "static": false
 },
 {
@@ -20193,7 +20363,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#afp_default_url",
 "kind": "function",
-"line": 34,
+"line": 35,
 "static": false
 },
 {
@@ -20241,7 +20411,7 @@
 "file": "lib/afp_internal.h",
 "id": "lib/afp_internal.h#afp_dirent_name",
 "kind": "function",
-"line": 926,
+"line": 925,
 "static": true
 },
 {
@@ -20273,7 +20443,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#afp_dologin",
 "kind": "function",
-"line": 202,
+"line": 245,
 "static": false
 },
 {
@@ -20281,7 +20451,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#afp_dopasswd",
 "kind": "function",
-"line": 216,
+"line": 268,
 "static": false
 },
 {
@@ -20593,7 +20763,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_list_volnames",
 "kind": "function",
-"line": 2009,
+"line": 2040,
 "static": false
 },
 {
@@ -20661,11 +20831,27 @@
 "static": false
 },
 {
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#afp_login_build_payload",
+"kind": "function",
+"line": 165,
+"static": true
+},
+{
 "documented": true,
 "file": "lib/proto_login.c",
-"id": "lib/proto_login.c#afp_login",
+"id": "lib/proto_login.c#afp_login_initial",
 "kind": "function",
-"line": 163,
+"line": 418,
+"static": false
+},
+{
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#afp_login_initial_build_payload",
+"kind": "function",
+"line": 264,
 "static": false
 },
 {
@@ -20673,7 +20859,7 @@
 "file": "lib/proto_login.c",
 "id": "lib/proto_login.c#afp_login_reply",
 "kind": "function",
-"line": 56,
+"line": 312,
 "static": false
 },
 {
@@ -20681,15 +20867,23 @@
 "file": "lib/proto_login.c",
 "id": "lib/proto_login.c#afp_logincont",
 "kind": "function",
-"line": 304,
+"line": 492,
 "static": false
 },
 {
-"documented": true,
+"documented": false,
 "file": "lib/proto_login.c",
-"id": "lib/proto_login.c#afp_loginext",
+"id": "lib/proto_login.c#afp_loginext_build_payload",
 "kind": "function",
-"line": 221,
+"line": 59,
+"static": false
+},
+{
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#afp_loginext_payload_free",
+"kind": "function",
+"line": 157,
 "static": false
 },
 {
@@ -20697,7 +20891,7 @@
 "file": "lib/proto_login.c",
 "id": "lib/proto_login.c#afp_logout",
 "kind": "function",
-"line": 40,
+"line": 296,
 "static": false
 },
 {
@@ -20841,7 +21035,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#afp_parse_url",
 "kind": "function",
-"line": 404,
+"line": 409,
 "static": false
 },
 {
@@ -20849,7 +21043,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#afp_parse_url_quiet",
 "kind": "function",
-"line": 409,
+"line": 414,
 "static": false
 },
 {
@@ -20905,7 +21099,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#afp_remote_file_generator",
 "kind": "function",
-"line": 5136,
+"line": 5139,
 "static": false
 },
 {
@@ -20953,7 +21147,7 @@
 "file": "lib/server.c",
 "id": "lib/server.c#afp_server_complete_connection",
 "kind": "function",
-"line": 51,
+"line": 52,
 "static": false
 },
 {
@@ -20961,7 +21155,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_connect",
 "kind": "function",
-"line": 1751,
+"line": 1782,
 "static": false
 },
 {
@@ -21145,7 +21339,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_open_session",
 "kind": "function",
-"line": 1907,
+"line": 1938,
 "static": false
 },
 {
@@ -21153,7 +21347,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_passwd",
 "kind": "function",
-"line": 1160,
+"line": 1191,
 "static": false
 },
 {
@@ -21169,7 +21363,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_reconnect",
 "kind": "function",
-"line": 1597,
+"line": 1628,
 "static": false
 },
 {
@@ -21201,7 +21395,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_reconnects_here",
 "kind": "function",
-"line": 1338,
+"line": 1369,
 "static": false
 },
 {
@@ -21241,7 +21435,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_restart",
 "kind": "function",
-"line": 1698,
+"line": 1729,
 "static": false
 },
 {
@@ -21249,7 +21443,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_resume",
 "kind": "function",
-"line": 1647,
+"line": 1678,
 "static": false
 },
 {
@@ -21257,7 +21451,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#afp_server_resume_loud",
 "kind": "function",
-"line": 531,
+"line": 532,
 "static": true
 },
 {
@@ -21273,7 +21467,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_set_restart_hook",
 "kind": "function",
-"line": 1674,
+"line": 1705,
 "static": false
 },
 {
@@ -21289,7 +21483,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#afp_server_suspend",
 "kind": "function",
-"line": 1624,
+"line": 1655,
 "static": false
 },
 {
@@ -21385,7 +21579,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_attach",
 "kind": "function",
-"line": 2895,
+"line": 2900,
 "static": false
 },
 {
@@ -21393,7 +21587,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_changepw",
 "kind": "function",
-"line": 3006,
+"line": 3011,
 "static": false
 },
 {
@@ -21417,7 +21611,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_connect",
 "kind": "function",
-"line": 2868,
+"line": 2873,
 "static": false
 },
 {
@@ -21497,7 +21691,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_detach",
 "kind": "function",
-"line": 2963,
+"line": 2968,
 "static": false
 },
 {
@@ -21505,7 +21699,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_disconnect",
 "kind": "function",
-"line": 3148,
+"line": 3154,
 "static": false
 },
 {
@@ -21705,7 +21899,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_resume",
 "kind": "function",
-"line": 2875,
+"line": 2880,
 "static": false
 },
 {
@@ -21721,7 +21915,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#afp_sl_serverinfo",
 "kind": "function",
-"line": 3113,
+"line": 3119,
 "static": false
 },
 {
@@ -21914,6 +22108,30 @@
 "id": "lib/afp.c#afp_unmount_volume",
 "kind": "function",
 "line": 749,
+"static": false
+},
+{
+"documented": false,
+"file": "lib/utils.c",
+"id": "lib/utils.c#afp_validate_legacy_username",
+"kind": "function",
+"line": 183,
+"static": false
+},
+{
+"documented": false,
+"file": "lib/utils.c",
+"id": "lib/utils.c#afp_validate_username",
+"kind": "function",
+"line": 177,
+"static": false
+},
+{
+"documented": false,
+"file": "lib/utils.c",
+"id": "lib/utils.c#afp_validate_utf8_name",
+"kind": "function",
+"line": 81,
 "static": false
 },
 {
@@ -22369,7 +22587,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#afpc_fs_command",
 "kind": "function",
-"line": 1880,
+"line": 1888,
 "static": false
 },
 {
@@ -22377,7 +22595,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#afpc_fs_run",
 "kind": "function",
-"line": 1791,
+"line": 1799,
 "static": true
 },
 {
@@ -22385,7 +22603,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#afpc_mount_url_command",
 "kind": "function",
-"line": 1893,
+"line": 1901,
 "static": false
 },
 {
@@ -22441,7 +22659,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_attention_quantum",
 "kind": "function",
-"line": 295,
+"line": 302,
 "static": false
 },
 {
@@ -22449,7 +22667,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_close",
 "kind": "function",
-"line": 229,
+"line": 236,
 "static": false
 },
 {
@@ -22457,7 +22675,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_connect",
 "kind": "function",
-"line": 161,
+"line": 162,
 "static": false
 },
 {
@@ -22465,7 +22683,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_default_uams",
 "kind": "function",
-"line": 117,
+"line": 118,
 "static": false
 },
 {
@@ -22473,7 +22691,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_get_server_parameters",
 "kind": "function",
-"line": 302,
+"line": 309,
 "static": false
 },
 {
@@ -22481,7 +22699,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_init",
 "kind": "function",
-"line": 108,
+"line": 109,
 "static": false
 },
 {
@@ -22489,7 +22707,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_raw_command",
 "kind": "function",
-"line": 408,
+"line": 415,
 "static": false
 },
 {
@@ -22497,7 +22715,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_rx_quantum",
 "kind": "function",
-"line": 289,
+"line": 296,
 "static": false
 },
 {
@@ -22505,7 +22723,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_socket",
 "kind": "function",
-"line": 266,
+"line": 273,
 "static": false
 },
 {
@@ -22513,7 +22731,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_supported_uams",
 "kind": "function",
-"line": 247,
+"line": 254,
 "static": false
 },
 {
@@ -22521,7 +22739,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_tx_quantum",
 "kind": "function",
-"line": 277,
+"line": 284,
 "static": false
 },
 {
@@ -22529,7 +22747,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_uam_mask",
 "kind": "function",
-"line": 126,
+"line": 127,
 "static": false
 },
 {
@@ -22537,7 +22755,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_uam_name",
 "kind": "function",
-"line": 135,
+"line": 136,
 "static": false
 },
 {
@@ -22545,7 +22763,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_using_uam",
 "kind": "function",
-"line": 254,
+"line": 261,
 "static": false
 },
 {
@@ -22553,7 +22771,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#afpc_transport_using_version",
 "kind": "function",
-"line": 260,
+"line": 267,
 "static": false
 },
 {
@@ -22793,7 +23011,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#apply_remote_posix_metadata",
 "kind": "function",
-"line": 865,
+"line": 866,
 "static": true
 },
 {
@@ -22801,7 +23019,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#attach_named_volume",
 "kind": "function",
-"line": 1112,
+"line": 1113,
 "static": true
 },
 {
@@ -22809,7 +23027,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#attach_volume_with_password_prompt",
 "kind": "function",
-"line": 651,
+"line": 652,
 "static": true
 },
 {
@@ -22929,7 +23147,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#check_mountpoint",
 "kind": "function",
-"line": 727,
+"line": 728,
 "static": true
 },
 {
@@ -22937,7 +23155,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#check_port",
 "kind": "function",
-"line": 50,
+"line": 51,
 "static": true
 },
 {
@@ -22945,7 +23163,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#check_servername",
 "kind": "function",
-"line": 41,
+"line": 42,
 "static": true
 },
 {
@@ -22953,7 +23171,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#check_uamname",
 "kind": "function",
-"line": 68,
+"line": 69,
 "static": true
 },
 {
@@ -22961,7 +23179,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#chmod_remote_tree",
 "kind": "function",
-"line": 1605,
+"line": 1606,
 "static": true
 },
 {
@@ -23001,7 +23219,7 @@
 "file": "lib/uams_clrtxt.c",
 "id": "lib/uams_clrtxt.c#cleartxt_passwd",
 "kind": "function",
-"line": 145,
+"line": 114,
 "static": false
 },
 {
@@ -23089,7 +23307,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_afp_exit",
 "kind": "function",
-"line": 4948,
+"line": 4949,
 "static": false
 },
 {
@@ -23097,7 +23315,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_afp_quit_requested",
 "kind": "function",
-"line": 4960,
+"line": 4961,
 "static": false
 },
 {
@@ -23105,7 +23323,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_afp_setup",
 "kind": "function",
-"line": 4973,
+"line": 4974,
 "static": false
 },
 {
@@ -23113,7 +23331,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_afp_setup_logging",
 "kind": "function",
-"line": 4965,
+"line": 4966,
 "static": false
 },
 {
@@ -23121,7 +23339,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_batch_transfer",
 "kind": "function",
-"line": 4764,
+"line": 4765,
 "static": false
 },
 {
@@ -23137,7 +23355,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_get_volpass",
 "kind": "function",
-"line": 636,
+"line": 637,
 "static": true
 },
 {
@@ -23145,7 +23363,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_getpass",
 "kind": "function",
-"line": 602,
+"line": 603,
 "static": true
 },
 {
@@ -23153,7 +23371,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_log_metadata_mode",
 "kind": "function",
-"line": 4634,
+"line": 4635,
 "static": false
 },
 {
@@ -23161,7 +23379,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_log_rank",
 "kind": "function",
-"line": 110,
+"line": 111,
 "static": true
 },
 {
@@ -23177,7 +23395,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_sanitize_text",
 "kind": "function",
-"line": 133,
+"line": 134,
 "static": true
 },
 {
@@ -23185,7 +23403,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_secure_clear",
 "kind": "function",
-"line": 101,
+"line": 102,
 "static": true
 },
 {
@@ -23193,7 +23411,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_server_startup",
 "kind": "function",
-"line": 4681,
+"line": 4682,
 "static": true
 },
 {
@@ -23201,7 +23419,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_set_locking",
 "kind": "function",
-"line": 4621,
+"line": 4622,
 "static": false
 },
 {
@@ -23209,7 +23427,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_set_log_level",
 "kind": "function",
-"line": 4600,
+"line": 4601,
 "static": false
 },
 {
@@ -23217,7 +23435,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_set_metadata_mode",
 "kind": "function",
-"line": 4610,
+"line": 4611,
 "static": false
 },
 {
@@ -23225,7 +23443,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_set_verbose",
 "kind": "function",
-"line": 4605,
+"line": 4606,
 "static": false
 },
 {
@@ -23233,7 +23451,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#cmdline_stateless_log",
 "kind": "function",
-"line": 4655,
+"line": 4656,
 "static": true
 },
 {
@@ -23249,7 +23467,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_appl",
 "kind": "function",
-"line": 3250,
+"line": 3251,
 "static": false
 },
 {
@@ -23257,7 +23475,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_cd",
 "kind": "function",
-"line": 4377,
+"line": 4378,
 "static": false
 },
 {
@@ -23265,7 +23483,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_chmod",
 "kind": "function",
-"line": 1671,
+"line": 1672,
 "static": false
 },
 {
@@ -23281,7 +23499,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_comment",
 "kind": "function",
-"line": 3044,
+"line": 3045,
 "static": false
 },
 {
@@ -23289,7 +23507,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_copy",
 "kind": "function",
-"line": 3920,
+"line": 3921,
 "static": false
 },
 {
@@ -23297,7 +23515,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_delete",
 "kind": "function",
-"line": 4103,
+"line": 4104,
 "static": false
 },
 {
@@ -23305,7 +23523,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_dir",
 "kind": "function",
-"line": 1374,
+"line": 1375,
 "static": false
 },
 {
@@ -23313,7 +23531,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_disconnect",
 "kind": "function",
-"line": 4519,
+"line": 4520,
 "static": false
 },
 {
@@ -23321,7 +23539,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_exit",
 "kind": "function",
-"line": 4546,
+"line": 4547,
 "static": false
 },
 {
@@ -23329,7 +23547,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_finderinfo",
 "kind": "function",
-"line": 3412,
+"line": 3413,
 "static": false
 },
 {
@@ -23337,7 +23555,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_get",
 "kind": "function",
-"line": 2535,
+"line": 2536,
 "static": false
 },
 {
@@ -23345,7 +23563,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_get_file",
 "kind": "function",
-"line": 2457,
+"line": 2458,
 "static": true
 },
 {
@@ -23361,7 +23579,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_icon",
 "kind": "function",
-"line": 3119,
+"line": 3120,
 "static": false
 },
 {
@@ -23369,7 +23587,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_lcd",
 "kind": "function",
-"line": 4354,
+"line": 4355,
 "static": false
 },
 {
@@ -23377,7 +23595,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_lpwd",
 "kind": "function",
-"line": 4570,
+"line": 4571,
 "static": false
 },
 {
@@ -23385,7 +23603,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_mkdir",
 "kind": "function",
-"line": 4169,
+"line": 4170,
 "static": false
 },
 {
@@ -23393,7 +23611,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_pass",
 "kind": "function",
-"line": 1270,
+"line": 1271,
 "static": false
 },
 {
@@ -23401,7 +23619,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_put",
 "kind": "function",
-"line": 2142,
+"line": 2143,
 "static": false
 },
 {
@@ -23409,7 +23627,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_pwd",
 "kind": "function",
-"line": 4587,
+"line": 4588,
 "static": false
 },
 {
@@ -23425,7 +23643,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_rename",
 "kind": "function",
-"line": 2629,
+"line": 2630,
 "static": false
 },
 {
@@ -23433,7 +23651,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_resourcefork",
 "kind": "function",
-"line": 3480,
+"line": 3481,
 "static": false
 },
 {
@@ -23441,7 +23659,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_rmdir",
 "kind": "function",
-"line": 4215,
+"line": 4216,
 "static": false
 },
 {
@@ -23449,7 +23667,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_status",
 "kind": "function",
-"line": 4280,
+"line": 4281,
 "static": false
 },
 {
@@ -23457,7 +23675,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_statvfs",
 "kind": "function",
-"line": 4297,
+"line": 4298,
 "static": false
 },
 {
@@ -23473,7 +23691,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_touch",
 "kind": "function",
-"line": 1556,
+"line": 1557,
 "static": false
 },
 {
@@ -23481,7 +23699,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_view",
 "kind": "function",
-"line": 2604,
+"line": 2605,
 "static": false
 },
 {
@@ -23489,7 +23707,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#com_xattr",
 "kind": "function",
-"line": 3322,
+"line": 3323,
 "static": false
 },
 {
@@ -23497,7 +23715,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#command_gate",
 "kind": "function",
-"line": 3884,
+"line": 3911,
 "static": true
 },
 {
@@ -23513,7 +23731,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#command_length",
 "kind": "function",
-"line": 1100,
+"line": 1108,
 "static": true
 },
 {
@@ -23521,7 +23739,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#command_recursive_option",
 "kind": "function",
-"line": 308,
+"line": 309,
 "static": true
 },
 {
@@ -23529,7 +23747,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#command_sub_attach_volume",
 "kind": "function",
-"line": 4274,
+"line": 4301,
 "static": false
 },
 {
@@ -23545,7 +23763,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#compare_readdir_names",
 "kind": "function",
-"line": 2730,
+"line": 2749,
 "static": true
 },
 {
@@ -23609,7 +23827,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_mac_roman_to_utf8",
 "kind": "function",
-"line": 209,
+"line": 213,
 "static": false
 },
 {
@@ -23617,7 +23835,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_name_to_unix",
 "kind": "function",
-"line": 353,
+"line": 358,
 "static": false
 },
 {
@@ -23625,7 +23843,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_path_to_afp",
 "kind": "function",
-"line": 437,
+"line": 442,
 "static": false
 },
 {
@@ -23641,7 +23859,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_path_to_unix",
 "kind": "function",
-"line": 412,
+"line": 417,
 "static": false
 },
 {
@@ -23650,14 +23868,14 @@
 "id": "lib/codepage.c#convert_utf8_to_mac_roman",
 "kind": "function",
 "line": 285,
-"static": true
+"static": false
 },
 {
 "documented": true,
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_utf8dec_to_utf8pre",
 "kind": "function",
-"line": 524,
+"line": 528,
 "static": false
 },
 {
@@ -23665,7 +23883,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#convert_utf8pre_to_utf8dec",
 "kind": "function",
-"line": 650,
+"line": 654,
 "static": false
 },
 {
@@ -23673,7 +23891,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#copy_from_pascal",
 "kind": "function",
-"line": 144,
+"line": 269,
 "static": false
 },
 {
@@ -23681,7 +23899,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#copy_from_pascal_two",
 "kind": "function",
-"line": 178,
+"line": 303,
 "static": false
 },
 {
@@ -23713,7 +23931,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#copy_local_metadata_to_remote",
 "kind": "function",
-"line": 881,
+"line": 882,
 "static": true
 },
 {
@@ -23737,7 +23955,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#copy_option",
 "kind": "function",
-"line": 144,
+"line": 145,
 "static": true
 },
 {
@@ -23745,7 +23963,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#copy_path",
 "kind": "function",
-"line": 243,
+"line": 368,
 "static": false
 },
 {
@@ -23769,7 +23987,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#copy_remote_file",
 "kind": "function",
-"line": 3646,
+"line": 3647,
 "static": true
 },
 {
@@ -23777,7 +23995,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#copy_remote_metadata",
 "kind": "function",
-"line": 938,
+"line": 939,
 "static": true
 },
 {
@@ -23785,7 +24003,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#copy_remote_metadata_to_local",
 "kind": "function",
-"line": 905,
+"line": 906,
 "static": true
 },
 {
@@ -23793,7 +24011,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#copy_remote_tree",
 "kind": "function",
-"line": 3773,
+"line": 3774,
 "static": true
 },
 {
@@ -23833,7 +24051,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#copy_to_pascal",
 "kind": "function",
-"line": 203,
+"line": 328,
 "static": false
 },
 {
@@ -23841,7 +24059,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#copy_to_pascal_two",
 "kind": "function",
-"line": 211,
+"line": 336,
 "static": false
 },
 {
@@ -23889,7 +24107,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#current_directory",
 "kind": "function",
-"line": 188,
+"line": 189,
 "static": true
 },
 {
@@ -24049,7 +24267,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#decompose_char",
 "kind": "function",
-"line": 626,
+"line": 630,
 "static": true
 },
 {
@@ -24065,7 +24283,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#default_uams_mask",
 "kind": "function",
-"line": 82,
+"line": 92,
 "static": false
 },
 {
@@ -24073,7 +24291,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#delete_directory",
 "kind": "function",
-"line": 4045,
+"line": 4046,
 "static": true
 },
 {
@@ -24105,7 +24323,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#desktop_command_error",
 "kind": "function",
-"line": 3009,
+"line": 3010,
 "static": true
 },
 {
@@ -24153,7 +24371,7 @@
 "file": "lib/uams_dhx2.c",
 "id": "lib/uams_dhx2.c#dhx2_passwd",
 "kind": "function",
-"line": 389,
+"line": 373,
 "static": false
 },
 {
@@ -24169,7 +24387,7 @@
 "file": "lib/uams_dhx.c",
 "id": "lib/uams_dhx.c#dhx_passwd",
 "kind": "function",
-"line": 349,
+"line": 334,
 "static": false
 },
 {
@@ -24385,7 +24603,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#directory_entries_per_screen",
 "kind": "function",
-"line": 1089,
+"line": 1090,
 "static": true
 },
 {
@@ -24409,7 +24627,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#display_text",
 "kind": "function",
-"line": 248,
+"line": 249,
 "static": true
 },
 {
@@ -24497,7 +24715,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#download_directory",
 "kind": "function",
-"line": 2305,
+"line": 2306,
 "static": true
 },
 {
@@ -24553,7 +24771,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#duplicate_remote_path",
 "kind": "function",
-"line": 202,
+"line": 203,
 "static": true
 },
 {
@@ -24593,7 +24811,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#end_fuse_thread",
 "kind": "function",
-"line": 281,
+"line": 282,
 "static": true
 },
 {
@@ -24625,7 +24843,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#ends_without_servers",
 "kind": "function",
-"line": 89,
+"line": 90,
 "static": true
 },
 {
@@ -24633,7 +24851,7 @@
 "file": "daemon/stateless.c",
 "id": "daemon/stateless.c#ensure_daemon_connection",
 "kind": "function",
-"line": 3107,
+"line": 3113,
 "static": true
 },
 {
@@ -24657,7 +24875,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#ensure_transport_initialized",
 "kind": "function",
-"line": 87,
+"line": 88,
 "static": true
 },
 {
@@ -24689,7 +24907,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#escape_paths_alloc",
 "kind": "function",
-"line": 485,
+"line": 486,
 "static": true
 },
 {
@@ -24697,7 +24915,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#escape_spaces",
 "kind": "function",
-"line": 5029,
+"line": 5032,
 "static": true
 },
 {
@@ -24705,7 +24923,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#escape_strchr",
 "kind": "function",
-"line": 131,
+"line": 116,
 "static": true
 },
 {
@@ -24713,7 +24931,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#escape_string",
 "kind": "function",
-"line": 73,
+"line": 74,
 "static": true
 },
 {
@@ -24721,15 +24939,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#escape_strrchr",
 "kind": "function",
-"line": 107,
-"static": true
-},
-{
-"documented": false,
-"file": "lib/afp_url.c",
-"id": "lib/afp_url.c#escape_url",
-"kind": "function",
-"line": 100,
+"line": 92,
 "static": true
 },
 {
@@ -24833,7 +25043,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#find_disconnected_server_hold",
 "kind": "function",
-"line": 3095,
+"line": 3114,
 "static": true
 },
 {
@@ -24881,7 +25091,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#find_resumable_server_hold",
 "kind": "function",
-"line": 3009,
+"line": 3028,
 "static": true
 },
 {
@@ -24929,7 +25139,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#find_uam_by_bitmap",
 "kind": "function",
-"line": 142,
+"line": 152,
 "static": true
 },
 {
@@ -24937,7 +25147,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#find_uam_by_name",
 "kind": "function",
-"line": 154,
+"line": 164,
 "static": false
 },
 {
@@ -24945,7 +25155,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#find_volume_by_name",
 "kind": "function",
-"line": 1176,
+"line": 1207,
 "static": false
 },
 {
@@ -25049,7 +25259,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#format_finder_code",
 "kind": "function",
-"line": 2958,
+"line": 2959,
 "static": true
 },
 {
@@ -25073,7 +25283,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#free_command_words",
 "kind": "function",
-"line": 2677,
+"line": 2678,
 "static": true
 },
 {
@@ -25105,7 +25315,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fsname_escape_commas",
 "kind": "function",
-"line": 316,
+"line": 317,
 "static": true
 },
 {
@@ -25113,7 +25323,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fsname_remove_commas",
 "kind": "function",
-"line": 300,
+"line": 301,
 "static": true
 },
 {
@@ -25145,7 +25355,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_client_append",
 "kind": "function",
-"line": 119,
+"line": 120,
 "static": true
 },
 {
@@ -25153,7 +25363,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_client_append_line",
 "kind": "function",
-"line": 135,
+"line": 136,
 "static": true
 },
 {
@@ -25161,7 +25371,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_client_response_len",
 "kind": "function",
-"line": 107,
+"line": 108,
 "static": true
 },
 {
@@ -25225,7 +25435,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_log_enabled",
 "kind": "function",
-"line": 216,
+"line": 217,
 "static": true
 },
 {
@@ -25233,7 +25443,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_log_for_client",
 "kind": "function",
-"line": 229,
+"line": 230,
 "static": true
 },
 {
@@ -25297,7 +25507,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_register_afpclient",
 "kind": "function",
-"line": 1232,
+"line": 1240,
 "static": false
 },
 {
@@ -25353,7 +25563,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_scan_extra_fds",
 "kind": "function",
-"line": 171,
+"line": 172,
 "static": true
 },
 {
@@ -25361,7 +25571,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_set_log_level",
 "kind": "function",
-"line": 154,
+"line": 155,
 "static": false
 },
 {
@@ -25369,7 +25579,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#fuse_set_log_method",
 "kind": "function",
-"line": 149,
+"line": 150,
 "static": false
 },
 {
@@ -25513,7 +25723,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#get_server_path_alloc",
 "kind": "function",
-"line": 682,
+"line": 683,
 "static": true
 },
 {
@@ -25521,7 +25731,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#get_uam_mask_for_url",
 "kind": "function",
-"line": 335,
+"line": 336,
 "static": true
 },
 {
@@ -25529,7 +25739,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#get_uam_names_list",
 "kind": "function",
-"line": 99,
+"line": 109,
 "static": false
 },
 {
@@ -25577,7 +25787,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#handle_mount_afpfs",
 "kind": "function",
-"line": 1400,
+"line": 1408,
 "static": true
 },
 {
@@ -25641,7 +25851,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#init_uams",
 "kind": "function",
-"line": 172,
+"line": 214,
 "static": false
 },
 {
@@ -25689,7 +25899,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#invalid_filename",
 "kind": "function",
-"line": 282,
+"line": 407,
 "static": false
 },
 {
@@ -25761,7 +25971,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#is_recoverable_session_error",
 "kind": "function",
-"line": 344,
+"line": 345,
 "static": true
 },
 {
@@ -25777,7 +25987,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#join_local_path",
 "kind": "function",
-"line": 237,
+"line": 238,
 "static": true
 },
 {
@@ -25785,7 +25995,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#join_remote_path",
 "kind": "function",
-"line": 217,
+"line": 218,
 "static": true
 },
 {
@@ -25793,7 +26003,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#join_source_name",
 "kind": "function",
-"line": 3891,
+"line": 3892,
 "static": true
 },
 {
@@ -25833,7 +26043,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#list_authenticated_volumes",
 "kind": "function",
-"line": 1338,
+"line": 1346,
 "static": true
 },
 {
@@ -25985,7 +26195,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#local_display",
 "kind": "function",
-"line": 278,
+"line": 279,
 "static": true
 },
 {
@@ -26121,7 +26331,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#log_level_to_string",
 "kind": "function",
-"line": 392,
+"line": 517,
 "static": false
 },
 {
@@ -26129,7 +26339,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#loglevel_to_rank",
 "kind": "function",
-"line": 441,
+"line": 566,
 "static": false
 },
 {
@@ -26225,7 +26435,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#make_remote_directory",
 "kind": "function",
-"line": 1975,
+"line": 1976,
 "static": true
 },
 {
@@ -26305,7 +26515,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#metadata_command_error",
 "kind": "function",
-"line": 2894,
+"line": 2895,
 "static": true
 },
 {
@@ -26313,7 +26523,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#metadata_list_next",
 "kind": "function",
-"line": 704,
+"line": 705,
 "static": true
 },
 {
@@ -26345,7 +26555,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#metadata_sidecar_entry",
 "kind": "function",
-"line": 287,
+"line": 288,
 "static": true
 },
 {
@@ -26361,7 +26571,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#metadata_warn",
 "kind": "function",
-"line": 695,
+"line": 696,
 "static": true
 },
 {
@@ -26769,7 +26979,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#mount_afpfs_usage",
 "kind": "function",
-"line": 1382,
+"line": 1390,
 "static": true
 },
 {
@@ -26801,7 +27011,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#mount_volume",
 "kind": "function",
-"line": 1164,
+"line": 1172,
 "static": true
 },
 {
@@ -26881,7 +27091,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#noauth_login",
 "kind": "function",
-"line": 193,
+"line": 235,
 "static": true
 },
 {
@@ -26961,7 +27171,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#open_created_file",
 "kind": "function",
-"line": 1765,
+"line": 1766,
 "static": true
 },
 {
@@ -26977,7 +27187,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#open_volume",
 "kind": "function",
-"line": 1223,
+"line": 1254,
 "static": true
 },
 {
@@ -27017,7 +27227,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#parse_command_words_alloc",
 "kind": "function",
-"line": 2690,
+"line": 2691,
 "static": true
 },
 {
@@ -27033,7 +27243,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#parse_decimal_u16",
 "kind": "function",
-"line": 2989,
+"line": 2990,
 "static": true
 },
 {
@@ -27041,7 +27251,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#parse_finder_code",
 "kind": "function",
-"line": 2905,
+"line": 2906,
 "static": true
 },
 {
@@ -27121,7 +27331,7 @@
 "file": "lib/afp_url.c",
 "id": "lib/afp_url.c#parse_url",
 "kind": "function",
-"line": 168,
+"line": 153,
 "static": true
 },
 {
@@ -27137,7 +27347,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#parse_volume_slot",
 "kind": "function",
-"line": 1160,
+"line": 1161,
 "static": true
 },
 {
@@ -27153,7 +27363,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#pick_uam",
 "kind": "function",
-"line": 1986,
+"line": 2017,
 "static": false
 },
 {
@@ -27161,7 +27371,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#pick_version",
 "kind": "function",
-"line": 1943,
+"line": 1974,
 "static": false
 },
 {
@@ -27169,7 +27379,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#pick_volume",
 "kind": "function",
-"line": 1203,
+"line": 1204,
 "static": true
 },
 {
@@ -27193,7 +27403,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#prepare_buffer",
 "kind": "function",
-"line": 1643,
+"line": 1651,
 "static": true
 },
 {
@@ -27201,7 +27411,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#print_bounded_hex",
 "kind": "function",
-"line": 2875,
+"line": 2876,
 "static": true
 },
 {
@@ -27209,7 +27419,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#print_file_details_basic",
 "kind": "function",
-"line": 958,
+"line": 959,
 "static": true
 },
 {
@@ -27265,7 +27475,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#printdiff",
 "kind": "function",
-"line": 587,
+"line": 588,
 "static": true
 },
 {
@@ -27273,7 +27483,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_attach",
 "kind": "function",
-"line": 3460,
+"line": 3483,
 "static": true
 },
 {
@@ -27289,7 +27499,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_chmod",
 "kind": "function",
-"line": 1558,
+"line": 1577,
 "static": true
 },
 {
@@ -27305,7 +27515,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_close",
 "kind": "function",
-"line": 2191,
+"line": 2210,
 "static": true
 },
 {
@@ -27313,7 +27523,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_command",
 "kind": "function",
-"line": 4171,
+"line": 4198,
 "static": false
 },
 {
@@ -27321,7 +27531,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_command_thread",
 "kind": "function",
-"line": 3970,
+"line": 3997,
 "static": true
 },
 {
@@ -27329,7 +27539,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_command_thread",
 "kind": "function",
-"line": 1150,
+"line": 1158,
 "static": true
 },
 {
@@ -27337,7 +27547,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_connect",
 "kind": "function",
-"line": 3273,
+"line": 3292,
 "static": true
 },
 {
@@ -27345,7 +27555,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_copy",
 "kind": "function",
-"line": 2276,
+"line": 2295,
 "static": true
 },
 {
@@ -27353,7 +27563,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_creat",
 "kind": "function",
-"line": 1475,
+"line": 1494,
 "static": true
 },
 {
@@ -27361,7 +27571,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_desktop_code",
 "kind": "function",
-"line": 3753,
+"line": 3780,
 "static": true
 },
 {
@@ -27369,7 +27579,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_desktop_path",
 "kind": "function",
-"line": 3598,
+"line": 3625,
 "static": true
 },
 {
@@ -27377,7 +27587,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_desktop_set_comment",
 "kind": "function",
-"line": 3663,
+"line": 3690,
 "static": true
 },
 {
@@ -27393,7 +27603,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_disconnect",
 "kind": "function",
-"line": 830,
+"line": 837,
 "static": true
 },
 {
@@ -27409,7 +27619,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_exit",
 "kind": "function",
-"line": 664,
+"line": 665,
 "static": true
 },
 {
@@ -27417,7 +27627,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_getvolid",
 "kind": "function",
-"line": 897,
+"line": 904,
 "static": true
 },
 {
@@ -27425,7 +27635,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_getvols",
 "kind": "function",
-"line": 1049,
+"line": 1064,
 "static": true
 },
 {
@@ -27441,7 +27651,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_metadata",
 "kind": "function",
-"line": 2486,
+"line": 2505,
 "static": true
 },
 {
@@ -27449,7 +27659,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_mkdir",
 "kind": "function",
-"line": 1938,
+"line": 1957,
 "static": true
 },
 {
@@ -27457,7 +27667,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_mount",
 "kind": "function",
-"line": 796,
+"line": 797,
 "static": true
 },
 {
@@ -27465,7 +27675,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_open",
 "kind": "function",
-"line": 1151,
+"line": 1170,
 "static": true
 },
 {
@@ -27473,7 +27683,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_ping",
 "kind": "function",
-"line": 657,
+"line": 658,
 "static": true
 },
 {
@@ -27481,7 +27691,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_read",
 "kind": "function",
-"line": 1249,
+"line": 1268,
 "static": true
 },
 {
@@ -27489,7 +27699,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_readdir",
 "kind": "function",
-"line": 2746,
+"line": 2765,
 "static": true
 },
 {
@@ -27505,7 +27715,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_rename",
 "kind": "function",
-"line": 1638,
+"line": 1657,
 "static": true
 },
 {
@@ -27513,7 +27723,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_resume",
 "kind": "function",
-"line": 555,
+"line": 556,
 "static": true
 },
 {
@@ -27521,7 +27731,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_rmdir",
 "kind": "function",
-"line": 2021,
+"line": 2040,
 "static": true
 },
 {
@@ -27537,7 +27747,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_serverinfo",
 "kind": "function",
-"line": 962,
+"line": 973,
 "static": true
 },
 {
@@ -27545,7 +27755,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_stat",
 "kind": "function",
-"line": 2371,
+"line": 2390,
 "static": true
 },
 {
@@ -27553,7 +27763,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_statfs",
 "kind": "function",
-"line": 2103,
+"line": 2122,
 "static": true
 },
 {
@@ -27569,7 +27779,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_status",
 "kind": "function",
-"line": 678,
+"line": 679,
 "static": true
 },
 {
@@ -27577,7 +27787,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_suspend",
 "kind": "function",
-"line": 501,
+"line": 502,
 "static": true
 },
 {
@@ -27585,7 +27795,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_truncate",
 "kind": "function",
-"line": 1788,
+"line": 1807,
 "static": true
 },
 {
@@ -27593,7 +27803,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_unlink",
 "kind": "function",
-"line": 1709,
+"line": 1728,
 "static": true
 },
 {
@@ -27601,7 +27811,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#process_unmount",
 "kind": "function",
-"line": 598,
+"line": 599,
 "static": true
 },
 {
@@ -27609,7 +27819,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_utime",
 "kind": "function",
-"line": 1867,
+"line": 1886,
 "static": true
 },
 {
@@ -27617,7 +27827,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#process_write",
 "kind": "function",
-"line": 1360,
+"line": 1379,
 "static": true
 },
 {
@@ -27633,7 +27843,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#prompt_next_directory_page",
 "kind": "function",
-"line": 1015,
+"line": 1016,
 "static": true
 },
 {
@@ -27673,7 +27883,7 @@
 "file": "lib/uams_randnum.c",
 "id": "lib/uams_randnum.c#randnum2_login",
 "kind": "function",
-"line": 384,
+"line": 372,
 "static": false
 },
 {
@@ -27681,7 +27891,7 @@
 "file": "lib/uams_randnum.c",
 "id": "lib/uams_randnum.c#randnum_login",
 "kind": "function",
-"line": 220,
+"line": 221,
 "static": false
 },
 {
@@ -27697,7 +27907,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#raw_read_size",
 "kind": "function",
-"line": 336,
+"line": 343,
 "static": true
 },
 {
@@ -27705,7 +27915,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#raw_reply",
 "kind": "function",
-"line": 314,
+"line": 321,
 "static": true
 },
 {
@@ -27713,7 +27923,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#raw_wait",
 "kind": "function",
-"line": 378,
+"line": 385,
 "static": true
 },
 {
@@ -27745,7 +27955,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#read_binary_file",
 "kind": "function",
-"line": 2800,
+"line": 2801,
 "static": true
 },
 {
@@ -27761,7 +27971,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#read_command",
 "kind": "function",
-"line": 1131,
+"line": 1139,
 "static": true
 },
 {
@@ -27785,7 +27995,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#read_response",
 "kind": "function",
-"line": 1753,
+"line": 1761,
 "static": true
 },
 {
@@ -27793,7 +28003,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#read_response_bytes",
 "kind": "function",
-"line": 1727,
+"line": 1735,
 "static": true
 },
 {
@@ -27833,7 +28043,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#reconnect_disconnected_server",
 "kind": "function",
-"line": 3233,
+"line": 3252,
 "static": true
 },
 {
@@ -27841,7 +28051,7 @@
 "file": "lib/afp.c",
 "id": "lib/afp.c#reconnect_held",
 "kind": "function",
-"line": 1358,
+"line": 1389,
 "static": true
 },
 {
@@ -27849,7 +28059,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#recover_session",
 "kind": "function",
-"line": 363,
+"line": 364,
 "static": true
 },
 {
@@ -27865,7 +28075,7 @@
 "file": "lib/uams.c",
 "id": "lib/uams.c#register_uam",
 "kind": "function",
-"line": 118,
+"line": 128,
 "static": true
 },
 {
@@ -27897,7 +28107,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#remote_display",
 "kind": "function",
-"line": 263,
+"line": 264,
 "static": true
 },
 {
@@ -27905,7 +28115,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#remote_path_within",
 "kind": "function",
-"line": 3852,
+"line": 3853,
 "static": true
 },
 {
@@ -27913,7 +28123,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#remote_readdir_all",
 "kind": "function",
-"line": 801,
+"line": 802,
 "static": true
 },
 {
@@ -27921,7 +28131,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#remote_xattr_get",
 "kind": "function",
-"line": 756,
+"line": 757,
 "static": true
 },
 {
@@ -27929,7 +28139,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#remote_xattr_list",
 "kind": "function",
-"line": 724,
+"line": 725,
 "static": true
 },
 {
@@ -28033,7 +28243,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#render_volume_picker",
 "kind": "function",
-"line": 1191,
+"line": 1192,
 "static": true
 },
 {
@@ -28065,7 +28275,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#report_reconnect_identity_failure",
 "kind": "function",
-"line": 349,
+"line": 350,
 "static": true
 },
 {
@@ -28153,7 +28363,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#retrieve_file",
 "kind": "function",
-"line": 2209,
+"line": 2210,
 "static": true
 },
 {
@@ -28185,7 +28395,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#run_command",
 "kind": "function",
-"line": 1004,
+"line": 1011,
 "static": true
 },
 {
@@ -28209,7 +28419,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#same_fork",
 "kind": "function",
-"line": 2247,
+"line": 2266,
 "static": true
 },
 {
@@ -28233,7 +28443,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#sanitize_text",
 "kind": "function",
-"line": 341,
+"line": 466,
 "static": false
 },
 {
@@ -28281,7 +28491,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#send_desktop_data_response",
 "kind": "function",
-"line": 3559,
+"line": 3586,
 "static": true
 },
 {
@@ -28313,7 +28523,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#send_metadata_response",
 "kind": "function",
-"line": 2453,
+"line": 2472,
 "static": true
 },
 {
@@ -28345,7 +28555,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#server_address_matches",
 "kind": "function",
-"line": 2947,
+"line": 2966,
 "static": true
 },
 {
@@ -28353,7 +28563,7 @@
 "file": "daemon/commands.c",
 "id": "daemon/commands.c#server_auth_matches_reconnect",
 "kind": "function",
-"line": 2977,
+"line": 2996,
 "static": true
 },
 {
@@ -28449,7 +28659,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#set_current_directory",
 "kind": "function",
-"line": 193,
+"line": 194,
 "static": true
 },
 {
@@ -28537,7 +28747,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#sizeof_path_header",
 "kind": "function",
-"line": 229,
+"line": 354,
 "static": false
 },
 {
@@ -28657,7 +28867,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#start_fuse_thread",
 "kind": "function",
-"line": 344,
+"line": 345,
 "static": true
 },
 {
@@ -28665,7 +28875,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#start_fuse_thread_release",
 "kind": "function",
-"line": 266,
+"line": 267,
 "static": true
 },
 {
@@ -28785,7 +28995,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#string_to_log_level",
 "kind": "function",
-"line": 415,
+"line": 540,
 "static": false
 },
 {
@@ -29025,7 +29235,7 @@
 "file": "lib/transport.c",
 "id": "lib/transport.c#transport_log",
 "kind": "function",
-"line": 62,
+"line": 63,
 "static": true
 },
 {
@@ -29049,7 +29259,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#tvdiff",
 "kind": "function",
-"line": 579,
+"line": 580,
 "static": true
 },
 {
@@ -29069,11 +29279,27 @@
 "static": false
 },
 {
+"documented": true,
+"file": "lib/uams.c",
+"id": "lib/uams.c#uam_min_afp_version",
+"kind": "function",
+"line": 203,
+"static": false
+},
+{
 "documented": false,
 "file": "lib/uams_def.c",
 "id": "lib/uams_def.c#uam_string_to_bitmap",
 "kind": "function",
 "line": 69,
+"static": false
+},
+{
+"documented": true,
+"file": "lib/uams.c",
+"id": "lib/uams.c#uams_for_afp_version",
+"kind": "function",
+"line": 183,
 "static": false
 },
 {
@@ -29089,7 +29315,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#ucs2_buffer_put",
 "kind": "function",
-"line": 164,
+"line": 168,
 "static": true
 },
 {
@@ -29097,7 +29323,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#unescape_spaces",
 "kind": "function",
-"line": 5088,
+"line": 5091,
 "static": true
 },
 {
@@ -29105,7 +29331,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#unicode_to_mac_roman",
 "kind": "function",
-"line": 243,
+"line": 247,
 "static": true
 },
 {
@@ -29113,7 +29339,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#unixpath_to_afppath",
 "kind": "function",
-"line": 97,
+"line": 222,
 "static": false
 },
 {
@@ -29153,7 +29379,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#upload_directory",
 "kind": "function",
-"line": 2014,
+"line": 2015,
 "static": true
 },
 {
@@ -29161,7 +29387,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#upload_file",
 "kind": "function",
-"line": 1789,
+"line": 1790,
 "static": true
 },
 {
@@ -29217,7 +29443,7 @@
 "file": "lib/codepage.c",
 "id": "lib/codepage.c#utf8_decodes_whole",
 "kind": "function",
-"line": 176,
+"line": 180,
 "static": true
 },
 {
@@ -29233,7 +29459,7 @@
 "file": "lib/utils.c",
 "id": "lib/utils.c#utf8_to_string",
 "kind": "function",
-"line": 81,
+"line": 206,
 "static": false
 },
 {
@@ -29273,7 +29499,7 @@
 "file": "fuse/commands.c",
 "id": "fuse/commands.c#volopen",
 "kind": "function",
-"line": 479,
+"line": 480,
 "static": true
 },
 {
@@ -29313,7 +29539,7 @@
 "file": "fuse/client.c",
 "id": "fuse/client.c#wait_readable",
 "kind": "function",
-"line": 1669,
+"line": 1677,
 "static": true
 },
 {
@@ -29353,7 +29579,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#write_all_fd",
 "kind": "function",
-"line": 2778,
+"line": 2779,
 "static": true
 },
 {
@@ -29361,7 +29587,7 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#write_binary_file",
 "kind": "function",
-"line": 2857,
+"line": 2858,
 "static": true
 },
 {
@@ -29377,7 +29603,23 @@
 "file": "cmdline/cmdline_afp.c",
 "id": "cmdline/cmdline_afp.c#write_icon_file_exclusive",
 "kind": "function",
-"line": 3020,
+"line": 3021,
+"static": true
+},
+{
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#write_loginext_name",
+"kind": "function",
+"line": 51,
+"static": true
+},
+{
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#write_pascal_string",
+"kind": "function",
+"line": 43,
 "static": true
 },
 {
@@ -29386,6 +29628,14 @@
 "id": "lib/midlevel.c#write_resource_fork",
 "kind": "function",
 "line": 3018,
+"static": true
+},
+{
+"documented": false,
+"file": "lib/proto_login.c",
+"id": "lib/proto_login.c#write_uint16_be",
+"kind": "function",
+"line": 36,
 "static": true
 },
 {

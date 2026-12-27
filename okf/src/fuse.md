@@ -5,7 +5,7 @@ description: "11 files, 144 functions."
 resource: "https://github.com/Netatalk/netatalk-client/tree/main/fuse"
 tags: ["fuse"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 # Files
@@ -32,7 +32,7 @@ generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
 
 # Calls into
 
-* [lib](lib.md): 167 calls
+* [lib](lib.md): 169 calls
 * [common](common.md): 3 calls
 * [discovery/client](discovery/client.md): 1 calls
 

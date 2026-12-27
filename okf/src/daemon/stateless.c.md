@@ -5,7 +5,7 @@ description: "libafpsl's calls to afpsld, and its URL, UAM and log helpers"
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/daemon/stateless.c"
 tags: ["daemon"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [daemon](../daemon.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -1003,9 +1003,9 @@ Uses file-scope variables: `connection`
 static int afp_sl_connect_with_flags(struct afpc_url *url, unsigned int uam_mask, unsigned int flags, afpc_server_t *id, char *loginmesg)
 ```
 
-Defined at lines 2813 to 2866.
+Defined at lines 2813 to 2871.
 
-Calls: [copy_url_for_ipc](stateless.c.md#copy_url_for_ipc), [ensure_daemon_connection](stateless.c.md#ensure_daemon_connection), [read_answer](stateless.c.md#read_answer), [send_command](stateless.c.md#send_command), [server_result_to_errno](stateless.c.md#server_result_to_errno)
+Calls: [afp_validate_username](../lib/utils.c.md#afp_validate_username), [copy_url_for_ipc](stateless.c.md#copy_url_for_ipc), [ensure_daemon_connection](stateless.c.md#ensure_daemon_connection), [read_answer](stateless.c.md#read_answer), [send_command](stateless.c.md#send_command), [server_result_to_errno](stateless.c.md#server_result_to_errno)
 
 Called by: [afp_sl_connect](stateless.c.md#afp_sl_connect), [afp_sl_resume](stateless.c.md#afp_sl_resume)
 
@@ -1017,7 +1017,7 @@ Uses file-scope variables: `connection`
 int afp_sl_connect(struct afpc_url *url, unsigned int uam_mask, afpc_server_t *id, char *loginmesg)
 ```
 
-Defined at lines 2868 to 2873. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 2873 to 2878. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Calls: [afp_sl_connect_with_flags](stateless.c.md#afp_sl_connect_with_flags)
 
@@ -1029,7 +1029,7 @@ Called by: [cmdline_server_startup](../cmdline/cmdline_afp.c.md#cmdline_server_s
 int afp_sl_resume(struct afpc_url *url, unsigned int uam_mask, afpc_server_t *id, char *loginmesg)
 ```
 
-Defined at lines 2875 to 2882. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 2880 to 2887. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Calls: [afp_sl_connect_with_flags](stateless.c.md#afp_sl_connect_with_flags)
 
@@ -1041,7 +1041,7 @@ Called by: [afp_sl_getvolid](stateless.c.md#afp_sl_getvolid), [recover_session](
 int afp_sl_attach(afpc_server_t serverid, struct afpc_url *url, unsigned int volume_options, afpc_volume_t *volumeid, enum afp_sl_attach_status *status)
 ```
 
-Defined at lines 2895 to 2961. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 2900 to 2966. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Attach a volume of a connected server through the daemon.
 
@@ -1066,7 +1066,7 @@ Uses file-scope variables: `connection`, `deny_write_requested`
 int afp_sl_detach(afpc_volume_t *volumeid, struct afpc_url *url)
 ```
 
-Defined at lines 2963 to 3004. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 2968 to 3009. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Calls: [afp_sl_getvolid](stateless.c.md#afp_sl_getvolid), [close_connection](stateless.c.md#close_connection), [ensure_daemon_connection](stateless.c.md#ensure_daemon_connection), [read_answer](stateless.c.md#read_answer), [send_command](stateless.c.md#send_command), [server_result_to_errno](stateless.c.md#server_result_to_errno)
 
@@ -1078,9 +1078,9 @@ Called by: [com_disconnect](../cmdline/cmdline_afp.c.md#com_disconnect), [com_ex
 int afp_sl_changepw(struct afpc_url *url, const char *old_password, const char *new_password, enum afp_sl_password_change_status *status)
 ```
 
-Defined at lines 3006 to 3105. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 3011 to 3111. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
-Calls: [copy_url_for_ipc](stateless.c.md#copy_url_for_ipc), [send_to_daemon](stateless.c.md#send_to_daemon), [server_result_to_errno](stateless.c.md#server_result_to_errno)
+Calls: [afp_validate_username](../lib/utils.c.md#afp_validate_username), [copy_url_for_ipc](stateless.c.md#copy_url_for_ipc), [send_to_daemon](stateless.c.md#send_to_daemon), [server_result_to_errno](stateless.c.md#server_result_to_errno)
 
 Called by: [com_pass](../cmdline/cmdline_afp.c.md#com_pass)
 
@@ -1090,7 +1090,7 @@ Called by: [com_pass](../cmdline/cmdline_afp.c.md#com_pass)
 static int ensure_daemon_connection(void)
 ```
 
-Defined at lines 3107 to 3111.
+Defined at lines 3113 to 3117.
 
 Calls: [daemon_connect](stateless.c.md#daemon_connect)
 
@@ -1102,7 +1102,7 @@ Called by: [afp_sl_attach](stateless.c.md#afp_sl_attach), [afp_sl_connect_with_f
 int afp_sl_serverinfo(struct afpc_url *url, struct afpc_server_info *basic)
 ```
 
-Defined at lines 3113 to 3136. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 3119 to 3142. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Calls: [copy_url_for_ipc](stateless.c.md#copy_url_for_ipc), [send_to_daemon](stateless.c.md#send_to_daemon), [server_result_to_errno](stateless.c.md#server_result_to_errno)
 
@@ -1114,7 +1114,7 @@ Called by: [cmdline_server_startup](../cmdline/cmdline_afp.c.md#cmdline_server_s
 int afp_sl_disconnect(afpc_server_t *id)
 ```
 
-Defined at lines 3148 to 3181. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
+Defined at lines 3154 to 3187. Declared in [include/netatalk-client/afpsl.h](../include/netatalk-client/afpsl.h.md).
 
 Disconnect a session and end the connection to the daemon.
 

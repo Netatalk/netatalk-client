@@ -5,7 +5,7 @@ description: "afpc fs and mount_afpfs, the command-line clients of afpfsd"
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/fuse/client.c"
 tags: ["fuse"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [fuse](../fuse.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -502,7 +502,7 @@ Called by: [do_mount](client.c.md#do_mount), [handle_mount_afpfs](client.c.md#ha
 static int do_mount(int argc, char **argv)
 ```
 
-Defined at lines 1044 to 1329.
+Defined at lines 1044 to 1337.
 
 Build the mount request of afpc fs mount from its command line.
 
@@ -514,7 +514,7 @@ Parameters:
 
 Returns: 0 with the request in outgoing_buffer, or -1 for bad arguments or a failed lookup or prompt
 
-Calls: [afp_parse_version](../lib/utils.c.md#afp_parse_version), [afpc_discover_resolve_service](../discovery/client/discover.c.md#afpc_discover_resolve_service), [default_uams_mask](../lib/uams.c.md#default_uams_mask), [map_string_to_num](../lib/map_def.c.md#map_string_to_num), [parse_locking](client.c.md#parse_locking), [resolve_mountpoint](client.c.md#resolve_mountpoint), [uam_string_to_bitmap](../lib/uams_def.c.md#uam_string_to_bitmap), [usage](client.c.md#usage)
+Calls: [afp_parse_version](../lib/utils.c.md#afp_parse_version), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [afpc_discover_resolve_service](../discovery/client/discover.c.md#afpc_discover_resolve_service), [default_uams_mask](../lib/uams.c.md#default_uams_mask), [map_string_to_num](../lib/map_def.c.md#map_string_to_num), [parse_locking](client.c.md#parse_locking), [resolve_mountpoint](client.c.md#resolve_mountpoint), [uam_string_to_bitmap](../lib/uams_def.c.md#uam_string_to_bitmap), [usage](client.c.md#usage)
 
 Called by: [prepare_buffer](client.c.md#prepare_buffer)
 
@@ -526,7 +526,7 @@ Uses file-scope variables: `foreground_mount`, `list_volumes_only`, `outgoing_bu
 static int list_authenticated_volumes(const struct afpfsd_ipc_mount_request *request)
 ```
 
-Defined at lines 1338 to 1377.
+Defined at lines 1346 to 1385.
 
 Log in to a service's server and print the volumes it offers.
 
@@ -545,7 +545,7 @@ Called by: [afpc_fs_run](client.c.md#afpc_fs_run)
 static void mount_afpfs_usage(void)
 ```
 
-Defined at lines 1382 to 1388.
+Defined at lines 1390 to 1396.
 
 Print mount_afpfs's usage.
 
@@ -557,7 +557,7 @@ Called by: [handle_mount_afpfs](client.c.md#handle_mount_afpfs)
 static int handle_mount_afpfs(int argc, char *argv[])
 ```
 
-Defined at lines 1400 to 1641.
+Defined at lines 1408 to 1649.
 
 Build the mount request of mount_afpfs from its command line.
 
@@ -581,7 +581,7 @@ Uses file-scope variables: `changegid`, `changeuid`, `gid`, `outgoing_buffer`, `
 static int prepare_buffer(int argc, char *argv[])
 ```
 
-Defined at lines 1643 to 1666.
+Defined at lines 1651 to 1674.
 
 Calls: [do_exit](client.c.md#do_exit), [do_mount](client.c.md#do_mount), [do_resume](client.c.md#do_resume), [do_status](client.c.md#do_status), [do_suspend](client.c.md#do_suspend), [do_unmount](client.c.md#do_unmount), [usage](client.c.md#usage)
 
@@ -593,7 +593,7 @@ Called by: [afpc_fs_run](client.c.md#afpc_fs_run)
 static int wait_readable(int sock)
 ```
 
-Defined at lines 1669 to 1725.
+Defined at lines 1677 to 1733.
 
 Called by: [read_response_bytes](client.c.md#read_response_bytes), [start_afpfsd](client.c.md#start_afpfsd)
 
@@ -603,7 +603,7 @@ Called by: [read_response_bytes](client.c.md#read_response_bytes), [start_afpfsd
 static int read_response_bytes(int sock, void *buffer, size_t length)
 ```
 
-Defined at lines 1727 to 1751.
+Defined at lines 1735 to 1759.
 
 Calls: [wait_readable](client.c.md#wait_readable)
 
@@ -615,7 +615,7 @@ Called by: [read_response](client.c.md#read_response)
 static int read_response(int sock)
 ```
 
-Defined at lines 1753 to 1776.
+Defined at lines 1761 to 1784.
 
 Calls: [read_response_bytes](client.c.md#read_response_bytes)
 
@@ -627,7 +627,7 @@ Called by: [afpc_fs_run](client.c.md#afpc_fs_run), [unmount_foreground](client.c
 static int afpc_fs_run(int argc, char *argv[], int url_mode)
 ```
 
-Defined at lines 1791 to 1878.
+Defined at lines 1799 to 1886.
 
 Run an afpc fs command, or the mount of mount_afpfs.
 
@@ -652,7 +652,7 @@ Uses file-scope variables: `foreground_mount`, `list_volumes_only`, `outgoing_bu
 int afpc_fs_command(char *program_path, int argc, char **argv)
 ```
 
-Defined at lines 1880 to 1891. Declared in [control/controller_fs.h](../control/controller_fs.h.md).
+Defined at lines 1888 to 1899. Declared in [control/controller_fs.h](../control/controller_fs.h.md).
 
 Calls: [afpc_fs_run](client.c.md#afpc_fs_run)
 
@@ -664,7 +664,7 @@ Called by: [main](../control/afpc.c.md#main)
 int afpc_mount_url_command(int argc, char **argv)
 ```
 
-Defined at lines 1893 to 1896. Declared in [control/controller_fs.h](../control/controller_fs.h.md).
+Defined at lines 1901 to 1904. Declared in [control/controller_fs.h](../control/controller_fs.h.md).
 
 Calls: [afpc_fs_run](client.c.md#afpc_fs_run)
 

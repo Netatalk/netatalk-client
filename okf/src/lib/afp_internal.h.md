@@ -5,7 +5,7 @@ description: "libafpclient's internal servers, volumes, forks, and their calls"
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/afp_internal.h"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -222,7 +222,7 @@ Called by: [reconnect_held](afp.c.md#reconnect_held)
 static const char * afp_dirent_name(const struct afp_listing *l, const struct afp_dirent *e)
 ```
 
-Defined at lines 926 to 930.
+Defined at lines 925 to 929.
 
 An entry's NUL-terminated name in the UNIX form, in the pool.
 
@@ -249,7 +249,7 @@ Defined at line 494.
 
 ### struct afp_connection_request
 
-Defined at line 556.
+Defined at line 558.
 * `unsigned int uam_mask`
 * `struct afpc_url url`
 
@@ -409,7 +409,7 @@ Defined at line 279.
 
 ### struct afp_server_status
 
-Defined at line 562.
+Defined at line 564.
 * `char server_name`
 * `char server_name_utf8`
 * `char server_name_printable`

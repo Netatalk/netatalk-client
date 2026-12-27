@@ -5,7 +5,7 @@ description: "Conversions of names and paths between UNIX and a volume's forms."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/codepage.h"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -26,8 +26,10 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 * [lib/dsi.c](dsi.c.md)
 * [lib/lowlevel.c](lowlevel.c.md)
 * [lib/midlevel.c](midlevel.c.md)
+* [lib/proto_login.c](proto_login.c.md)
 * [lib/proto_replyblock.c](proto_replyblock.c.md)
 * [lib/proto_server.c](proto_server.c.md)
 * [lib/proto_volume.c](proto_volume.c.md)
 * [lib/resource.c](resource.c.md)
 * [lib/server.c](server.c.md)
+* [lib/uams.c](uams.c.md)

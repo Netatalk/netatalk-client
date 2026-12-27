@@ -5,7 +5,7 @@ description: "The public types: URLs, paths, and server, volume and file records
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/include/netatalk-client/types.h"
 tags: ["include/netatalk-client"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [include/netatalk-client](../netatalk-client.md) subsystem. Built from the commit recorded in [build](../../../build.md).
@@ -27,7 +27,7 @@ Part of the [include/netatalk-client](../netatalk-client.md) subsystem. Built fr
 
 ### struct afpc_file_info
 
-Defined at line 85.
+Defined at line 90.
 * `char name`
 * `int64_t creation_date`
 * `int64_t modification_date`
@@ -36,13 +36,13 @@ Defined at line 85.
 
 ### struct afpc_path
 
-Defined at line 34.
+Defined at line 39.
 * `char * data`
 * `size_t len`
 
 ### struct afpc_server_info
 
-Defined at line 67.
+Defined at line 72.
 * `char server_name_printable`
 * `char machine_type`
 * `char icon`
@@ -54,7 +54,7 @@ Defined at line 67.
 
 ### struct afpc_unix_privileges
 
-Defined at line 78.
+Defined at line 83.
 * `uint32_t uid`
 * `uint32_t gid`
 * `uint32_t permissions`
@@ -62,7 +62,7 @@ Defined at line 78.
 
 ### struct afpc_url
 
-Defined at line 44.
+Defined at line 49.
 * `enum afpc_network_transport protocol`
 * `char username`
 * `char uamname`
@@ -77,7 +77,7 @@ Defined at line 44.
 
 ### struct afpc_volume_info
 
-Defined at line 93.
+Defined at line 98.
 * `char volume_name_printable`
 * `char flags`
 
@@ -90,4 +90,4 @@ Defined at line 93.
 
 # Macros
 
-* Undocumented: `AFPC_MACHINE_TYPE_LEN`, `AFPC_MAX_NAME_BYTES`, `AFPC_MAX_PASSWORD_LEN`, `AFPC_MAX_USERNAME_LEN`, `AFPC_MAX_UTF8_PATH_BYTES`, `AFPC_MAX_UTF8_PATH_STORAGE`, `AFPC_MAX_VERSIONS`, `AFPC_SERVER_ICON_LEN`, `AFPC_SERVER_NAME_UTF8_LEN`, `AFPC_SIGNATURE_LEN`, `AFPC_VOLUME_NAME_UTF8_LEN`, `AFPC_ZONE_LEN`
+* Undocumented: `AFPC_MACHINE_TYPE_LEN`, `AFPC_MAX_NAME_BYTES`, `AFPC_MAX_PASSWORD_LEN`, `AFPC_MAX_USERNAME_BYTES`, `AFPC_MAX_USERNAME_CHARS`, `AFPC_MAX_USERNAME_LEN`, `AFPC_MAX_UTF8_PATH_BYTES`, `AFPC_MAX_UTF8_PATH_STORAGE`, `AFPC_MAX_VERSIONS`, `AFPC_SERVER_ICON_LEN`, `AFPC_SERVER_NAME_UTF8_LEN`, `AFPC_SIGNATURE_LEN`, `AFPC_VOLUME_NAME_UTF8_LEN`, `AFPC_ZONE_LEN`

@@ -5,7 +5,7 @@ description: "afpcmd's entry point, its options and its interactive command loop
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/cmdline/cmdline_main.c"
 tags: ["cmdline"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [cmdline](../cmdline.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -248,7 +248,7 @@ Parameters:
 
 Returns: the exit status
 
-Calls: [afp_parse_version](../lib/utils.c.md#afp_parse_version), [afp_sl_url_clear](../daemon/stateless.c.md#afp_sl_url_clear), [afp_sl_url_init](../daemon/stateless.c.md#afp_sl_url_init), [afp_sl_url_parse](../daemon/stateless.c.md#afp_sl_url_parse), [cmdline_afp_exit](cmdline_afp.c.md#cmdline_afp_exit), [cmdline_afp_setup](cmdline_afp.c.md#cmdline_afp_setup), [cmdline_afp_setup_logging](cmdline_afp.c.md#cmdline_afp_setup_logging), [cmdline_batch_transfer](cmdline_afp.c.md#cmdline_batch_transfer), [cmdline_discover_url](discover.c.md#cmdline_discover_url), [cmdline_log_metadata_mode](cmdline_afp.c.md#cmdline_log_metadata_mode), [cmdline_parse_log_level](cmdline_main.c.md#cmdline_parse_log_level), [cmdline_set_locking](cmdline_afp.c.md#cmdline_set_locking), [cmdline_set_log_level](cmdline_afp.c.md#cmdline_set_log_level), [cmdline_set_metadata_mode](cmdline_afp.c.md#cmdline_set_metadata_mode), [cmdline_set_verbose](cmdline_afp.c.md#cmdline_set_verbose), [cmdline_ui](cmdline_main.c.md#cmdline_ui), [earlyexit_handler](cmdline_main.c.md#earlyexit_handler), [initialize_readline](cmdline_main.c.md#initialize_readline), [tty_reset](cmdline_main.c.md#tty_reset), [usage](cmdline_main.c.md#usage)
+Calls: [afp_parse_version](../lib/utils.c.md#afp_parse_version), [afp_sl_url_clear](../daemon/stateless.c.md#afp_sl_url_clear), [afp_sl_url_init](../daemon/stateless.c.md#afp_sl_url_init), [afp_sl_url_parse](../daemon/stateless.c.md#afp_sl_url_parse), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [cmdline_afp_exit](cmdline_afp.c.md#cmdline_afp_exit), [cmdline_afp_setup](cmdline_afp.c.md#cmdline_afp_setup), [cmdline_afp_setup_logging](cmdline_afp.c.md#cmdline_afp_setup_logging), [cmdline_batch_transfer](cmdline_afp.c.md#cmdline_batch_transfer), [cmdline_discover_url](discover.c.md#cmdline_discover_url), [cmdline_log_metadata_mode](cmdline_afp.c.md#cmdline_log_metadata_mode), [cmdline_parse_log_level](cmdline_main.c.md#cmdline_parse_log_level), [cmdline_set_locking](cmdline_afp.c.md#cmdline_set_locking), [cmdline_set_log_level](cmdline_afp.c.md#cmdline_set_log_level), [cmdline_set_metadata_mode](cmdline_afp.c.md#cmdline_set_metadata_mode), [cmdline_set_verbose](cmdline_afp.c.md#cmdline_set_verbose), [cmdline_ui](cmdline_main.c.md#cmdline_ui), [earlyexit_handler](cmdline_main.c.md#earlyexit_handler), [initialize_readline](cmdline_main.c.md#initialize_readline), [tty_reset](cmdline_main.c.md#tty_reset), [usage](cmdline_main.c.md#usage)
 
 Uses file-scope variables: `save_termios`
 

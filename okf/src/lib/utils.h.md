@@ -5,7 +5,7 @@ description: "String, path and log level helpers."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/utils.h"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -17,6 +17,7 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 
 # Included by
 
+* [cmdline/cmdline_afp.c](../cmdline/cmdline_afp.c.md)
 * [cmdline/cmdline_main.c](../cmdline/cmdline_main.c.md)
 * [cmdline/getstatus.c](../cmdline/getstatus.c.md)
 * [daemon/commands.c](../daemon/commands.c.md)
@@ -27,6 +28,7 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 * [fuse/commands.c](../fuse/commands.c.md)
 * [fuse/daemon.c](../fuse/daemon.c.md)
 * [lib/afp.c](afp.c.md)
+* [lib/afp_url.c](afp_url.c.md)
 * [lib/codepage.c](codepage.c.md)
 * [lib/connect.c](connect.c.md)
 * [lib/dsi.c](dsi.c.md)
@@ -48,6 +50,7 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 * [lib/proto_session.c](proto_session.c.md)
 * [lib/proto_volume.c](proto_volume.c.md)
 * [lib/server.c](server.c.md)
+* [lib/transport.c](transport.c.md)
 * [lib/uams.c](uams.c.md)
 * [lib/uams_clrtxt.c](uams_clrtxt.c.md)
 * [lib/uams_dhx.c](uams_dhx.c.md)

@@ -5,7 +5,7 @@ description: "The command handlers of afpsld, the stateless daemon."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/daemon/commands.c"
 tags: ["daemon"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [daemon](../daemon.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -374,7 +374,7 @@ Called by: [process_changepw](commands.c.md#process_changepw)
 static unsigned char process_changepw(struct daemon_client *c)
 ```
 
-Defined at lines 752 to 816.
+Defined at lines 752 to 823.
 
 Answer an afpsld password change on the session of a server named.
 
@@ -385,7 +385,7 @@ Parameters:
 
 Returns: 0, the response carrying the result and the server's error
 
-Calls: [afp_server_passwd](../lib/afp.c.md#afp_server_passwd), [afp_server_release](../lib/afp.c.md#afp_server_release), [find_connected_server_by_name_hold](commands.c.md#find_connected_server_by_name_hold), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command)
+Calls: [afp_server_passwd](../lib/afp.c.md#afp_server_passwd), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [find_connected_server_by_name_hold](commands.c.md#find_connected_server_by_name_hold), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -395,7 +395,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_disconnect(struct daemon_client *c)
 ```
 
-Defined at lines 830 to 878.
+Defined at lines 837 to 885.
 
 Answer an afpsld disconnect request by ending a server's session.
 
@@ -416,7 +416,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_getvolid(struct daemon_client *c)
 ```
 
-Defined at lines 897 to 950.
+Defined at lines 904 to 961.
 
 Answer an afpsld getvolid request with an attached volume's ID.
 
@@ -425,7 +425,7 @@ Parameters:
 
 Returns: 0, the response carrying the result and the ID
 
-Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [find_volume_by_name](../lib/afp.c.md#find_volume_by_name), [finish_response](commands.c.md#finish_response), [send_command](daemon_client.c.md#send_command)
+Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [find_volume_by_name](../lib/afp.c.md#find_volume_by_name), [finish_response](commands.c.md#finish_response), [send_command](daemon_client.c.md#send_command)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -435,7 +435,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_serverinfo(struct daemon_client *c)
 ```
 
-Defined at lines 962 to 1040.
+Defined at lines 973 to 1055.
 
 Answer an afpsld serverinfo request with a server's details.
 
@@ -446,7 +446,7 @@ Parameters:
 
 Returns: 0 once it sends the response, or AFPSL_IPC_RESULT_ERROR to close the connection for a request cut short
 
-Calls: [afp_get_address](../lib/connect.c.md#afp_get_address), [afp_server_adopt_status](../lib/afp.c.md#afp_server_adopt_status), [afp_server_fill_basic](../lib/afp.c.md#afp_server_fill_basic), [afp_server_find_by_address_hold](../lib/afp.c.md#afp_server_find_by_address_hold), [afp_server_find_by_name_hold](../lib/afp.c.md#afp_server_find_by_name_hold), [afp_server_probe](../lib/afp.c.md#afp_server_probe), [afp_server_release](../lib/afp.c.md#afp_server_release), [finish_response](commands.c.md#finish_response), [send_command](daemon_client.c.md#send_command)
+Calls: [afp_get_address](../lib/connect.c.md#afp_get_address), [afp_server_adopt_status](../lib/afp.c.md#afp_server_adopt_status), [afp_server_fill_basic](../lib/afp.c.md#afp_server_fill_basic), [afp_server_find_by_address_hold](../lib/afp.c.md#afp_server_find_by_address_hold), [afp_server_find_by_name_hold](../lib/afp.c.md#afp_server_find_by_name_hold), [afp_server_probe](../lib/afp.c.md#afp_server_probe), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [finish_response](commands.c.md#finish_response), [send_command](daemon_client.c.md#send_command)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -456,7 +456,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_getvols(struct daemon_client *c)
 ```
 
-Defined at lines 1049 to 1143.
+Defined at lines 1064 to 1162.
 
 Answer an afpsld getvols request with a range of a server's volumes.
 
@@ -465,7 +465,7 @@ Parameters:
 
 Returns: 0 once it sends the response, or AFPSL_IPC_RESULT_ERROR to close the connection when it can build none
 
-Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [alloc_response](commands.c.md#alloc_response), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command)
+Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [alloc_response](commands.c.md#alloc_response), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -475,7 +475,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_open(struct daemon_client *c)
 ```
 
-Defined at lines 1151 to 1237.
+Defined at lines 1170 to 1256.
 
 Answer an afpsld open request by opening a fork of a file.
 
@@ -494,7 +494,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_read(struct daemon_client *c)
 ```
 
-Defined at lines 1249 to 1347.
+Defined at lines 1268 to 1366.
 
 Answer an afpsld read request with data from an open file.
 
@@ -513,7 +513,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_write(struct daemon_client *c)
 ```
 
-Defined at lines 1360 to 1464.
+Defined at lines 1379 to 1483.
 
 Answer an afpsld write request by writing to an open file.
 
@@ -534,7 +534,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_creat(struct daemon_client *c)
 ```
 
-Defined at lines 1475 to 1550.
+Defined at lines 1494 to 1569.
 
 Answer an afpsld create request by creating a file at its path.
 
@@ -555,7 +555,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_chmod(struct daemon_client *c)
 ```
 
-Defined at lines 1558 to 1630.
+Defined at lines 1577 to 1649.
 
 Answer an afpsld chmod request by setting an object's mode.
 
@@ -574,7 +574,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_rename(struct daemon_client *c)
 ```
 
-Defined at lines 1638 to 1701.
+Defined at lines 1657 to 1720.
 
 Answer an afpsld rename request by renaming or moving an object.
 
@@ -593,7 +593,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_unlink(struct daemon_client *c)
 ```
 
-Defined at lines 1709 to 1780.
+Defined at lines 1728 to 1799.
 
 Answer an afpsld unlink request by deleting a file.
 
@@ -612,7 +612,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_truncate(struct daemon_client *c)
 ```
 
-Defined at lines 1788 to 1859.
+Defined at lines 1807 to 1878.
 
 Answer an afpsld truncate request by setting a file's length.
 
@@ -631,7 +631,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_utime(struct daemon_client *c)
 ```
 
-Defined at lines 1867 to 1930.
+Defined at lines 1886 to 1949.
 
 Answer an afpsld utime request by setting an object's times.
 
@@ -650,7 +650,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_mkdir(struct daemon_client *c)
 ```
 
-Defined at lines 1938 to 2013.
+Defined at lines 1957 to 2032.
 
 Answer an afpsld mkdir request by creating a directory.
 
@@ -669,7 +669,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_rmdir(struct daemon_client *c)
 ```
 
-Defined at lines 2021 to 2095.
+Defined at lines 2040 to 2114.
 
 Answer an afpsld rmdir request by deleting an empty directory.
 
@@ -688,7 +688,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_statfs(struct daemon_client *c)
 ```
 
-Defined at lines 2103 to 2181.
+Defined at lines 2122 to 2200.
 
 Answer an afpsld statfs request with a volume's size and free space.
 
@@ -707,7 +707,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_close(struct daemon_client *c)
 ```
 
-Defined at lines 2191 to 2234.
+Defined at lines 2210 to 2253.
 
 Answer an afpsld close request by closing an open fork.
 
@@ -728,7 +728,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static int same_fork(const struct afp_file_info *a, const struct afp_file_info *b)
 ```
 
-Defined at lines 2247 to 2263.
+Defined at lines 2266 to 2282.
 
 Whether two handles name one fork of one file.
 
@@ -748,7 +748,7 @@ Called by: [process_copy](commands.c.md#process_copy)
 static unsigned char process_copy(struct daemon_client *c)
 ```
 
-Defined at lines 2276 to 2363.
+Defined at lines 2295 to 2382.
 
 Answer an afpsld copy request by copying between two open files.
 
@@ -769,7 +769,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_stat(struct daemon_client *c)
 ```
 
-Defined at lines 2371 to 2440.
+Defined at lines 2390 to 2459.
 
 Answer an afpsld stat request with a path's attributes.
 
@@ -788,7 +788,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static void send_metadata_response(struct daemon_client *c, int error, const void *data, unsigned int data_size, unsigned int reported_size)
 ```
 
-Defined at lines 2453 to 2478.
+Defined at lines 2472 to 2497.
 
 Send a metadata response.
 
@@ -811,7 +811,7 @@ Called by: [process_metadata](commands.c.md#process_metadata)
 static unsigned char process_metadata(struct daemon_client *c)
 ```
 
-Defined at lines 2486 to 2715.
+Defined at lines 2505 to 2734.
 
 Answer an afpsld request on an attribute, FinderInfo or resource fork.
 
@@ -830,7 +830,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static int compare_readdir_names(const void *a, const void *b)
 ```
 
-Defined at lines 2730 to 2735.
+Defined at lines 2749 to 2754.
 
 Order two listing entries by name, case folded.
 
@@ -848,7 +848,7 @@ Called by: [process_readdir](commands.c.md#process_readdir)
 static unsigned char process_readdir(struct daemon_client *c)
 ```
 
-Defined at lines 2746 to 2938.
+Defined at lines 2765 to 2957.
 
 Answer a readdir request with a slice of the directory's listing.
 
@@ -869,7 +869,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static int server_address_matches(struct afp_server *server, struct addrinfo *address)
 ```
 
-Defined at lines 2947 to 2963.
+Defined at lines 2966 to 2982.
 
 Whether a server's connection uses one of a list's addresses.
 
@@ -887,7 +887,7 @@ Called by: [find_disconnected_server_hold](commands.c.md#find_disconnected_serve
 static int server_auth_matches_reconnect(struct afp_server *server, const struct afpc_url *url, unsigned int uam_mask)
 ```
 
-Defined at lines 2977 to 2992.
+Defined at lines 2996 to 3011.
 
 Whether a server's login is the one a restart asks for.
 
@@ -908,7 +908,7 @@ Called by: [find_disconnected_server_hold](commands.c.md#find_disconnected_serve
 static struct afp_server * find_resumable_server_hold(void *priv, const struct afpc_url *url, unsigned int uam_mask, int *error)
 ```
 
-Defined at lines 3009 to 3080.
+Defined at lines 3028 to 3099.
 
 Find the one connected session a resume names, held.
 
@@ -932,7 +932,7 @@ Called by: [process_connect](commands.c.md#process_connect)
 static struct afp_server * find_disconnected_server_hold(void *priv, const struct afpc_url *url, unsigned int uam_mask, struct addrinfo **resolved_address, int *error)
 ```
 
-Defined at lines 3095 to 3215.
+Defined at lines 3114 to 3234.
 
 Find the one disconnected server a reconnect reaches, by signature.
 
@@ -955,7 +955,7 @@ Called by: [process_connect](commands.c.md#process_connect)
 static int reconnect_disconnected_server(void *priv, struct afp_server *server, const struct afpc_url *url, struct addrinfo *address)
 ```
 
-Defined at lines 3233 to 3264.
+Defined at lines 3252 to 3283.
 
 Restart the session of a server that is disconnected.
 
@@ -979,7 +979,7 @@ Called by: [process_connect](commands.c.md#process_connect)
 static int process_connect(struct daemon_client *c)
 ```
 
-Defined at lines 3273 to 3448.
+Defined at lines 3292 to 3471.
 
 Answer an afpsld connect request: resume, reconnect or log in anew.
 
@@ -988,7 +988,7 @@ Parameters:
 
 Returns: 0, the response carrying the result, or -1 to close the client for a request cut short
 
-Calls: [afp_lock_server_list](../lib/afp.c.md#afp_lock_server_list), [afp_server_full_connect](../lib/connect.c.md#afp_server_full_connect), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_unlock_server_list](../lib/afp.c.md#afp_unlock_server_list), [find_disconnected_server_hold](commands.c.md#find_disconnected_server_hold), [find_resumable_server_hold](commands.c.md#find_resumable_server_hold), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [reconnect_disconnected_server](commands.c.md#reconnect_disconnected_server), [send_command](daemon_client.c.md#send_command), [signal_main_thread](../lib/loop.c.md#signal_main_thread)
+Calls: [afp_lock_server_list](../lib/afp.c.md#afp_lock_server_list), [afp_server_full_connect](../lib/connect.c.md#afp_server_full_connect), [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_unlock_server_list](../lib/afp.c.md#afp_unlock_server_list), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [find_disconnected_server_hold](commands.c.md#find_disconnected_server_hold), [find_resumable_server_hold](commands.c.md#find_resumable_server_hold), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [reconnect_disconnected_server](commands.c.md#reconnect_disconnected_server), [send_command](daemon_client.c.md#send_command), [signal_main_thread](../lib/loop.c.md#signal_main_thread)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -998,7 +998,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static int process_attach(struct daemon_client *c)
 ```
 
-Defined at lines 3460 to 3545.
+Defined at lines 3483 to 3572.
 
 Answer an afpsld attach by attaching a volume of a connected server.
 
@@ -1009,7 +1009,7 @@ Parameters:
 
 Returns: 0, the response carrying the result and the volume
 
-Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [command_sub_attach_volume](commands.c.md#command_sub_attach_volume), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [find_volume_by_name](../lib/afp.c.md#find_volume_by_name), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command), [signal_main_thread](../lib/loop.c.md#signal_main_thread)
+Calls: [afp_server_release](../lib/afp.c.md#afp_server_release), [afp_validate_username](../lib/utils.c.md#afp_validate_username), [command_sub_attach_volume](commands.c.md#command_sub_attach_volume), [find_server_by_pointer](../lib/afp.c.md#find_server_by_pointer), [find_volume_by_name](../lib/afp.c.md#find_volume_by_name), [finish_response](commands.c.md#finish_response), [log_for_client](../lib/log.c.md#log_for_client), [send_command](daemon_client.c.md#send_command), [signal_main_thread](../lib/loop.c.md#signal_main_thread)
 
 Called by: [process_command_thread](commands.c.md#process_command_thread)
 
@@ -1019,7 +1019,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static void send_desktop_data_response(struct daemon_client *c, int error, const void *data, uint32_t size)
 ```
 
-Defined at lines 3559 to 3590.
+Defined at lines 3586 to 3617.
 
 Send a desktop database response.
 
@@ -1041,7 +1041,7 @@ Called by: [process_desktop_code](commands.c.md#process_desktop_code), [process_
 static unsigned char process_desktop_path(struct daemon_client *c)
 ```
 
-Defined at lines 3598 to 3655.
+Defined at lines 3625 to 3682.
 
 Answer an afpsld desktop request for an object's Finder comment.
 
@@ -1060,7 +1060,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_desktop_set_comment(struct daemon_client *c)
 ```
 
-Defined at lines 3663 to 3743.
+Defined at lines 3690 to 3770.
 
 Answer an afpsld desktop request that sets an object's Finder comment.
 
@@ -1079,7 +1079,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static unsigned char process_desktop_code(struct daemon_client *c)
 ```
 
-Defined at lines 3753 to 3870.
+Defined at lines 3780 to 3897.
 
 Answer a desktop database request.
 
@@ -1100,7 +1100,7 @@ Called by: [process_command_thread](commands.c.md#process_command_thread)
 static pthread_mutex_t * command_gate(const struct daemon_client *c, struct afp_server **server)
 ```
 
-Defined at lines 3884 to 3959.
+Defined at lines 3911 to 3986.
 
 Find the lock that serialises a command.
 
@@ -1126,7 +1126,7 @@ Mentioned in the documentation of: [process_command_thread](commands.c.md#proces
 static void * process_command_thread(void *other)
 ```
 
-Defined at lines 3970 to 4162.
+Defined at lines 3997 to 4189.
 
 Run one command of a client on a worker thread.
 
@@ -1147,7 +1147,7 @@ Called by: [process_command](commands.c.md#process_command)
 int process_command(struct daemon_client *c)
 ```
 
-Defined at lines 4171 to 4260.
+Defined at lines 4198 to 4287.
 
 Read a client's request, and start a thread for it once complete.
 
@@ -1166,7 +1166,7 @@ Called by: [process_client_fds](daemon_client.c.md#process_client_fds)
 struct afp_volume * command_sub_attach_volume(struct daemon_client *c, struct afp_server *server, char *volname, char *volpassword, int *response_result)
 ```
 
-Defined at lines 4274 to 4361.
+Defined at lines 4301 to 4388.
 
 Attach to a volume of a server.
 
@@ -1195,7 +1195,7 @@ Defined at line 64.
 
 A listing entry under its name, for the sort.
 
-Defined at line 2718.
+Defined at line 2737.
 * `const char * name`
 * `const struct afp_dirent * e`
 

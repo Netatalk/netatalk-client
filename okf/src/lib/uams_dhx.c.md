@@ -5,7 +5,7 @@ description: "The DHCAST128 UAM."
 resource: "https://github.com/Netatalk/netatalk-client/blob/main/lib/uams_dhx.c"
 tags: ["lib"]
 status: stable
-generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T00:15:00+11:00 }
+generated: { by: process:okf-from-doxygen/1, at: 2026-12-27T16:23:31+01:00 }
 ---
 
 Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build](../../build.md).
@@ -28,9 +28,9 @@ Part of the [lib](../lib.md) subsystem. Built from the commit recorded in [build
 int dhx_login(struct afp_server *server, char *username, char *passwd)
 ```
 
-Defined at lines 77 to 293. Declared in [lib/uams.h](uams.h.md).
+Defined at lines 77 to 278. Declared in [lib/uams.h](uams.h.md).
 
-Calls: [afp_login](proto_login.c.md#afp_login), [afp_logincont](proto_login.c.md#afp_logincont), [copy_to_pascal](utils.c.md#copy_to_pascal)
+Calls: [afp_login_initial](proto_login.c.md#afp_login_initial), [afp_logincont](proto_login.c.md#afp_logincont)
 
 Called through [`afp_uam::do_server_login`](uams.c.md#struct-afp_uam) by: [afp_dologin](uams.c.md#afp_dologin)
 
@@ -44,7 +44,7 @@ Dispatched via: [uam_dhx](uams.c.md#uam_dhx)
 int dhx_passwd(struct afp_server *server, char *username, char *passwd, char *newpasswd)
 ```
 
-Defined at lines 349 to 596. Declared in [lib/uams.h](uams.h.md).
+Defined at lines 334 to 581. Declared in [lib/uams.h](uams.h.md).
 
 Calls: [afp_changepassword](proto_login.c.md#afp_changepassword), [copy_to_pascal](utils.c.md#copy_to_pascal)
 
