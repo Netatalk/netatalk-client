@@ -55,5 +55,5 @@ option(
     'with-testsuite',
     type: 'boolean',
     value: false,
-    description: 'Compile the mount benchmark tools vfs_lantest and vfs_speedtest (Linux only)',
+    description: 'Compile the mount benchmark tools vfs_lantest and vfs_speedtest and the lookup benchmark afp_pipeline (Linux only)',
 )

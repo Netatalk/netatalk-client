@@ -14,7 +14,7 @@
  * @file
  * @brief FPLogin, FPLoginExt, FPLoginCont, FPLogout and FPChangePassword
  *
- * Part of the protocol layer (afp_*): one call per AFP command.
+ * Part of the protocol layer (afp_*): primitives, one call per AFP command.
  * Lane: session.
  * Northbound: the session layer and its login methods.
  * Southbound: the DSI layer.
@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include "afp_internal.h"
+#include "afp_replies.h"
 #include "codepage.h"
 #include "compat.h"
 #include "dsi.h"
@@ -286,14 +287,15 @@ int afp_login_initial_build_payload(int afp_version_number,
 }
 
 /*!
- * @brief Log out with FPLogout
+ * @brief Log out with FPLogout, sent without a wait for its reply
+ *
+ * It starts no reconnect: a dropped connection refuses it.
  *
  * @param[in] server  the server
- * @param[in] wait    the reply's wait, as afpc_dsi_send() takes it
- * @returns the server's AFP result, or afpc_dsi_send()'s error when the
- *          request fails
+ * @returns 0 once the frame left whole, AFP_NEVER_LEFT for one that did not
+ *          leave or was refused, or -EINVAL for a server removed or not set up
  */
-int afp_logout(struct afp_server *server, int wait)
+int afp_logout(struct afp_server *server)
 {
     struct {
         struct dsi_header dsi_header __attribute__((__packed__));
@@ -305,8 +307,8 @@ int afp_logout(struct afp_server *server, int wait)
     memcpy(&request.dsi_header, &hdr, sizeof(struct dsi_header));
     request.command = afpLogout;
     request.pad = 0;
-    return afpc_dsi_send(server, (char *) &request, sizeof(request),
-                         wait, afpLogout, NULL);
+    return afpc_dsi_send_no_reply(server, (char *) &request, sizeof(request),
+                                  afpLogout);
 }
 
 int afp_login_reply(struct afp_server *server _U_,
@@ -335,13 +337,24 @@ int afp_login_reply(struct afp_server *server _U_,
     return 0;
 }
 
+/*!
+ * @brief Change the user's password with FPChangePassword
+ *
+ * @param[in]     server            the server
+ * @param[in]     ua_name           the UAM's name
+ * @param[in]     userauthinfo      the UAM's authentication info
+ * @param[in]     userauthinfo_len  bytes of userauthinfo
+ * @param[in,out] rx                receives the reply's authentication
+ *                                  info, or NULL
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_changepassword(struct afp_server *server, const char *ua_name,
                        char *userauthinfo, unsigned int userauthinfo_len,
                        struct afp_rx_buffer *rx)
 {
-    char *msg;
+    char frame[AFP_FRAME_MAX];
     char *p;
-    int ret;
     struct {
         struct dsi_header header __attribute__((__packed__));
         uint8_t command;
@@ -354,14 +367,13 @@ int afp_changepassword(struct afp_server *server, const char *ua_name,
         sizeof(*request) /* DSI Header */
         + ua_pascal_len + ua_pad /* UAM + alignment */
         + userauthinfo_len;
-    msg = malloc(len);
 
-    if (!msg) {
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    request = (void *) msg;
-    p = msg + (sizeof(*request));
+    request = (void *) frame;
+    p = frame + (sizeof(*request));
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request->header, &hdr, sizeof(struct dsi_header));
@@ -374,10 +386,7 @@ int afp_changepassword(struct afp_server *server, const char *ua_name,
     }
 
     memcpy(p, userauthinfo, userauthinfo_len);
-    ret = afpc_dsi_send(server, msg, len, DSI_DEFAULT_TIMEOUT,
-                        afpChangePassword, (void *)rx);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, len, afpChangePassword, (void *)rx);
 }
 
 int afp_changepassword_reply(struct afp_server *server _U_,
@@ -481,21 +490,31 @@ int afp_login_initial(struct afp_server *server, const char *ua_name,
     memcpy(msg + sizeof(hdr), payload, payload_len);
     command = payload[0];
     afp_loginext_payload_free(payload, payload_len);
-    ret = afpc_dsi_send(server, msg, (int)msg_len, DSI_LOGIN_TIMEOUT,
-                        command, (void *)rx);
+    ret = afpc_dsi_send(server, msg, (int)msg_len, command, (void *)rx);
     explicit_bzero(msg, msg_len);
     free(msg);
     return ret;
 }
 
 
+/*!
+ * @brief Go on with a login with FPLoginCont
+ *
+ * @param[in]     server            the server
+ * @param[in]     id                the login's ID, from the server's reply
+ * @param[in]     userauthinfo      the UAM's authentication info
+ * @param[in]     userauthinfo_len  bytes of userauthinfo
+ * @param[in,out] rx                receives the reply's authentication
+ *                                  info, or NULL
+ * @returns the server's AFP result, -ENAMETOOLONG for a frame past
+ *          AFP_FRAME_MAX, or afpc_dsi_send()'s error
+ */
 int afp_logincont(struct afp_server *server, unsigned short id,
                   char *userauthinfo, unsigned int userauthinfo_len,
                   struct afp_rx_buffer *rx)
 {
-    char *msg;
+    char frame[AFP_FRAME_MAX];
     char *p;
-    int ret;
     struct {
         struct dsi_header header __attribute__((__packed__));
         uint8_t command;
@@ -505,25 +524,19 @@ int afp_logincont(struct afp_server *server, unsigned short id,
     unsigned int len =
         sizeof(*request) /* DSI header */
         + userauthinfo_len;
-    msg = malloc(len);
 
-    if (msg == NULL) {
-        log_for_client(NULL, AFPFSD, LOG_ERR,
-                       "afp_logincont: Failed to allocate message buffer");
-        return -1;
+    if (len > sizeof(frame)) {
+        return -ENAMETOOLONG;
     }
 
-    memset(msg, 0, len);
-    request = (void *)msg;
-    p = msg + sizeof(*request);
+    memset(frame, 0, len);
+    request = (void *)frame;
+    p = frame + sizeof(*request);
     struct dsi_header hdr;
     afpc_dsi_setup_header(server, &hdr, DSI_DSICommand);
     memcpy(&request->header, &hdr, sizeof(struct dsi_header));
     request->command = afpLoginCont;
     request->id = htons(id);
     memcpy(p, userauthinfo, userauthinfo_len);
-    ret = afpc_dsi_send(server, msg, len, DSI_LOGIN_TIMEOUT,
-                        afpLoginCont, (void *)rx);
-    free(msg);
-    return ret;
+    return afpc_dsi_send(server, frame, len, afpLoginCont, (void *)rx);
 }

@@ -28,7 +28,6 @@
 #include "client.h"
 #include "codepage.h"
 #include "compat.h"
-#include "dsi.h"
 #include "uam_registry.h"
 #include "users.h"
 #include "utils.h"
@@ -144,7 +143,7 @@ struct afp_server *afp_server_complete_connection(
         log_for_client(priv, AFPFSD, LOG_ERR,
                        "Could not get server parameters");
         /* afpd keeps a closed connection's session for its disconnect time. */
-        afp_server_logout(server, DSI_DONT_WAIT);
+        afp_server_logout(server);
         errno = EPROTO;
         return NULL;
     }
@@ -158,7 +157,7 @@ struct afp_server *afp_server_complete_connection(
 
     afp_getsrvrmsg(server, AFPMESG_LOGIN,
                    ((server->using_version && server->using_version->av_number >= 30) ? 1 : 0),
-                   DSI_DEFAULT_TIMEOUT, loginmsg);
+                   loginmsg);
 
     if (strlen(loginmsg) > 0)
         log_for_client(priv, AFPFSD, LOG_NOTICE,
@@ -185,6 +184,8 @@ struct afp_server *afp_server_complete_connection(
     __atomic_store_n(&server->connect_state, SERVER_STATE_CONNECTED,
                      __ATOMIC_RELEASE);
     afp_unlock_server_list();
+    /* A connected connection's tickles change the loop's timeout. */
+    signal_main_thread();
     return server;
 error:
     connection_error = errno;

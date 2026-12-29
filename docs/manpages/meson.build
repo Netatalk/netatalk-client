@@ -5,6 +5,7 @@ manfiles = [
 ]
 
 markdown_manfiles = [
+    'afp_pipeline.1',
     'afpc.1',
     'afpcmd.1',
     'afpfsd.1',
@@ -30,6 +31,7 @@ endif
 
 if with_perf_tools
     manfiles += [
+        'afp_pipeline.1',
         'vfs_lantest.1',
         'vfs_speedtest.1',
     ]

@@ -38,6 +38,15 @@ static inline void test_tap_check(int passed, const char *description,
     }
 }
 
+/* A check the host cannot set up, reported as skipped with the reason. */
+static inline void test_tap_skip(const char *description, const char *reason)
+{
+    if (test_output_tap) {
+        printf("ok %u - %s # SKIP %s\n", ++test_case_num, description,
+               reason);
+    }
+}
+
 static inline int test_tap_finish(void)
 {
     if (test_output_tap) {
