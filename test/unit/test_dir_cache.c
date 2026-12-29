@@ -25,6 +25,7 @@
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
 #include "lib/did.h"
+#include "lib/dsi.h"
 #include "lib/forklist.h"
 #include "lib/lowlevel.h"
 #include "lib/mapping.h"
@@ -313,7 +314,7 @@ int main(int argc, char **argv)
     server = afp_server_init(NULL);
     CHECK(server != NULL);
     server->using_version = &afp34;
-    afp_server_set_suspended(server, 1);
+    afpc_dsi_store_suspended(server);
     memset(&volume, 0, sizeof(volume));
     dir_cache_init(&volume);
     pthread_mutex_init(&volume.open_forks_mutex, NULL);
@@ -726,18 +727,18 @@ int main(int argc, char **argv)
     memcpy(fork.name, "old", 4);
     e = record(71, 0, fake_now - 1000);
     dir_cache_upsert(&volume, 70, "g", &e, dir_cache_changes(&volume));
-    ll_fork_changed(&volume, &fork);
+    ll_fork_changed(&volume, &fork, 0, 0);
     CHECK(dir_cache_lookup(&volume, 70, "g", &e) == DIR_CACHE_DID);
     dir_cache_upsert(&volume, 70, "g", &e, dir_cache_changes(&volume));
     dir_cache_upsert(&volume, 70, "old", &e, dir_cache_changes(&volume));
     fork.cnid = 0;
-    ll_fork_changed(&volume, &fork);
+    ll_fork_changed(&volume, &fork, 0, 0);
     CHECK(dir_cache_lookup(&volume, 70, "g", &e) == DIR_CACHE_DID);
     /* A reply sent before the change for a name of the object the cache
      * does not hold yet keeps its parameters out, as the node ID says. */
     before = dir_cache_changes(&volume);
     fork.cnid = 71;
-    ll_fork_changed(&volume, &fork);
+    ll_fork_changed(&volume, &fork, 0, 0);
     dir_cache_upsert(&volume, 70, "new", &e, before);
     CHECK(dir_cache_lookup(&volume, 70, "new", &e) == DIR_CACHE_DID);
     /* A renamed directory keeps its identity and life under its new name,
@@ -1067,7 +1068,7 @@ int main(int argc, char **argv)
 
         if (fp) {
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
         }
     }
     e = record(62, 0, fake_now - 1000);
@@ -1095,7 +1096,7 @@ int main(int argc, char **argv)
                   && ml_write(&fake.volume, "i", 1, 0, 1, fp) == 1
                   && fp->size == 109);
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
         }
     }
     afp_fake_server_stop(&fake);
@@ -1396,7 +1397,7 @@ int main(int argc, char **argv)
 
             if (fp) {
                 ml_close(&fake.volume, fp);
-                free(fp);
+                fork_record_put(fp);
             }
         }
     }
@@ -1422,7 +1423,7 @@ int main(int argc, char **argv)
 
         if (fp) {
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
         }
     }
     CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "replaced", &e) == 0);
@@ -1446,7 +1447,7 @@ int main(int argc, char **argv)
 
         if (fp) {
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
         }
 
         CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "grown", &e)

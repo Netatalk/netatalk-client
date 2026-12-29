@@ -13,5 +13,7 @@
 struct afp_volume;
 
 int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume);
+/* FUSE's destroy callback, which a unit program calls with no FUSE loop */
+void afp_destroy(void *private_data);
 
 #endif

@@ -21,6 +21,7 @@
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
+#include "lib/forklist.h"
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "tap.h"
@@ -493,7 +494,7 @@ static int utest_apple_copy_open_takes_the_node_id(void)
     if (rc == 0) {
         cnid = fp->cnid;
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
     }
 
     afp_fake_server_stop(&fake);

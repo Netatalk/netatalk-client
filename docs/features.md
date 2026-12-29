@@ -23,14 +23,35 @@ SRP is supported by Time Capsule, also known as "account based authentication".
 ## B. Connect, disconnect
 
 After a dropped connection, a FUSE mount continues its session through a
-session token, and open files stay open. The server must announce reconnects
-or be Netatalk on AFP 3 or later. Any other server gives a new session, as
-does one that dropped the session or does not hand it over within two minutes.
-In a new session, a file kept open fails its reads and writes with an I/O
-error until the application opens it again.
+session token, and open files stay open. A write that returned before the
+drop, but was still on its way, fails the file's later writes, fsync(2) and
+close(2) with an I/O error. The server must announce reconnects or be Netatalk
+on AFP 3 or later. Any other server gives a new session, as does one that
+dropped the session or does not hand it over within two minutes. In a new
+session, a file kept open fails its reads and writes with an I/O error until
+the application opens it again. The bytes written to it that the server had
+not acknowledged are lost.
+
+A call made while a mount reconnects waits for the reconnect, then goes on.
+If the reconnect fails, the call fails with an I/O error. A write the mount
+can keep still returns, and a later fsync(2) or close(2) of the file tells
+whether its bytes reached the server. A call the mount can answer from its
+cache answers at once. A request fails after two minutes without a reply. A
+sync, a rename, or a copy waits as long as the server's disks take.
 
 Server disconnect and reconnect can be done with the FUSE client,
-with the afpc fs suspend and resume commands.
+with the afpc fs suspend and resume commands. A suspend, an unmount and an
+exit first send the bytes written to open files that the server does not
+have yet. afpc fs unmount still unmounts where written bytes were lost, and
+exits with status 1. afpc fs exit names each mount daemon that did not end
+cleanly.
+
+A FUSE mount that speaks AFP 3 reads ahead of a program that reads a file in
+order. It writes behind too: a write returns before the server answers it.
+The readahead, writebehind, and prefetch mount options of afpc(1) and
+mount_afpfs(1) set how far. A readahead or writebehind of 0 turns that one
+off. A SIGTERM or SIGINT, as a system shutdown sends, ends a mount's daemon
+without sending what its open files hold: unmount first.
 
 ## C. UID and GID mapping
 

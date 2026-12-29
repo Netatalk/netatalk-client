@@ -96,7 +96,7 @@ static int write_file(struct afp_fake_server *fake, size_t *written,
     *elapsed = (end.tv_sec - start.tv_sec) * 1000
                + (end.tv_nsec - start.tv_nsec) / 1000000;
     ml_close(&fake->volume, fp);
-    free(fp);
+    fork_record_put(fp);
     return ret;
 }
 
@@ -234,7 +234,7 @@ int main(int argc, char **argv)
         CHECK(ll_write(&fake.volume, "", 0, 0, 0, fp, &written) == 0);
         CHECK(written == 0);
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
         afp_fake_server_stop(&fake);
         CHECK(fake.ncommands == sizeof(order)
               && memcmp(fake.commands, order, sizeof(order)) == 0);
@@ -251,7 +251,7 @@ int main(int argc, char **argv)
         CHECK(ll_read(&fake.volume, buf, sizeof(buf), 0, fp, &eof) == 0);
         CHECK(eof == 1);
         ml_close(&fake.volume, fp);
-        free(fp);
+        fork_record_put(fp);
         afp_fake_server_stop(&fake);
         CHECK(count_commands(&fake, afpReadExt) == 1);
         CHECK(count_commands(&fake, afpByteRangeLockExt) == 0);
@@ -303,7 +303,7 @@ int main(int argc, char **argv)
                   == 0);
             ll_set_thread_deny_write(0);
             ml_close(&fake.volume, fp);
-            free(fp);
+            fork_record_put(fp);
             afp_fake_server_stop(&fake);
             CHECK(afp_fake_server_open_access(&fake) == opens[i].access);
         }
@@ -439,7 +439,7 @@ int main(int argc, char **argv)
 
             if (fp) {
                 ml_close(&fake.volume, fp);
-                free(fp);
+                fork_record_put(fp);
             }
 
             afp_fake_server_stop(&fake);
@@ -498,7 +498,7 @@ int main(int argc, char **argv)
 
         if (pthread_create(&opener, NULL, open_truncating, &opening) == 0) {
             CHECK(afp_fake_server_wait_held(&fake) == 0);
-            exchange_opened_forks(&fake.volume, &file, &other, 0);
+            exchange_opened_forks(&fake.volume, &file, &other, 0, 0, 0);
             afp_fake_server_release(&fake);
             pthread_join(opener, NULL);
         }
