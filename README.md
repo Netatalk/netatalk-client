@@ -181,8 +181,7 @@ library APIs, behavior, and supported features nevertheless exist.
 - The *afpfsd* FUSE controller daemon has been rearchitectured to have one process per FUSE mount,
   with a manager process to handle mount requests and manage the afpfsd processes
   This allows for better isolation and stability of FUSE mounts compared to a single process handling all mounts.
-- The FUSE client has been adapted for libfuse v3 and macFUSE,
-  leaving a legacy libfuse v2.9 compatibility layer for older systems
+- The FUSE client runs on libfuse v3 and macFUSE
 
 We have also introduced numerous new options and features, which will not be listed in full here.
 Refer to the documentation and command line help text.

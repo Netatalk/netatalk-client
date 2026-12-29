@@ -26,10 +26,14 @@
 
 #include "afp_fake_server.h"
 #include "lib/afp_protocol.h"
+#include "lib/dsi.h"
 #include "lib/dsi_protocol.h"
 #include "login_password.h"
 #include "ring_helpers.h"
 #include "tap.h"
+
+/* The sends that woke the loop */
+static unsigned int wakes;
 
 struct raw_in_thread {
     struct afpc_transport *transport;
@@ -52,6 +56,34 @@ static void discard_log(void *context, int loglevel, const char *message)
     (void)context;
     (void)loglevel;
     (void)message;
+}
+
+/*!
+ * @brief Count the sends that wake the loop
+ *
+ * @param[in] point   the point reached
+ * @param[in] object  unused
+ * @returns 0
+ */
+static int count_wakes(enum afpc_point point, void *object)
+{
+    (void)object;
+
+    if (point == AFPC_POINT_SEND_WAKE) {
+        __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief The sends that have woken the loop so far
+ *
+ * @returns their count
+ */
+static unsigned int wake_count(void)
+{
+    return __atomic_load_n(&wakes, __ATOMIC_RELAXED);
 }
 
 /*!
@@ -156,6 +188,7 @@ int main(int argc, char **argv)
     server = get_server_base();
     CHECK(server != NULL && server->next == NULL);
     r.transport = transport;
+    afpc_set_test_point(count_wakes);
 
     /* A raw command's slot takes its timeout, a copy's too; the no-limit
      * answer comes 2 s on, past the 1 s timeout of the next case. */
@@ -178,6 +211,8 @@ int main(int argc, char **argv)
         CHECK(r.result == 0 && r.afp_result == 0);
     }
 
+    /* Each wait above is longer than the connected loop's tickle. */
+    CHECK(wake_count() == 0);
     hold_next(&fake, afpGetSrvrParms);
     r.command = afpGetSrvrParms;
     r.timeout = 1;
@@ -189,6 +224,7 @@ int main(int argc, char **argv)
     CHECK(r.result == -ETIMEDOUT);
     /* A tenth of the second is the two clocks' allowance. */
     CHECK(r.waited_ms >= 900 && r.waited_ms < 20000);
+    CHECK(wake_count() == 1);
     CHECK(ring_ended_current(server));
     ring_await_disconnected(server);
     CHECK(__atomic_load_n(&server->fd, __ATOMIC_ACQUIRE) < 0);
@@ -202,6 +238,13 @@ int main(int argc, char **argv)
     CHECK(r.result == 0 && r.afp_result == 0);
     CHECK(__atomic_load_n(&server->connect_state, __ATOMIC_ACQUIRE)
           == SERVER_STATE_CONNECTED);
+    /* A wait of DSI_TICKLE_WAIT itself wakes the loop; the default does not. */
+    __atomic_store_n(&wakes, 0, __ATOMIC_RELAXED);
+    send_raw(&r);
+    CHECK(r.result == 0 && r.afp_result == 0 && wake_count() == 0);
+    r.timeout = DSI_TICKLE_WAIT;
+    send_raw(&r);
+    CHECK(r.result == 0 && r.afp_result == 0 && wake_count() == 1);
     /* The fake reads no further than a header while the test holds its lock. */
     pthread_mutex_lock(&fake.lock);
     CHECK(setsockopt(afpc_transport_socket(transport), SOL_SOCKET, SO_SNDBUF,

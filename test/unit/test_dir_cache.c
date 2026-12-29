@@ -30,6 +30,7 @@
 #include "lib/lowlevel.h"
 #include "lib/mapping.h"
 #include "lib/midlevel.h"
+#include "path_forms.h"
 #include "tap.h"
 
 /*!
@@ -525,7 +526,7 @@ int main(int argc, char **argv)
     afp_listing_free(&l);
     CHECK(dir_cache_lookup(&volume, 40, "h", &e)
           == (DIR_CACHE_DID | DIR_CACHE_STAT) && e.cnid == 41);
-    CHECK(ml_getattr(&volume, "/d/h", &st) == 0 && st.st_ino == 41);
+    CHECK(getattr_path(&volume, "/d/h", &st) == 0 && st.st_ino == 41);
     CHECK(dir_cache_lookup(&volume, 40, "i", &e) != 0);
     /* A listing begun later keeps what it showed when an earlier one's
      * page comes after its own, and when the earlier one ends. */
@@ -641,16 +642,18 @@ int main(int argc, char **argv)
                      dir_cache_changes(&volume));
     e = record(71, 0, fake_now - 1000);
     dir_cache_upsert(&volume, 70, "g", &e, dir_cache_changes(&volume));
-    CHECK(ml_getattr(&volume, "/s/g", &st) == 0);
+    CHECK(getattr_path(&volume, "/s/g", &st) == 0);
     CHECK(S_ISREG(st.st_mode) && st.st_size == 4096 && st.st_ino == 71);
     CHECK(ml_getattr_fresh(&volume, "/s/g", &st) == -EIO);
     /* The Finder info comes with the record the stat presents. */
     {
-        char finderinfo[32];
+        struct afp_dirent seen;
         e.finderinfo[8] = 0x40;
         dir_cache_upsert(&volume, 70, "g", &e, dir_cache_changes(&volume));
-        CHECK(ml_getattr_finderinfo(&volume, "/s/g", &st, finderinfo) == 0
-              && st.st_ino == 71 && finderinfo[8] == 0x40);
+        CHECK(ml_resolve_cached(&volume, "/s/g", &t) == 0
+              && ml_lookup_at(&volume, &t, &seen) == 0
+              && ml_dirent_to_stat(&volume, &t, &seen, &st) == 0
+              && st.st_ino == 71 && seen.finderinfo[8] == 0x40);
         e.finderinfo[8] = 0;
     }
     /* An attribute's value lives until read, 2 s at most: an earlier read
@@ -718,7 +721,7 @@ int main(int argc, char **argv)
     dir_cache_upsert(&volume, 70, "g", &e, dir_cache_changes(&volume));
     CHECK(ml_getresourcefork(&volume, "/s/g", NULL, 0, 0) == -EIO);
     dir_cache_invalidate(&volume, 70, "g", 0);
-    CHECK(ml_getattr(&volume, "/s/g", &st) == -EIO);
+    CHECK(getattr_path(&volume, "/s/g", &st) == -EIO);
     /* A write through a fork forgets its file under a name another
      * session's rename gave it, which a node ID finds. */
     memset(&fork, 0, sizeof(fork));
@@ -810,22 +813,8 @@ int main(int argc, char **argv)
         CHECK(refused);
     }
 #endif
-    /* An exchange without an answer may have swapped the files, so an
-     * open fork of either name keeps its name and no node ID. */
-    {
-        struct afp_file_info xf;
-        memset(&xf, 0, sizeof(xf));
-        xf.did = AFP_ROOT_DID;
-        xf.cnid = 54;
-        memcpy(xf.name, "xa", 3);
-        memcpy(xf.basename, "xa", 3);
-        add_opened_fork(&volume, &xf);
-        CHECK(ml_exchange(&volume, "/xa", "/xb") == -EIO);
-        CHECK(xf.cnid == 0 && strcmp(xf.name, "xa") == 0);
-        remove_opened_fork(&volume, &xf);
-    }
-    /* So does a rename's: it fails rather than move the source over the
-     * destination, and both names are forgotten. */
+    /* A rename over a file whose requests never leave fails, both names
+     * forgotten, and the source's fork keeps its name and node ID. */
     {
         struct afp_file_info rf;
         memset(&rf, 0, sizeof(rf));
@@ -841,13 +830,13 @@ int main(int argc, char **argv)
                          dir_cache_changes(&volume));
         add_opened_fork(&volume, &rf);
         CHECK(ml_rename(&volume, "/ra", "/rb") == -EIO);
-        CHECK(rf.cnid == 0 && strcmp(rf.name, "ra") == 0);
+        CHECK(rf.cnid == 55 && strcmp(rf.name, "ra") == 0);
         CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "ra", &e) == 0
               && dir_cache_lookup(&volume, AFP_ROOT_DID, "rb", &e) == 0);
         remove_opened_fork(&volume, &rf);
     }
-    /* An unanswered request may have happened, so a create's, a move's and
-     * an exchange's names are forgotten. */
+    /* An unanswered request may have happened, so a create's and a move's
+     * names are forgotten. */
     dir_cache_insert_negative(&volume, AFP_ROOT_DID, "un",
                               dir_cache_changes(&volume));
     CHECK(ml_creat(&volume, "/un", 0644, NULL) == -EIO);
@@ -855,13 +844,8 @@ int main(int argc, char **argv)
     e = record(51, 0, fake_now - 1000);
     dir_cache_upsert(&volume, AFP_ROOT_DID, "ua", &e,
                      dir_cache_changes(&volume));
-    e = record(52, 0, fake_now - 1000);
-    dir_cache_upsert(&volume, AFP_ROOT_DID, "ub", &e,
-                     dir_cache_changes(&volume));
     CHECK(ml_rename(&volume, "/ua", "/uc") == -EIO);
-    CHECK(ml_exchange(&volume, "/ub", "/ud") == -EIO);
-    CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "ua", &e) == 0
-          && dir_cache_lookup(&volume, AFP_ROOT_DID, "ub", &e) == 0);
+    CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "ua", &e) == 0);
     /* So are a delete's, and a length change through a fork forgets its
      * file's parameters. */
     e = record(53, 0, fake_now - 1000);
@@ -1005,7 +989,29 @@ int main(int argc, char **argv)
     e = record(30, 0, fake_now - 1000);
     dir_cache_upsert(&volume, AFP_ROOT_DID, "e0", &e, before);
     CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "e0", &e) == DIR_CACHE_DID);
+    /* Nor does a listing's record of the name, sent before it, hold. */
+    dir_cache_purge(&volume);
+    before = dir_cache_changes(&volume);
+    dir_cache_invalidate(&volume, AFP_ROOT_DID, "e0", 0);
+    dir_cache_insert_dir(&volume, AFP_ROOT_DID, "e6", 36,
+                         dir_cache_changes(&volume));
+    CHECK(dir_cache_listed_holds(&volume, AFP_ROOT_DID, "e0", 30, before) == 0);
     volume.cache.max_entries = DIR_CACHE_MAX_ENTRIES;
+    /* A folder by its own ID and an empty name is its record at its name:
+     * a reply by its ID refreshes that record, and its change forgets it. */
+    dir_cache_purge(&volume);
+    e = record(70, 1, fake_now - 1000);
+    dir_cache_upsert(&volume, AFP_ROOT_DID, "f", &e, dir_cache_changes(&volume));
+    CHECK(dir_cache_lookup(&volume, 70, "", &e)
+          == (DIR_CACHE_DID | DIR_CACHE_STAT) && e.cnid == 70);
+    e = record(70, 1, fake_now - 500);
+    dir_cache_upsert(&volume, 70, "", &e, dir_cache_changes(&volume));
+    CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "f", &e)
+          == (DIR_CACHE_DID | DIR_CACHE_STAT)
+          && e.mod_ns == afp_ns_from_sec(fake_now - 500));
+    dir_cache_invalidate(&volume, 70, "", 0);
+    CHECK(dir_cache_lookup(&volume, AFP_ROOT_DID, "f", &e) == DIR_CACHE_DID
+          && dir_cache_lookup(&volume, 70, "", &e) == DIR_CACHE_DID);
     /* Three threads store, forget and look up one name at once: no lookup
      * meets a half-stored record. */
     {
@@ -1032,7 +1038,7 @@ int main(int argc, char **argv)
     e = record(60, 1, fake_now - 1000);
     dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "a", &e,
                      dir_cache_changes(&fake.volume));
-    CHECK(ml_getattr(&fake.volume, "/a/b/x", &st) == -ENOENT);
+    CHECK(getattr_path(&fake.volume, "/a/b/x", &st) == -ENOENT);
     dir_cache_insert_negative(&fake.volume, AFP_ROOT_DID, "taken",
                               dir_cache_changes(&fake.volume));
     before = dir_cache_changes(&fake.volume);
@@ -1152,7 +1158,7 @@ int main(int argc, char **argv)
     fake.file_params = 1;
     fake.params_cnid = 78;
     CHECK(afp_fake_server_start(&fake) == 0);
-    CHECK(ml_getattr(&fake.volume, "/f/x", &st) == -ENOTDIR);
+    CHECK(getattr_path(&fake.volume, "/f/x", &st) == -ENOTDIR);
     afp_fake_server_stop(&fake);
     /* A fresh resolution, a refused listing's retry, reads a folder the
      * cache holds from the server. */
@@ -1224,7 +1230,7 @@ int main(int argc, char **argv)
                      dir_cache_changes(&fake.volume));
     {
         char target[64];
-        CHECK(ml_readlink(&fake.volume, "/lnk", target, sizeof(target))
+        CHECK(readlink_path(&fake.volume, "/lnk", target, sizeof(target))
               == -ENOENT);
     }
     CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "lnk", &e) == 0);
@@ -1243,25 +1249,18 @@ int main(int argc, char **argv)
     CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "d", &e)
           == DIR_CACHE_DID);
     afp_fake_server_stop(&fake);
-    /* A source the cache holds as a file but the server as a folder, moved
-     * over a file, fails with ENOTDIR and deletes nothing. */
+    /* A folder moved over a file fails with ENOTDIR, with nothing sent but
+     * the destination's read. */
     memset(&fake, 0, sizeof(fake));
-    fake.refuse = afpMoveAndRename;
-    fake.refusal = kFPObjectExists;
     fake.file_params = 1;
     fake.params_cnid = 66;
-    fake.params_dirs = 1U << 1;
     CHECK(afp_fake_server_start(&fake) == 0);
-    fake.volume.attributes |= kNoExchangeFiles;
-    e = record(65, 0, fake_now - 1000);
+    e = record(65, 1, fake_now - 1000);
     dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "srcdir", &e,
                      dir_cache_changes(&fake.volume));
     CHECK(ml_rename(&fake.volume, "/srcdir", "/now") == -ENOTDIR);
     afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 4 && fake.commands[0] == afpGetFileDirParms
-          && fake.commands[1] == afpMoveAndRename
-          && fake.commands[2] == afpGetFileDirParms
-          && fake.commands[3] == afpGetFileDirParms);
+    CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
     /* An exclusive rename sends the move alone, whose answer finds the
      * name taken where a cached absence would not. */
     memset(&fake, 0, sizeof(fake));
@@ -1270,7 +1269,85 @@ int main(int argc, char **argv)
     CHECK(afp_fake_server_start(&fake) == 0);
     dir_cache_insert_negative(&fake.volume, AFP_ROOT_DID, "taken",
                               dir_cache_changes(&fake.volume));
-    CHECK(ml_rename_excl(&fake.volume, "/src", "/taken") == -EEXIST);
+    CHECK(rename_flags_path(&fake.volume, "/src", "/taken", ML_RENAME_EXCL)
+          == -EEXIST);
+    afp_fake_server_stop(&fake);
+    CHECK(fake.ncommands == 1 && fake.commands[0] == afpMoveAndRename);
+    /* rename(2) of a folder onto an empty folder replaces it: the empty one
+     * hidden, the move, which the name's record follows, then the delete. */
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_dir = 1;
+    fake.params_cnid = 21;
+    CHECK(afp_fake_server_start(&fake) == 0);
+    e = record(20, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "fa", &e,
+                     dir_cache_changes(&fake.volume));
+    e = record(21, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "fb", &e,
+                     dir_cache_changes(&fake.volume));
+    CHECK(rename_flags_path(&fake.volume, "/fa", "/fb", ML_RENAME_REPLACE)
+          == 0);
+    CHECK(dir_cache_node_id(&fake.volume, AFP_ROOT_DID, "fb") == 20);
+    afp_fake_server_stop(&fake);
+    CHECK(fake.ncommands == 4 && fake.commands[0] == afpGetFileDirParms
+          && fake.commands[1] == afpMoveAndRename
+          && fake.commands[2] == afpMoveAndRename
+          && fake.commands[3] == afpDelete);
+    /* Onto a folder with entries it fails with ENOTEMPTY: the hidden folder's
+     * delete refused, both folders move back. */
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_dir = 1;
+    fake.params_cnid = 21;
+    fake.refuse = afpDelete;
+    fake.refusal = kFPDirNotEmpty;
+    CHECK(afp_fake_server_start(&fake) == 0);
+    e = record(20, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "fa", &e,
+                     dir_cache_changes(&fake.volume));
+    e = record(21, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "fb", &e,
+                     dir_cache_changes(&fake.volume));
+    CHECK(rename_flags_path(&fake.volume, "/fa", "/fb", ML_RENAME_REPLACE)
+          == -ENOTEMPTY);
+    afp_fake_server_stop(&fake);
+    CHECK(fake.ncommands == 6 && fake.commands[3] == afpDelete
+          && fake.commands[4] == afpMoveAndRename
+          && fake.commands[5] == afpMoveAndRename);
+    /* Onto an empty folder below the source it fails with EINVAL before any
+     * move: the walk up the folders' records meets the source. */
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_dir = 1;
+    fake.params_cnid = 32;
+    CHECK(afp_fake_server_start(&fake) == 0);
+    e = record(30, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "ga", &e,
+                     dir_cache_changes(&fake.volume));
+    e = record(31, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, 30, "gb", &e,
+                     dir_cache_changes(&fake.volume));
+    e = record(32, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, 31, "gc", &e,
+                     dir_cache_changes(&fake.volume));
+    CHECK(rename_flags_path(&fake.volume, "/ga", "/ga/gb/gc", ML_RENAME_REPLACE)
+          == -EINVAL);
+    afp_fake_server_stop(&fake);
+    CHECK(fake.ncommands == 1 && fake.commands[0] == afpGetFileDirParms);
+    /* A move into a free name in its own subtree, which afpd refuses with
+     * kFPCantMove, fails with EINVAL. */
+    memset(&fake, 0, sizeof(fake));
+    fake.refuse = afpMoveAndRename;
+    fake.refusal = kFPCantMove;
+    CHECK(afp_fake_server_start(&fake) == 0);
+    e = record(30, 1, fake_now - 1000);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "ga", &e,
+                     dir_cache_changes(&fake.volume));
+    dir_cache_insert_negative(&fake.volume, 30, "free",
+                              dir_cache_changes(&fake.volume));
+    CHECK(rename_flags_path(&fake.volume, "/ga", "/ga/free", ML_RENAME_REPLACE)
+          == -EINVAL);
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 1 && fake.commands[0] == afpMoveAndRename);
     /* A move the cache's record steered that the server refuses forgets
@@ -1342,34 +1419,6 @@ int main(int argc, char **argv)
     afp_fake_server_stop(&fake);
     CHECK(fake.ncommands == 2 && fake.commands[0] == afpGetFileDirParms
           && fake.commands[1] == afpMoveAndRename);
-    /* An exchange forgets both names, which hold each other's contents
-     * after it. */
-    memset(&fake, 0, sizeof(fake));
-    CHECK(afp_fake_server_start(&fake) == 0);
-    e = record(90, 0, fake_now - 1000);
-    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "xa", &e,
-                     dir_cache_changes(&fake.volume));
-    e = record(91, 0, fake_now - 1000);
-    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "xb", &e,
-                     dir_cache_changes(&fake.volume));
-    {
-        /* An open fork of either name takes the other's and loses its node
-         * ID, which the names keep over swapped contents. */
-        struct afp_file_info xf;
-        memset(&xf, 0, sizeof(xf));
-        xf.did = AFP_ROOT_DID;
-        xf.cnid = 90;
-        memcpy(xf.name, "xa", 3);
-        memcpy(xf.basename, "xa", 3);
-        add_opened_fork(&fake.volume, &xf);
-        CHECK(ml_exchange(&fake.volume, "/xa", "/xb") == 0);
-        CHECK(strcmp(xf.name, "xb") == 0 && xf.cnid == 0);
-        remove_opened_fork(&fake.volume, &xf);
-    }
-    CHECK(dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "xa", &e) == 0
-          && dir_cache_lookup(&fake.volume, AFP_ROOT_DID, "xb", &e) == 0);
-    afp_fake_server_stop(&fake);
-    CHECK(fake.ncommands == 1 && fake.commands[0] == afpExchangeFiles);
     /* An open that reports another length than the record's forgets the
      * record's parameters, and one that reports another object the name;
      * one that reports the same keeps them. The record says which found it

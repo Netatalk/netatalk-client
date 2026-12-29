@@ -14,7 +14,7 @@
  *
  * The directory cache, outside libafpclient's layers.
  * Lane: shared.
- * Northbound: the mid and low levels, and the session layer.
+ * Northbound: the mid and low levels, the session layer, the open-fork list.
  * Southbound: the low level, the open-fork list's lock and the rings.
  */
 
@@ -658,6 +658,40 @@ static void drop_children(struct dir_cache *c, unsigned int did,
 }
 
 /*!
+ * @brief A folder's record at its name, for its own ID and an empty name
+ *
+ * A folder has one record, its name's, which requests by its own ID share;
+ * the root has no name's record.
+ *
+ * @param[in] c     the cache, under its lock
+ * @param[in] did   the address's directory ID
+ * @param[in] name  the address's name
+ * @param[in] now   the cache's clock
+ * @returns the latest such record whose identity holds, or NULL
+ */
+static struct dir_cache_entry *named_folder(const struct dir_cache *c,
+                                            unsigned int did,
+                                            const char *name, time_t now)
+{
+    struct dir_cache_entry *best = NULL;
+
+    if (name[0] != '\0' || did == AFP_ROOT_DID || c->by_cnid == NULL) {
+        return NULL;
+    }
+
+    for (struct dir_cache_entry *p = c->by_cnid[did & (c->buckets - 1)]; p;
+            p = p->next_cnid) {
+        if (!p->negative && p->e.cnid == did && p->e.isdir
+                && p->name[0] != '\0' && now < p->did_expires
+                && (!best || p->stored > best->stored)) {
+            best = p;
+        }
+    }
+
+    return best;
+}
+
+/*!
  * @brief Look a name up in its directory at a time of the cache's clock
  *
  * @param[in]     volume      volume of the directory
@@ -680,7 +714,8 @@ static unsigned int lookup_at(struct afp_volume *volume,
     struct dir_cache_entry *entry;
     unsigned int found = 0;
     pthread_rwlock_rdlock(&c->lock);
-    entry = find_name(c, parent_did, name, len, hash);
+    entry = named_folder(c, parent_did, name, now);
+    entry = entry ? entry : find_name(c, parent_did, name, len, hash);
 
     if (entry && now < entry->did_expires) {
         /* Testing first keeps a hot entry's cache line shared by readers. */
@@ -746,6 +781,79 @@ unsigned int dir_cache_node_id(struct afp_volume *volume,
     struct afp_dirent e;
     return (dir_cache_lookup(volume, parent_did, name, &e) & DIR_CACHE_DID)
            ? e.cnid : 0;
+}
+
+/*!
+ * @brief Rank a record for dir_cache_find_node(): identity, then parameters
+ *
+ * @param[in] found  the record's dir_cache_find_node() answer
+ * @returns 4, 3, 2 or 1
+ */
+static int node_rank(unsigned int found)
+{
+    return ((found & DIR_CACHE_DID) ? 3 : 1)
+           + ((found & DIR_CACHE_STAT) ? 1 : 0);
+}
+
+/*!
+ * @brief Find an object's record by its node ID
+ *
+ * Of several records (hard links), one whose identity holds wins, then one
+ * whose parameters hold, then the latest stored, as choose_stamp() prefers.
+ *
+ * @param[in]  volume      the volume
+ * @param[in]  cnid        the node ID
+ * @param[out] parent_did  receives the record's directory
+ * @param[out] name        receives its name, as dir_cache_resolve() gives it
+ * @param[in]  size        bytes of name
+ * @param[out] e           receives its parameters
+ * @returns DIR_CACHE_DID or, for a lapsed identity, DIR_CACHE_LAPSED, either
+ *          with DIR_CACHE_STAT where its parameters hold; 0 for no record
+ */
+unsigned int dir_cache_find_node(struct afp_volume *volume, unsigned int cnid,
+                                 unsigned int *parent_did, char *name,
+                                 size_t size, struct afp_dirent *e)
+{
+    struct dir_cache *c = &volume->cache;
+    struct dir_cache_entry *best = NULL;
+    unsigned int found = 0;
+    time_t now = c->clock();
+    pthread_rwlock_rdlock(&c->lock);
+
+    for (struct dir_cache_entry *p = c->by_cnid
+                                     ? c->by_cnid[cnid & (c->buckets - 1)]
+                                     : NULL;
+            p; p = p->next_cnid) {
+        unsigned int kind;
+
+        if (p->negative || p->e.cnid != cnid) {
+            continue;
+        }
+
+        kind = (now >= p->did_expires ? DIR_CACHE_LAPSED : DIR_CACHE_DID)
+               | (now < p->stat_expires ? DIR_CACHE_STAT : 0U);
+
+        if (!best || node_rank(kind) > node_rank(found)
+                || (node_rank(kind) == node_rank(found)
+                    && p->stored > best->stored)) {
+            best = p;
+            found = kind;
+        }
+    }
+
+    if (best) {
+        if ((found & DIR_CACHE_DID)
+                && !__atomic_load_n(&best->referenced, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&best->referenced, 1, __ATOMIC_RELAXED);
+        }
+
+        *parent_did = best->parent_did;
+        snprintf(name, size, "%s", best->name);
+        *e = best->e;
+    }
+
+    pthread_rwlock_unlock(&c->lock);
+    return found;
 }
 
 /*!
@@ -883,7 +991,23 @@ static void upsert_locked(struct dir_cache *c, unsigned int parent_did,
                           const char *name, const struct afp_dirent *e,
                           uint64_t sent, time_t now, time_t wall, int removed)
 {
-    struct dir_cache_entry *entry;
+    struct dir_cache_entry *entry = e->isdir
+                                    ? named_folder(c, parent_did, name, now)
+                                    : NULL;
+
+    /* As at its name, its parent's removals count. The reply proves the
+     * folder, not that its name holds it: the identity keeps its expiry. */
+    if (entry) {
+        time_t expires = entry->did_expires;
+
+        if (!removed_since(c, entry->parent_did, e->cnid, sent)) {
+            store(c, entry, e, sent, now, wall,
+                  params_hold(c, entry, e, sent));
+            entry->did_expires = expires;
+        }
+
+        return;
+    }
 
     if (removed) {
         entry = find(c, parent_did, name);
@@ -920,6 +1044,54 @@ void dir_cache_upsert(struct afp_volume *volume, unsigned int parent_did,
     close_differing(volume, e, closed);
     upsert_locked(c, parent_did, name, e, sent, now, wall,
                   removed_since(c, parent_did, e->cnid, sent));
+    pthread_rwlock_unlock(&c->lock);
+    rings_queue_closed(volume->server, closed);
+}
+
+/*!
+ * @brief Store FPGetForkParms' parameters in an open file's records by node ID
+ *
+ * The identity stays as it was, as the reply names no address; the file's
+ * windows of another stamp close whether or not a record takes the reply.
+ *
+ * @param[in,out] volume  the volume
+ * @param[in]     e       the reply's record, its node ID set
+ * @param[in]     sent    dir_cache_changes() before the request was sent
+ */
+void dir_cache_fork_parameters(struct afp_volume *volume,
+                               const struct afp_dirent *e, uint64_t sent)
+{
+    /* What a record keeps of its own: its folder, its resource fork's length */
+    const uint32_t own_bits = kFPParentDirIDBit | kFPRsrcForkLenBit
+                              | kFPExtRsrcForkLenBit;
+    struct dir_cache *c = &volume->cache;
+    time_t now = c->clock();
+    time_t wall = c->wall();
+    uint64_t closed[AFP_WINDOW_SET_WORDS] = { 0 };
+    pthread_rwlock_wrlock(&c->lock);
+    close_differing(volume, e, closed);
+
+    for (struct dir_cache_entry *p = c->by_cnid
+                                     ? c->by_cnid[e->cnid & (c->buckets - 1)]
+                                     : NULL;
+            p; p = p->next_cnid) {
+        struct afp_dirent kept;
+
+        if (p->negative || p->e.isdir || p->e.cnid != e->cnid
+                || sent < p->stored || !params_hold(c, p, e, sent)) {
+            continue;
+        }
+
+        kept = p->e;
+        p->e = *e;
+        p->e.parent_did = kept.parent_did;
+        p->e.resourcesize = kept.resourcesize;
+        p->e.valid = (e->valid & ~own_bits)
+                     | (kept.valid & own_bits);
+        p->stored = sent;
+        p->stat_expires = now + stat_ttl(e, wall);
+    }
+
     pthread_rwlock_unlock(&c->lock);
     rings_queue_closed(volume->server, closed);
 }
@@ -1258,6 +1430,35 @@ int dir_cache_listed_empty(struct afp_volume *volume,
 }
 
 /*!
+ * @brief Whether a listing's record still holds: no change since its request
+ *
+ * The folder's own removals do not count: the listing's end moves them. A
+ * slot another node shares costs the record its parameters alone.
+ *
+ * @param[in] volume  the volume
+ * @param[in] did     the listed folder's ID
+ * @param[in] name    the entry's name, as the listing holds it
+ * @param[in] cnid    the object's node ID
+ * @param[in] sent    the listing's dir_cache_changes()
+ * @returns 1 when it holds, else 0
+ */
+int dir_cache_listed_holds(struct afp_volume *volume, unsigned int did,
+                           const char *name, unsigned int cnid, uint64_t sent)
+{
+    struct dir_cache *c = &volume->cache;
+    const struct dir_cache_entry *entry;
+    int holds;
+    pthread_rwlock_rdlock(&c->lock);
+    entry = find(c, did, name);
+    holds = c->last_removal <= sent
+            && c->cnid_removals[cnid % DIR_CACHE_CNID_SLOTS] <= sent
+            && c->cnid_changes[cnid % DIR_CACHE_CNID_SLOTS] <= sent
+            && (entry ? entry->invalidated : c->dropped_change) <= sent;
+    pthread_rwlock_unlock(&c->lock);
+    return holds;
+}
+
+/*!
  * @brief Drop every entry of an object, under the write lock
  *
  * Each spelling of a name on a case-folding server is an entry of its own.
@@ -1435,6 +1636,63 @@ void dir_cache_rename(struct afp_volume *volume, unsigned int from_did,
 }
 
 /*!
+ * @brief Carry a swap of two names into their entries
+ *
+ * Each entry takes the other's directory and name, as dir_cache_rename()
+ * moves one; the objects' other names and both directories' parameters go.
+ *
+ * @param[in,out] volume  volume of the directories
+ * @param[in]     dids    the two names' directories
+ * @param[in]     names   the two names, as dir_cache_resolve() gives them
+ * @param[in]     ids     the node IDs the cache held at them before the
+ *                        request
+ * @param[in]     sent    dir_cache_changes() before the request was sent
+ */
+void dir_cache_swap(struct afp_volume *volume, const unsigned int dids[2],
+                    const char *const names[2], const unsigned int ids[2],
+                    uint64_t sent)
+{
+    struct dir_cache *c = &volume->cache;
+    time_t now = c->clock();
+    struct afp_dirent e[2];
+    time_t expires[2] = { 0, 0 };
+    struct dir_cache_entry *entry;
+    memset(e, 0, sizeof(e));
+    pthread_rwlock_wrlock(&c->lock);
+
+    for (int i = 0; i < 2; i++) {
+        entry = find(c, dids[i], names[i]);
+
+        if (entry && ids[i] && !entry->negative && entry->e.cnid == ids[i]
+                && now < entry->did_expires
+                && !removed_since(c, dids[i], ids[i], sent)
+                && !removed_since(c, dids[1 - i], 0, sent)) {
+            e[i] = entry->e;
+            expires[i] = entry->did_expires;
+        }
+    }
+
+    for (int i = 0; i < 2; i++) {
+        remove_name(c, dids[i], names[i]);
+
+        if (ids[i]) {
+            drop_object(c, ids[i]);
+        }
+    }
+
+    for (int i = 0; i < 2; i++) {
+        if (expires[i] && (entry = find_or_make(c, dids[1 - i],
+                                                names[1 - i])) != NULL) {
+            e[i].parent_did = dids[1 - i];
+            store(c, entry, &e[i], sent, now, 0, 0);
+            entry->did_expires = expires[i];
+        }
+    }
+
+    pthread_rwlock_unlock(&c->lock);
+}
+
+/*!
  * @brief Forget an object's parameters: a request changed them
  *
  * The node ID finds the object under a name another session gave it.
@@ -1458,6 +1716,11 @@ void dir_cache_invalidate(struct afp_volume *volume, unsigned int parent_did,
         if (cnid == 0 && !entry->negative) {
             cnid = entry->e.cnid;
         }
+    }
+
+    /* A folder's own ID is its node ID, whose records hold it at its name. */
+    if (cnid == 0 && name[0] == '\0') {
+        cnid = parent_did;
     }
 
     if (cnid) {
@@ -1566,7 +1829,7 @@ static int choose_stamp(const struct dir_cache *c, unsigned int cnid,
 /*!
  * @brief Open a window for a fork's read where the policy's rule allows it
  *
- * No store, exchange or open for writing passes the opening by.
+ * No store, swap or open for writing passes the opening by.
  *
  * @param[in]  volume      volume of the fork
  * @param[in]  fp          the fork, whose read-ahead lock the caller holds
@@ -1620,14 +1883,19 @@ void dir_cache_forget_xattr(struct afp_volume *volume,
 {
     struct dir_cache *c = &volume->cache;
     const struct dir_cache_entry *entry;
+    unsigned int cnid;
     pthread_rwlock_wrlock(&c->lock);
     entry = stamp_name(c, parent_did, name);
+    /* A folder by its own ID and an empty name is its node ID. */
+    cnid = entry && !entry->negative ? entry->e.cnid
+           : name[0] == '\0' ? parent_did : 0;
 
-    if (entry && !entry->negative) {
-        unsigned int cnid = entry->e.cnid;
+    if (cnid != 0) {
         c->cnid_changes[cnid % DIR_CACHE_CNID_SLOTS] = count_change(c);
 
-        for (struct dir_cache_entry *p = c->by_cnid[cnid & (c->buckets - 1)];
+        for (struct dir_cache_entry *p = c->by_cnid
+                                         ? c->by_cnid[cnid & (c->buckets - 1)]
+                                         : NULL;
                 p; p = p->next_cnid) {
             if (p->e.cnid == cnid) {
                 p->invalidated = count_change(c);
@@ -1661,7 +1929,9 @@ int dir_cache_get_xattr(struct afp_volume *volume, unsigned int parent_did,
     struct dir_cache_entry *entry;
     int ret = -1;
     pthread_rwlock_wrlock(&c->lock);
-    entry = find(c, parent_did, name);
+    /* A folder by its own ID keeps its value on its name's record. */
+    entry = named_folder(c, parent_did, name, c->clock());
+    entry = entry ? entry : find(c, parent_did, name);
 
     if (entry && !entry->negative && entry->xattr_name
             && strcmp(entry->xattr_name, xattr) == 0
@@ -1704,7 +1974,8 @@ void dir_cache_set_xattr(struct afp_volume *volume, unsigned int parent_did,
     char *copy_name;
     char *copy_value;
     pthread_rwlock_wrlock(&c->lock);
-    entry = find(c, parent_did, name);
+    entry = named_folder(c, parent_did, name, c->clock());
+    entry = entry ? entry : find(c, parent_did, name);
 
     if (entry && !entry->negative
             && !removed_since(c, parent_did, entry->e.cnid, sent)
@@ -1795,9 +2066,36 @@ void dir_cache_destroy(struct afp_volume *volume)
 }
 
 /*!
- * @brief Read an object's record from the server and store it
+ * @brief Store a read of a name's record: the record, or the name's absence
  *
  * A reply without a node ID holds no identity and is not stored.
+ *
+ * @param[in,out] volume      volume of the directory
+ * @param[in]     parent_did  the directory's ID
+ * @param[in]     name        the name, as dir_cache_resolve() gives it
+ * @param[in]     e           the record, where ret is 0
+ * @param[in]     sent        dir_cache_changes() before the read was sent
+ * @param[in]     ret         the read's answer: 0, -ENOENT for no object at
+ *                            the name, or another negative errno
+ * @returns ret
+ */
+int dir_cache_fetched(struct afp_volume *volume, unsigned int parent_did,
+                      const char *name, const struct afp_dirent *e,
+                      uint64_t sent, int ret)
+{
+    __atomic_add_fetch(&volume->cache.stats.fetches, 1, __ATOMIC_RELAXED);
+
+    if (ret == 0 && (e->valid & kFPNodeIDBit)) {
+        dir_cache_upsert(volume, parent_did, name, e, sent);
+    } else if (ret == -ENOENT) {
+        dir_cache_insert_negative(volume, parent_did, name, sent);
+    }
+
+    return ret;
+}
+
+/*!
+ * @brief Read an object's record from the server and store it
  *
  * @param[in,out] volume      volume of the directory
  * @param[in]     parent_did  the directory's ID
@@ -1811,23 +2109,12 @@ int dir_cache_fetch(struct afp_volume *volume, unsigned int parent_did,
     uint64_t sent = dir_cache_changes(volume);
     int result;
     int asked = ll_fetch_entries(volume, &parent_did, &name, 1, e, &result);
-    int ret = asked < 0 ? asked : result;
-    __atomic_add_fetch(&volume->cache.stats.fetches, 1, __ATOMIC_RELAXED);
-
-    if (ret == 0 && (e->valid & kFPNodeIDBit)) {
-        dir_cache_upsert(volume, parent_did, name, e, sent);
-    } else if (ret == -ENOENT) {
-        dir_cache_insert_negative(volume, parent_did, name, sent);
-    }
-
-    return ret;
+    return dir_cache_fetched(volume, parent_did, name, e, sent,
+                             asked < 0 ? asked : result);
 }
 
 /*!
  * @brief Read a path's next component in the spelling the cache keeps
- *
- * A name outside ASCII goes to the wire form and back, so the spellings
- * the wire takes as one become a listing's; beyond U+FFFF they stay apart.
  *
  * @param[in]     volume     volume of the path
  * @param[in,out] p          the rest of the path, moved past the component
@@ -1856,15 +2143,10 @@ static int next_component(const struct afp_volume *volume, const char **p,
     *p = s + len;
 
     if (!utf8_is_ascii(component, len)) {
-        ret = ll_wire_name(volume, component, wire);
+        ret = ll_listed_name(volume, component, wire);
 
         if (ret) {
             return ret;
-        }
-
-        if (convert_name_to_unix(volume->path_encoding, wire, strlen(wire),
-                                 component, AFPC_MAX_NAME_BYTES) < 0) {
-            return -EINVAL;
         }
     }
 

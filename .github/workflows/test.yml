@@ -154,7 +154,7 @@ jobs:
           sudo apt-get install --assume-yes --no-install-recommends \
             gcc \
             libgcrypt-dev \
-            libfuse-dev \
+            libfuse3-dev \
             libreadline-dev \
             meson \
             ninja-build \

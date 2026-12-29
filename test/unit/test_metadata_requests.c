@@ -36,6 +36,7 @@
 #include "lib/midlevel.h"
 #include "lib/resource.h"
 #include "lib/uam_registry.h"
+#include "path_forms.h"
 #include "ring_helpers.h"
 #include "tap.h"
 
@@ -268,10 +269,10 @@ static int utest_refused_lookup_stops_each_operation(void)
         ret = 4;
     } else if (ml_rmdir(&fake.volume, "/dir/sub") != -EACCES) {
         ret = 5;
-    } else if (ml_readlink(&fake.volume, "/dir/link", target,
-                           sizeof(target)) != -EACCES) {
+    } else if (readlink_path(&fake.volume, "/dir/link", target,
+                             sizeof(target)) != -EACCES) {
         ret = 6;
-    } else if (ml_symlink(&fake.volume, "target", "/dir/link") != -EACCES) {
+    } else if (symlink_path(&fake.volume, "target", "/dir/link") != -EACCES) {
         ret = 7;
     } else if (ml_unlink(&fake.volume, "/file") != -EACCES) {
         ret = 8;
@@ -1660,8 +1661,8 @@ static void count_directory(struct afp_fake_server *fake, uint16_t counted)
  * @param[in,out] fake  the fake server
  * @param[in]     did   the ID of the directory's parent
  * @param[in]     name  the directory's name there
- * @returns 1 when the first FPGetFileDirParms the server received names that
- *          directory and asks for its offspring count alone, 0 otherwise
+ * @returns 1 when the server's first FPGetFileDirParms names that directory
+ *          and asks for its offspring count and no file parameter, else 0
  */
 static int count_asked_of(struct afp_fake_server *fake, uint32_t did,
                           const char *name)
@@ -1674,9 +1675,10 @@ static int count_asked_of(struct afp_fake_server *fake, uint32_t did,
     for (unsigned int i = 0; i < n; i++) {
         if (fake->commands[i] == afpGetFileDirParms) {
             const unsigned char *request = fake->requests[i];
+            unsigned int dirbitmap = (unsigned int) request[10] << 8
+                                     | request[11];
             return request[8] == 0 && request[9] == 0
-                   && request[10] == (kFPOffspringCountBit >> 8)
-                   && request[11] == (kFPOffspringCountBit & 0xff)
+                   && (dirbitmap & kFPOffspringCountBit)
                    && lookup_of(fake, i, did, name);
         }
     }
@@ -2378,10 +2380,11 @@ static int utest_owner_change_without_common_mapping_sends_nothing(void)
 
     shown = fake.server->passwd.pw_uid;
 
-    if (ml_chown(&fake.volume, "/dir/file", shown, (gid_t) -1) != 0) {
+    if (ml_setattr(&fake.volume, "/dir/file", ML_SET_UID, 0, shown,
+                   (gid_t) -1, 0) != 0) {
         ret = 2;
-    } else if (ml_chown(&fake.volume, "/dir/file", shown + 1, (gid_t) -1)
-               != -EPERM) {
+    } else if (ml_setattr(&fake.volume, "/dir/file", ML_SET_UID, 0,
+                          shown + 1, (gid_t) -1, 0) != -EPERM) {
         ret = 3;
     }
 
@@ -2791,10 +2794,10 @@ static int utest_afp2_root_is_the_volume_in_directory_1(void)
     fake.volume.mapping = AFP_MAPPING_COMMON;
     fake.volume.path_encoding = kFPLongName;
     snprintf(fake.volume.volume_name, sizeof(fake.volume.volume_name), "vol");
-    rc = ml_getattr(&fake.volume, "/", &st);
+    rc = getattr_path(&fake.volume, "/", &st);
 
     if (rc == 0) {
-        rc = ml_getattr(&fake.volume, "/file", &st);
+        rc = getattr_path(&fake.volume, "/file", &st);
     }
 
     afp_fake_server_stop(&fake);
@@ -3110,7 +3113,8 @@ static int utest_set_id_file_keeps_its_owner(void)
         return 1;
     }
 
-    rc = ml_chown(&fake.volume, "/file", 1001, (gid_t) -1);
+    rc = ml_setattr(&fake.volume, "/file", ML_SET_UID, 0, 1001, (gid_t) -1,
+                    0);
     afp_fake_server_stop(&fake);
 
     if (rc != -EPERM) {
@@ -3362,7 +3366,8 @@ static int utest_owner_change_carries_the_group_as_unset(int applied)
     }
 
     identify_as(&fake, "Netatalk4.2.3");
-    rc = ml_chown(&fake.volume, "/file", 1001, (gid_t) -1);
+    rc = ml_setattr(&fake.volume, "/file", ML_SET_UID, 0, 1001, (gid_t) -1,
+                    0);
     afp_fake_server_stop(&fake);
 
     if (rc != (applied ? 0 : -EPERM)) {
@@ -3716,7 +3721,7 @@ static int utest_directory_owner_change(const char *machine_type)
     }
 
     identify_as(&fake, machine_type);
-    rc = ml_chown(&fake.volume, "/dir", 1001, (gid_t) -1);
+    rc = ml_setattr(&fake.volume, "/dir", ML_SET_UID, 0, 1001, (gid_t) -1, 0);
     afp_fake_server_stop(&fake);
 
     for (unsigned int i = 0; i < fake.ncommands; i++) {
@@ -3758,7 +3763,8 @@ static int utest_directory_owner_and_group_change_in_one_request(void)
     }
 
     identify_as(&fake, "Netatalk4.2.3");
-    rc = ml_chown(&fake.volume, "/dir", 1001, 1002);
+    rc = ml_setattr(&fake.volume, "/dir", ML_SET_UID | ML_SET_GID, 0, 1001,
+                    1002, 0);
     afp_fake_server_stop(&fake);
 
     if (rc != 0) {
@@ -3940,13 +3946,13 @@ static int received_in_order(const struct afp_fake_server *fake,
  * @param[in,out] fake   the fake server, started
  * @param[in]     path   UTF-8 path of the file
  * @param[in]     flags  the open's flags
- * @returns ml_create_open()'s result, or ml_close()'s after one that opened
+ * @returns create_open_path()'s result, or ml_close()'s after one that opened
  */
 static int create_closed(struct afp_fake_server *fake, const char *path,
                          int flags)
 {
     struct afp_file_info *fp = NULL;
-    int rc = ml_create_open(&fake->volume, path, flags, 0640, &fp);
+    int rc = create_open_path(&fake->volume, path, flags, 0640, &fp);
 
     if (rc == 0) {
         rc = ml_close(&fake->volume, fp);
@@ -3974,8 +3980,8 @@ static void *create_apart(void *arg)
 {
     struct create_call *c = arg;
     struct afp_file_info *fp = NULL;
-    c->result = ml_create_open(c->volume, "/file", O_RDWR | O_CREAT, 0640,
-                               &fp);
+    c->result = create_open_path(c->volume, "/file", O_RDWR | O_CREAT, 0640,
+                                 &fp);
 
     if (c->result == 0) {
         c->result = ml_close(c->volume, fp);
@@ -3986,7 +3992,8 @@ static void *create_apart(void *arg)
 }
 
 /*!
- * @brief An open goes behind its create in one lock hold, a read behind a mode
+ * @brief A create's open goes behind it on Netatalk, its record listed and the
+ *        open lock free while both are out, and a mode's read behind the mode
  *
  * @param[in] held  the command held, afpCreateFile or afpSetFileDirParms
  * @returns 0, or the number of the step that failed
@@ -3996,7 +4003,8 @@ static int utest_create_sends_its_open_behind_it(uint8_t held)
     struct afp_fake_server fake;
     struct create_call c = { .result = -1 };
     int moded = held == afpSetFileDirParms;
-    int locked;
+    int listed = 0;
+    int locked = -1;
     int ret = 0;
     memset(&fake, 0, sizeof(fake));
     fake.hold = held;
@@ -4017,14 +4025,30 @@ static int utest_create_sends_its_open_behind_it(uint8_t held)
         ret = 3;
     } else {
         ring_await_out(fake.server, 2);
-        locked = moded ? EBUSY
-                 : pthread_rwlock_trywrlock(&fake.volume.open_lock);
+
+        /* The creator lets the read hold go just after its second send,
+         * which the ring shows first. */
+        for (int tries = 0; !moded && tries < 5000 && locked != 0; tries++) {
+            locked = pthread_rwlock_trywrlock(&fake.volume.open_lock);
+
+            if (locked != 0) {
+                struct timespec ms = { 0, 1000000 };
+                nanosleep(&ms, NULL);
+            }
+        }
 
         if (locked == 0) {
+            const struct afp_file_info *p;
+            pthread_mutex_lock(&fake.volume.open_forks_mutex);
+            p = fake.volume.open_forks;
+            listed = p && !p->largelist_next && p->forkid == 0
+                     && p->did == AFP_ROOT_DID
+                     && strcmp(p->basename, "file") == 0;
+            pthread_mutex_unlock(&fake.volume.open_forks_mutex);
             pthread_rwlock_unlock(&fake.volume.open_lock);
         }
 
-        ret = locked == EBUSY ? 0 : 4;
+        ret = moded || (locked == 0 && listed) ? 0 : 4;
     }
 
     afp_fake_server_release(&fake);
@@ -4282,28 +4306,6 @@ static int utest_create_without_a_mode_to_set(int found)
 }
 
 /*!
- * @brief A FUSE create of a resource fork's pseudo-file sends its open alone
- *
- * @returns 0, or the number of the step that failed
- */
-static int utest_resource_fork_create_sends_no_create(void)
-{
-    struct afp_fake_server fake;
-    memset(&fake, 0, sizeof(fake));
-    fake.volume.extra_flags = VOLUME_EXTRA_FLAGS_SHOW_APPLEDOUBLE;
-
-    if (netatalk_start(&fake) != 0) {
-        return 1;
-    }
-
-    if (create_closed(&fake, "/.AppleDouble/file", O_RDWR | O_CREAT) != 0) {
-        return 2;
-    }
-
-    return received_in_order(&fake, 2, afpOpenFork, afpCloseFork) ? 0 : 3;
-}
-
-/*!
  * @brief afpsld's O_CREAT open of a resource fork goes behind the file's create
  *
  * @returns 0, or the number of the step that failed
@@ -4392,7 +4394,7 @@ static int utest_created_mode_is_read_into_the_record(uint32_t mode,
         return 1;
     }
 
-    if (ml_create_open(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
+    if (create_open_path(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
             != 0) {
         afp_fake_server_stop(&fake);
         return 2;
@@ -4400,7 +4402,7 @@ static int utest_created_mode_is_read_into_the_record(uint32_t mode,
 
     reads = afp_fake_server_count(&fake, afpGetFileDirParms);
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+    if (getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 3;
     } else if (afp_fake_server_count(&fake, afpGetFileDirParms) != reads) {
         ret = 4;
@@ -4447,7 +4449,7 @@ static int utest_unread_created_mode_leaves_no_record(int no_id)
         return 1;
     }
 
-    if (ml_create_open(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
+    if (create_open_path(&fake.volume, "/file", O_RDWR | O_CREAT, 0640, &fp)
             != 0) {
         afp_fake_server_stop(&fake);
         return 2;
@@ -4455,7 +4457,7 @@ static int utest_unread_created_mode_leaves_no_record(int no_id)
 
     reads = afp_fake_server_count(&fake, afpGetFileDirParms);
 
-    if (ml_getattr(&fake.volume, "/file", &st) != 0) {
+    if (getattr_path(&fake.volume, "/file", &st) != 0) {
         ret = 3;
     } else if (afp_fake_server_count(&fake, afpGetFileDirParms)
                != reads + 1) {
@@ -4520,19 +4522,19 @@ static int utest_created_mode_forgets_the_folders_record(void)
         return 1;
     }
 
-    if (ml_getattr(&fake.volume, "/d", &st) != 0 || !S_ISDIR(st.st_mode)
+    if (getattr_path(&fake.volume, "/d", &st) != 0 || !S_ISDIR(st.st_mode)
             || ml_creat(&fake.volume, "/d/file", 0640, &made) != 0 || !made
-            || ml_getattr(&fake.volume, "/d", &st) != 0) {
+            || getattr_path(&fake.volume, "/d", &st) != 0) {
         ret = 2;
     } else if ((reads = afp_fake_server_count(&fake, afpGetFileDirParms)) == 0
-               || ml_getattr(&fake.volume, "/d", &st) != 0
+               || getattr_path(&fake.volume, "/d", &st) != 0
                || afp_fake_server_count(&fake, afpGetFileDirParms) != reads) {
         /* The folder's record answers a stat until the mode's set. */
         ret = 3;
     } else {
         ml_set_created_mode(&fake.volume, "/d/file", 0640, 0);
 
-        if (ml_getattr(&fake.volume, "/d", &st) != 0) {
+        if (getattr_path(&fake.volume, "/d", &st) != 0) {
             ret = 4;
         } else if (afp_fake_server_count(&fake, afpGetFileDirParms)
                    != reads + 1) {
@@ -4580,7 +4582,7 @@ static int utest_found_file_on_netatalk(int refused)
 }
 
 /*!
- * @brief A create on a read-only volume, a pseudo-file's too, sends nothing
+ * @brief A create on a read-only volume fails with EROFS and sends nothing
  *
  * @returns 0, or the number of the step that failed
  */
@@ -4597,12 +4599,9 @@ static int utest_read_only_create_open_fails_with_erofs(void)
         return 1;
     }
 
-    if (ml_create_open(&fake.volume, "/file", O_RDONLY | O_CREAT, 0640, &fp)
+    if (create_open_path(&fake.volume, "/file", O_RDONLY | O_CREAT, 0640, &fp)
             != -EROFS) {
         ret = 2;
-    } else if (ml_create_open(&fake.volume, "/.AppleDouble/file",
-                              O_RDONLY | O_CREAT, 0640, &fp) != -EROFS) {
-        ret = 3;
     }
 
     afp_fake_server_stop(&fake);
@@ -4612,6 +4611,432 @@ static int utest_read_only_create_open_fails_with_erofs(void)
     }
 
     return fake.ncommands == 0 ? 0 : 4;
+}
+
+/*!
+ * @brief Start a fake server whose file 55 answers as a name in folder 30
+ *
+ * @param[in,out] fake  the fake server, zeroed but for the case's own knobs
+ * @param[in]     name  the name the file's answers carry
+ * @returns 0, or -1 when the server cannot start
+ */
+static int node_start(struct afp_fake_server *fake, const char *name)
+{
+    fake->file_params = 1;
+    fake->params_cnid = 55;
+    fake->params_parent = 30;
+    fake->params_name = name;
+
+    if (afp_fake_server_start(fake) != 0) {
+        return -1;
+    }
+
+    /* As afpd's volumes: a request names an object in UTF-8. */
+    fake->volume.attributes |= kSupportsUTF8Names;
+    fake->volume.mapping = AFP_MAPPING_COMMON;
+    walk_now = 1000;
+    fake->volume.cache.clock = walk_clock;
+    fake->volume.cache.wall = walk_clock;
+    return 0;
+}
+
+/*!
+ * @brief A record of an object for the cache, its parameters holding a minute
+ *
+ * @param[in] cnid   its node ID
+ * @param[in] isdir  1 for a folder
+ * @returns the record
+ */
+static struct afp_dirent node_record(unsigned int cnid, int isdir)
+{
+    struct afp_dirent e;
+    memset(&e, 0, sizeof(e));
+    e.cnid = cnid;
+    e.isdir = (uint8_t) isdir;
+    e.mod_ns = afp_ns_from_sec(walk_now - 1000);
+    e.valid = kFPNodeIDBit | kFPModDateBit;
+    return e;
+}
+
+/*!
+ * @brief Refuse a fake server's nth request of a command, from 0
+ *
+ * @param[in,out] fake     the fake server, not started
+ * @param[in]     i        the refusal's entry
+ * @param[in]     command  the AFP command
+ * @param[in]     nth      its request refused
+ * @param[in]     code     the refusal's AFP result
+ */
+static void refuse_nth(struct afp_fake_server *fake, unsigned int i,
+                       uint8_t command, uint8_t nth, int32_t code)
+{
+    fake->refusals[i].command = command;
+    fake->refusals[i].nth = nth;
+    fake->refusals[i].code = code;
+}
+
+/*!
+ * @brief A getattr by inode without a record sends one FPGetFileDirParms of
+ *        its number and stores its record at the reply's parent and name
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_node_without_a_record_is_found_by_its_number(void)
+{
+    struct afp_fake_server fake;
+    struct stat st;
+    uint32_t did;
+    unsigned int stored;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+
+    if (node_start(&fake, "lone") != 0) {
+        return 1;
+    }
+
+    rc = ml_getattr_node(&fake.volume, 55, 0, NULL, &st);
+    stored = dir_cache_node_id(&fake.volume, 30, "lone");
+    afp_fake_server_stop(&fake);
+    memcpy(&did, fake.requests[0] + 4, sizeof(did));
+
+    if (rc != 0 || st.st_ino != 55) {
+        return 2;
+    }
+
+    if (!received_in_order(&fake, 1, afpGetFileDirParms) || ntohl(did) != 55) {
+        return 3;
+    }
+
+    return stored == 55 ? 0 : 4;
+}
+
+/*!
+ * @brief A getattr by inode whose cached name another object holds takes the
+ *        fallback once and answers from it, or ESTALE where it finds nothing
+ *
+ * @param[in] gone  1 for a fallback that finds no object, on a volume
+ *                  without file IDs
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_node_at_another_object_takes_the_fallback(int gone)
+{
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    struct stat st;
+    unsigned int stored;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    /* The cached name's answer carries another node ID. */
+    fake.params_moved = 1;
+
+    if (gone) {
+        refuse_nth(&fake, 0, afpGetFileDirParms, 1, kFPObjectNotFound);
+    }
+
+    if (node_start(&fake, "new") != 0) {
+        return 1;
+    }
+
+    e = node_record(55, 0);
+    dir_cache_upsert(&fake.volume, 30, "old", &e,
+                     dir_cache_changes(&fake.volume));
+    /* Its parameters lapse; its identity holds. */
+    walk_now += DIR_CACHE_STAT_TTL_MAX + 1;
+    rc = ml_getattr_node(&fake.volume, 55, 0, NULL, &st);
+    stored = dir_cache_node_id(&fake.volume, 30, "new");
+    afp_fake_server_stop(&fake);
+
+    if (!received_in_order(&fake, 2, afpGetFileDirParms, afpGetFileDirParms)) {
+        return 2;
+    }
+
+    if (gone) {
+        return rc == -ESTALE ? 0 : 3;
+    }
+
+    return rc == 0 && st.st_ino == 55 && stored == 55 ? 0 : 4;
+}
+
+/*!
+ * @brief A number refused as a directory ID or answered no object is resolved
+ *        by FPResolveID; a file gone answers ESTALE
+ *
+ * @param[in] refusal  the FPGetFileDirParms answer: kFPObjectTypeErr, as
+ *                     Netatalk 3.1 answers, or kFPObjectNotFound
+ * @param[in] gone     1 for FPResolveID's kFPIDNotFound
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_number_resolved_by_file_id(int32_t refusal, int gone)
+{
+    struct afp_fake_server fake;
+    struct stat st;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    refuse_nth(&fake, 0, afpGetFileDirParms, 0, refusal);
+
+    if (gone) {
+        refuse_nth(&fake, 1, afpResolveID, 0, kFPIDNotFound);
+    }
+
+    if (node_start(&fake, "f") != 0) {
+        return 1;
+    }
+
+    fake.volume.attributes |= kSupportsFileIDs;
+    rc = ml_getattr_node(&fake.volume, 55, 0, NULL, &st);
+    afp_fake_server_stop(&fake);
+
+    if (!received_in_order(&fake, 2, afpGetFileDirParms, afpResolveID)) {
+        return 2;
+    }
+
+    if (gone) {
+        return rc == -ESTALE ? 0 : 3;
+    }
+
+    return rc == 0 && st.st_ino == 55 ? 0 : 4;
+}
+
+/*!
+ * @brief An open file's getattr sends FPGetForkParms without a record, nothing
+ *        at a live one; its kFPObjectNotFound takes the fallback by the number
+ *
+ * @param[in] gone  1 for FPGetForkParms answered kFPObjectNotFound
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_open_file_getattr_goes_by_its_fork(int gone)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent e;
+    struct stat st;
+    struct stat cached;
+    unsigned int before;
+    unsigned int after = 0;
+    uint32_t did = 0;
+    int cached_rc = 0;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+
+    if (gone) {
+        refuse_nth(&fake, 0, afpGetForkParms, 0, kFPObjectNotFound);
+    }
+
+    if (node_start(&fake, "f") != 0) {
+        return 1;
+    }
+
+    if (ml_open(&fake.volume, "/f", O_RDONLY, &fp) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    dir_cache_remove(&fake.volume, AFP_ROOT_DID, "f");
+    before = fake.ncommands;
+    rc = ml_getattr_node(&fake.volume, 55, 0, NULL, &st);
+
+    if (!gone) {
+        e = node_record(55, 0);
+        dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "f", &e,
+                         dir_cache_changes(&fake.volume));
+        after = fake.ncommands;
+        cached_rc = ml_getattr_node(&fake.volume, 55, 0, NULL, &cached);
+    }
+
+    ml_close(&fake.volume, fp);
+    fork_record_put(fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0 || st.st_ino != 55 || fake.commands[before] != afpGetForkParms) {
+        return 3;
+    }
+
+    if (gone) {
+        memcpy(&did, fake.requests[before + 1] + 4, sizeof(did));
+        return fake.commands[before + 1] == afpGetFileDirParms
+               && ntohl(did) == 55 ? 0 : 4;
+    }
+
+    return after == before + 1 && cached_rc == 0 && cached.st_ino == 55
+           && fake.commands[after] == afpCloseFork ? 0 : 5;
+}
+
+/*!
+ * @brief A getattr by a fork of an ended session goes as for no fork, by the
+ *        number, on the worker and through the front end's ask
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_getattr_of_an_ended_sessions_fork_goes_as_no_fork(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct ml_ask a;
+    struct stat st;
+    struct stat asked_st;
+    unsigned int session;
+    unsigned int before;
+    int asked;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    memset(&a, 0, sizeof(a));
+    memset(&asked_st, 0, sizeof(asked_st));
+
+    if (node_start(&fake, "f") != 0) {
+        return 1;
+    }
+
+    if (ml_open(&fake.volume, "/f", O_RDONLY, &fp) != 0) {
+        afp_fake_server_stop(&fake);
+        return 2;
+    }
+
+    dir_cache_remove(&fake.volume, AFP_ROOT_DID, "f");
+    session = __atomic_load_n(&fp->session, __ATOMIC_RELAXED);
+    __atomic_store_n(&fp->session,
+                     afp_server_session_generation(fake.server) + 1,
+                     __ATOMIC_RELAXED);
+    before = fake.ncommands;
+    rc = ml_getattr_node(&fake.volume, 55, 0, fp, &st);
+    /* The front end's ask, its fork's request refused the same way, goes on
+     * the worker. */
+    dir_cache_remove(&fake.volume, AFP_ROOT_DID, "f");
+    asked = ml_getattr_ask(&fake.volume, 55, 0, fp, &a, NULL, NULL);
+    asked = asked < 0 ? asked : ml_getattr_answer(&a, &asked_st);
+    /* The close goes in the fork's own session. */
+    __atomic_store_n(&fp->session, session, __ATOMIC_RELAXED);
+    ml_close(&fake.volume, fp);
+    fork_record_put(fp);
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0 || st.st_ino != 55) {
+        return 3;
+    }
+
+    if (fake.ncommands <= before
+            || fake.commands[before] != afpGetFileDirParms) {
+        return 4;
+    }
+
+    return asked == 0 && asked_st.st_ino == 55 ? 0 : 5;
+}
+
+/*!
+ * @brief An open by inode whose live record's address holds a folder takes
+ *        the fallback once and opens the file where it went
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_node_open_at_a_folder_takes_the_fallback(void)
+{
+    struct afp_fake_server fake;
+    struct afp_file_info *fp = NULL;
+    struct afp_dirent e;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    refuse_nth(&fake, 0, afpOpenFork, 0, kFPObjectTypeErr);
+
+    if (node_start(&fake, "went") != 0) {
+        return 1;
+    }
+
+    e = node_record(55, 0);
+    dir_cache_upsert(&fake.volume, 30, "x", &e,
+                     dir_cache_changes(&fake.volume));
+    rc = ml_open_node(&fake.volume, 55, 0, O_RDONLY, &fp);
+
+    if (rc == 0) {
+        ml_close(&fake.volume, fp);
+        fork_record_put(fp);
+    }
+
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 4, afpOpenFork, afpGetFileDirParms,
+                             afpOpenFork, afpCloseFork) ? 0 : 3;
+}
+
+/*!
+ * @brief A truncation or a readlink by inode, whose open compares the reply's
+ *        node ID, opens at a lapsed record's address with no fallback first
+ *
+ * @param[in] link  1 for the readlink, 0 for the truncation
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_compared_node_request_takes_a_lapsed_address(int link)
+{
+    struct afp_fake_server fake;
+    struct afp_dirent e;
+    char target[64];
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+
+    if (node_start(&fake, "f") != 0) {
+        return 1;
+    }
+
+    e = node_record(55, 0);
+    dir_cache_upsert(&fake.volume, 30, "f", &e,
+                     dir_cache_changes(&fake.volume));
+    walk_now += DIR_CACHE_DID_TTL + 1;
+    rc = link ? ml_readlink_node(&fake.volume, 55, target, sizeof(target))
+         : ml_truncate_node(&fake.volume, 55, 0, 0);
+    afp_fake_server_stop(&fake);
+
+    if (rc != 0) {
+        return 2;
+    }
+
+    return fake.ncommands > 0 && fake.commands[0] == afpOpenFork ? 0 : 3;
+}
+
+/*!
+ * @brief A replace's walk asks the server for a folder the cache holds no
+ *        record of, and meets the source above it
+ *
+ * @returns 0, or the number of the step that failed
+ */
+static int utest_replace_walk_asks_a_folder_without_a_record(void)
+{
+    struct afp_fake_server fake;
+    struct ml_target from = { AFP_ROOT_DID, "src", "src" };
+    struct ml_target to = { 41, "dst", "dst" };
+    struct ml_tail tail;
+    struct afp_dirent e;
+    uint32_t did;
+    int rc;
+    memset(&fake, 0, sizeof(fake));
+    fake.file_params = 1;
+    fake.params_dir = 1;
+    fake.params_cnid = 42;
+    fake.params_parent = 40;
+
+    if (afp_fake_server_start(&fake) != 0) {
+        return 1;
+    }
+
+    walk_now = 1000;
+    fake.volume.cache.clock = walk_clock;
+    fake.volume.cache.wall = walk_clock;
+    e = node_record(40, 1);
+    dir_cache_upsert(&fake.volume, AFP_ROOT_DID, "src", &e,
+                     dir_cache_changes(&fake.volume));
+    rc = ml_rename_flags_at(&fake.volume, &from, &to, ML_RENAME_REPLACE,
+                            &tail);
+    ml_tail_run(&tail);
+    afp_fake_server_stop(&fake);
+    memcpy(&did, fake.requests[2] + 4, sizeof(did));
+
+    if (rc != -EINVAL) {
+        return 2;
+    }
+
+    return received_in_order(&fake, 3, afpGetFileDirParms, afpGetFileDirParms,
+                             afpGetFileDirParms) && ntohl(did) == 41 ? 0 : 3;
 }
 
 /*!
@@ -4948,8 +5373,8 @@ int main(int argc, char **argv)
              "an attribute's value past the server's quantum fails with "
              "E2BIG, unsent");
     TEST_int(utest_create_sends_its_open_behind_it(afpCreateFile), 0,
-             "a create's open goes behind it on Netatalk, inside the open "
-             "lock's read hold");
+             "a create's open goes behind it on Netatalk, its record listed "
+             "before both and the open lock free while they are out");
     TEST_int(utest_create_sends_its_open_behind_it(afpSetFileDirParms), 0,
              "a created file's mode goes with a read behind it on Netatalk");
     TEST_int(utest_create_makes_its_file_without_o_creat(), 0,
@@ -4989,8 +5414,6 @@ int main(int argc, char **argv)
              "a create that finds a file opens it and sets no mode");
     TEST_int(utest_create_without_a_mode_to_set(0), 0,
              "afpsld's open with O_CREAT sets no mode");
-    TEST_int(utest_resource_fork_create_sends_no_create(), 0,
-             "a resource fork's create sends no create");
     TEST_int(utest_afpsld_resource_fork_create_sends_its_open_behind(), 0,
              "afpsld's open of a resource fork with O_CREAT sends its open "
              "behind the file's create");
@@ -5025,5 +5448,32 @@ int main(int argc, char **argv)
     TEST_int(utest_read_only_create_open_fails_with_erofs(), 0,
              "a create on a read-only volume fails with EROFS and sends "
              "nothing");
+    TEST_int(utest_node_without_a_record_is_found_by_its_number(), 0,
+             "a getattr by inode without a record goes by the number");
+    TEST_int(utest_node_at_another_object_takes_the_fallback(0), 0,
+             "a getattr by inode meeting another object takes the fallback");
+    TEST_int(utest_node_at_another_object_takes_the_fallback(1), 0,
+             "a getattr by inode whose fallback finds nothing is ESTALE");
+    TEST_int(utest_number_resolved_by_file_id(kFPObjectTypeErr, 0), 0,
+             "a number refused as a directory ID is resolved by FPResolveID");
+    TEST_int(utest_number_resolved_by_file_id(kFPObjectNotFound, 0), 0,
+             "a number answered no object is resolved by FPResolveID");
+    TEST_int(utest_number_resolved_by_file_id(kFPObjectTypeErr, 1), 0,
+             "a file FPResolveID does not know is ESTALE");
+    TEST_int(utest_open_file_getattr_goes_by_its_fork(0), 0,
+             "an open file's getattr goes by its fork or its live record");
+    TEST_int(utest_open_file_getattr_goes_by_its_fork(1), 0,
+             "an open file's fork without an object takes the fallback");
+    TEST_int(utest_getattr_of_an_ended_sessions_fork_goes_as_no_fork(), 0,
+             "a getattr by a fork of an ended session goes as for no fork, "
+             "on the worker and by the ask");
+    TEST_int(utest_node_open_at_a_folder_takes_the_fallback(), 0,
+             "an open by inode meeting a folder takes the fallback once");
+    TEST_int(utest_compared_node_request_takes_a_lapsed_address(0), 0,
+             "a truncation by inode goes to a lapsed record's address");
+    TEST_int(utest_compared_node_request_takes_a_lapsed_address(1), 0,
+             "a readlink by inode goes to a lapsed record's address");
+    TEST_int(utest_replace_walk_asks_a_folder_without_a_record(), 0,
+             "a replace's walk asks for a folder the cache does not hold");
     return test_tap_finish();
 }

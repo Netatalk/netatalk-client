@@ -360,6 +360,31 @@ static int create_fails_open(int rc, int flags)
 }
 
 /*!
+ * @brief Close the fork where an open by node ID found another object
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the fork, the reply in it
+ * @param[in]     want    the node ID asked for, or 0 for an open by name
+ * @param[in]     rc      the open's answer, or the request's failure
+ * @returns rc, or kFPObjectNotFound for another object
+ */
+static int open_of_another(struct afp_volume *volume, struct afp_file_info *fp,
+                           unsigned int want, int rc)
+{
+    unsigned int found = __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
+
+    if (rc != kFPNoErr || want == 0 || found == want) {
+        return rc;
+    }
+
+    log_for_client(NULL, AFPFSD, LOG_DEBUG,
+                   "open of node %u: folder %u's %s holds node %u", want,
+                   fp->did, fp->name, found);
+    close_fork(volume, fp, 0);
+    return kFPObjectNotFound;
+}
+
+/*!
  * @brief Take an open's answer: mark a fork the cache contradicts, and list it
  *
  * The caller holds open_lock for reading.
@@ -367,12 +392,16 @@ static int create_fails_open(int rc, int flags)
  * @param[in,out] volume  volume of the fork
  * @param[in,out] fp      the fork
  * @param[in]     bitmap  the parameters the open asked for
+ * @param[in]     want    the node ID an open by node ID asked for, or 0
  * @param[in]     rc      the open's answer, or the request's failure
- * @returns rc, or kFPMiscErr for a fork of a session that has ended
+ * @returns rc, kFPMiscErr for a fork of a session that has ended, or
+ *          kFPObjectNotFound for another object at the address
  */
 static int opened_answer(struct afp_volume *volume, struct afp_file_info *fp,
-                         unsigned short bitmap, int rc)
+                         unsigned short bitmap, unsigned int want, int rc)
 {
+    rc = open_of_another(volume, fp, want, rc);
+
     if (rc == kFPNoErr) {
         if ((bitmap & kFPExtDataForkLenBit)
                 && dir_cache_check_open(volume, fp->did, fp->name, fp->cnid,
@@ -463,6 +492,17 @@ int ll_answer_errno(int rc)
 }
 
 /*!
+ * @brief Map the answer of a name's record's read to a negative errno
+ *
+ * @param[in] rc  the answer, or the request's failure
+ * @returns ll_answer_errno()'s errno negated, with -ENOENT for kFPDirNotFound
+ */
+int ll_entry_errno(int rc)
+{
+    return rc == kFPDirNotFound ? -ENOENT : -ll_answer_errno(rc);
+}
+
+/*!
  * @brief Map the answer of an FPWrite or FPWriteExt to an errno
  *
  * @param[in] rc  the answer, or the request's failure
@@ -518,7 +558,91 @@ unsigned char ll_write_access(const struct afp_volume * volume)
 }
 
 /*!
+ * @brief Take the answer of an open whose record was listed before its send
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the fork, listed
+ * @param[in]     bitmap  the parameters the open asked for
+ * @param[in]     want    the node ID an open by node ID asked for, or 0
+ * @param[in]     rc      the open's answer, or the request's failure
+ * @returns fork_answered()'s result, or kFPObjectNotFound for another object
+ */
+static int open_answered(struct afp_volume *volume, struct afp_file_info *fp,
+                         unsigned short bitmap, unsigned int want, int rc)
+{
+    struct ml_target t;
+    rc = fork_answered(volume, fp, open_of_another(volume, fp, want, rc));
+
+    if (rc != kFPNoErr) {
+        fork_closed(volume, fp);
+        return rc;
+    }
+
+    if (bitmap & kFPExtDataForkLenBit) {
+        unsigned int cnid = fork_names(volume, fp, &t);
+
+        if (dir_cache_check_open(volume, t.did, t.name, cnid,
+                                 __atomic_load_n(&fp->size,
+                                                 __ATOMIC_RELAXED))) {
+            fp->stale = 1;
+        }
+    }
+
+    return rc;
+}
+
+/*!
+ * @brief Open the fork a record names, and list the record
+ *
+ * A change's test under the write hold of open_lock sees the open: the read
+ * hold lasts until the record is listed.
+ *
+ * @param[in,out] volume  volume of the fork
+ * @param[in,out] fp      the record, its directory, names, fork type and
+ *                        writable flag set, and the node ID to open, or 0
+ * @param[in]     aflags  the open's access mode
+ * @param[in]     bitmap  the parameters the open asks for
+ * @returns the open's answer, kFPMiscErr for a fork of an ended session, or
+ *          kFPObjectNotFound for another object; listed only on kFPNoErr
+ */
+int ll_open_fork(struct afp_volume *volume, struct afp_file_info *fp,
+                 unsigned char aflags, unsigned short bitmap)
+{
+    unsigned char forktype = fp->resource ? 1 : 0;
+    /* The reply puts the node ID it found in the record. */
+    unsigned int want = __atomic_load_n(&fp->cnid, __ATOMIC_RELAXED);
+    struct afp_call call;
+    int rc;
+    afpc_point(AFPC_POINT_OPEN_LOCK, volume);
+    pthread_rwlock_rdlock(&volume->open_lock);
+
+    if (want == 0 || !afp_server_runs_requests_in_order(volume->server)) {
+        rc = opened_answer(volume, fp, bitmap, want,
+                           afp_openfork(volume, forktype, fp->did, aflags,
+                                        bitmap, fp->basename, fp));
+        pthread_rwlock_unlock(&volume->open_lock);
+        return rc;
+    }
+
+    list_opening_fork(volume, fp);
+    afpc_point(AFPC_POINT_OPEN_LISTED, volume);
+    afpc_dsi_fork(volume->server,
+                  __atomic_load_n(&fp->session, __ATOMIC_RELAXED), 0);
+    rc = afp_openfork_ask(volume, forktype, fp->did, aflags, bitmap,
+                          fp->basename, &call, fp);
+    pthread_rwlock_unlock(&volume->open_lock);
+
+    if (rc == 0) {
+        rc = afp_call_wait(&call);
+    }
+
+    return open_answered(volume, fp, bitmap, want, rc);
+}
+
+/*!
  * @brief Send a create's open behind the create and take both answers
+ *
+ * A change's test under the write hold of open_lock sees the open in flight.
  *
  * @param[in,out] volume   volume of the file
  * @param[in,out] fp       the fork to open, its directory, name and fork type
@@ -534,27 +658,38 @@ static int create_open(struct afp_volume *volume, struct afp_file_info *fp,
                        int flags, unsigned char aflags, unsigned short bitmap,
                        int *created)
 {
+    struct afp_call calls[2];
+    struct ml_target at;
     int results[2];
+    unsigned int sent;
     int rc;
+    /* The create's own names: a change can rename the listed record. */
+    at.did = fp->did;
+    snprintf(at.name, sizeof(at.name), "%s", fp->name);
     afpc_point(AFPC_POINT_OPEN_LOCK, volume);
     pthread_rwlock_rdlock(&volume->open_lock);
-    afp_createfile_open(volume, fp->did, fp->basename, fp->resource ? 1 : 0,
-                        aflags, bitmap, fp, results);
-    rc = created_answer(volume, fp->did, fp->name, results[0]);
+    list_opening_fork(volume, fp);
+    afpc_point(AFPC_POINT_OPEN_LISTED, volume);
+    afpc_dsi_fork(volume->server,
+                  __atomic_load_n(&fp->session, __ATOMIC_RELAXED), 0);
+    sent = afp_createfile_open_ask(volume, fp->did, fp->basename,
+                                   fp->resource ? 1 : 0, aflags, bitmap, fp,
+                                   calls, results);
+    pthread_rwlock_unlock(&volume->open_lock);
+    afp_calls_wait(calls, sent, results);
+    rc = created_answer(volume, at.did, at.name, results[0]);
     *created = rc == 0;
 
     if (!create_fails_open(rc, flags)) {
-        rc = opened_answer(volume, fp, bitmap, results[1]);
-        pthread_rwlock_unlock(&volume->open_lock);
-        return ll_openfork_errno(rc);
+        return ll_openfork_errno(open_answered(volume, fp, bitmap, 0,
+                                               results[1]));
     }
-
-    pthread_rwlock_unlock(&volume->open_lock);
 
     if (results[1] == kFPNoErr) {
         close_fork(volume, fp, 0);
     }
 
+    fork_closed(volume, fp);
     return -rc;
 }
 
@@ -632,6 +767,12 @@ int ll_open(struct afp_volume * volume,
             ret = EISDIR;
         }
 
+        /* An open by node ID finds another file at its address as the
+         * reply's check would, before anything truncates it. */
+        if (!ret && fp->cnid != 0 && entry.cnid != fp->cnid) {
+            ret = ENOENT;
+        }
+
         if (ret) {
             goto error;
         }
@@ -652,17 +793,14 @@ int ll_open(struct afp_volume * volume,
     fp->fork_access = aflags;
     __atomic_store_n(&fp->dirty, 0, __ATOMIC_RELAXED);
 
-    /* The open reports the node ID a server copy checks and the rings key by,
-     * and the length the stale check compares, with its date for a stamp. */
+    /* The open reports the length the stale check compares, its date for a
+     * stamp, and the node ID for the reply's check, server copies and rings. */
     if (!resource && afp_server_reports_fork_length(volume->server)) {
         bitmap = kFPExtDataForkLenBit
                  | (volume->readahead > 0 ? kFPModDateBit : 0);
     }
 
-    if (!resource && (afp_server_copies_files(volume->server)
-                      || volume->readahead > 0 || volume->writebehind > 0)) {
-        bitmap |= kFPNodeIDBit;
-    }
+    bitmap |= kFPNodeIDBit;
 
     /* The kernel sends a file's release after its close(2) returns, so an
      * open for writing on a mount that denies a second writer can meet the
@@ -682,13 +820,7 @@ int ll_open(struct afp_volume * volume,
                 nanosleep(&retry, NULL);
             }
 
-            afpc_point(AFPC_POINT_OPEN_LOCK, volume);
-            pthread_rwlock_rdlock(&volume->open_lock);
-            dsi_ret = opened_answer(volume, fp, bitmap,
-                                    afp_openfork(volume, resource ? 1 : 0,
-                                                 fp->did, aflags, bitmap,
-                                                 fp->basename, fp));
-            pthread_rwlock_unlock(&volume->open_lock);
+            dsi_ret = ll_open_fork(volume, fp, aflags, bitmap);
 
             if (dsi_ret != kFPDenyConflict) {
                 break;
@@ -718,7 +850,7 @@ int ll_open(struct afp_volume * volume,
             /* The caller frees the record: the fork closes and the record
              * leaves the list first. */
             close_fork(volume, fp, 0);
-            remove_opened_fork(volume, fp);
+            fork_closed(volume, fp);
             goto error;
         }
 
@@ -994,6 +1126,32 @@ int ll_wire_name(const struct afp_volume *volume, const char *name,
 }
 
 /*!
+ * @brief Give a name the spelling a listing gives it, and its wire form
+ *
+ * Spellings that share a wire form become one; beyond U+FFFF they stay apart.
+ *
+ * @param[in]     volume    volume of the name
+ * @param[in,out] name      the name, AFPC_MAX_NAME_BYTES long, which receives
+ *                          the spelling
+ * @param[out]    afp_name  receives the wire form, AFPC_MAX_NAME_BYTES long
+ * @returns 0, or a negative errno: ll_wire_name()'s, or -EINVAL for a wire
+ *          form the volume's encoding does not give back
+ */
+int ll_listed_name(const struct afp_volume *volume, char *name,
+                   char *afp_name)
+{
+    int ret = ll_wire_name(volume, name, afp_name);
+
+    if (ret == 0 && convert_name_to_unix(volume->path_encoding, afp_name,
+                                         strlen(afp_name), name,
+                                         AFPC_MAX_NAME_BYTES) < 0) {
+        ret = -EINVAL;
+    }
+
+    return ret;
+}
+
+/*!
  * @brief Read several names' records, each in its own directory, together
  *
  * AFP 2 addresses the volume's root as a file of the volume's name in
@@ -1047,8 +1205,7 @@ int ll_fetch_entries(struct afp_volume *volume, const unsigned int *dids,
                             entries, results);
 
     for (unsigned int i = 0; i < n; i++) {
-        results[i] = results[i] == kFPDirNotFound
-                     ? -ENOENT : -ll_answer_errno(results[i]);
+        results[i] = ll_entry_errno(results[i]);
     }
 
     return (int) n;
@@ -1230,8 +1387,9 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
                 && (dirid != AFP_ROOT_DID || afp_name[0] != '\0');
     uint32_t *named = NULL;
     uint32_t nnamed = 0;
-    unsigned int filebitmap, dirbitmap;
+    unsigned int filebitmap, dirbitmap, folderbitmap;
     ll_entry_bitmaps(volume, &filebitmap, &dirbitmap);
+    folderbitmap = dirbitmap;
 
     if (volume->attributes & kSupportsUTF8Names) {
         dirbitmap |= kFPUTF8NameBit;
@@ -1261,8 +1419,17 @@ int ll_readdir(struct afp_volume * volume, unsigned int dirid,
                                   (unsigned short) startindex,
                                   afp_name, l);
         } else if (ahead && held < 0) {
+            struct afp_dirent folder;
             rc = afp_enumerateext2_counted(volume, dirid, filebitmap,
-                                           dirbitmap, afp_name, l, &entries);
+                                           dirbitmap, folderbitmap, afp_name,
+                                           l, &folder, &entries);
+
+            /* A folder by its own ID keeps its read: the kernel's getattr
+             * after its open finds it. */
+            if (afp_name[0] == '\0' && (folder.valid & kFPNodeIDBit)
+                    && folder.isdir) {
+                dir_cache_upsert(volume, dirid, "", &folder, sent);
+            }
         } else {
             /* The count asks for more entries than any reply holds, within
              * the signed range Apple servers read, so the reply budget sizes

@@ -154,6 +154,13 @@ and
 .It Fl O Ar flags , Fl -options Ar flags
 Pass a comma-separated set of FUSE mount options to the mount operation.
 Consult the FUSE documentation for supported flags.
+A libfuse option the mount does not use, such as
+.Cm kernel_cache ,
+.Cm umask ,
+.Cm use_ino ,
+or
+.Cm max_threads ,
+stops the mount with an error that names it.
 A set longer than 255 bytes stops the command with an error.
 Three of them set how long the kernel answers from its cache before it
 asks the client again:
