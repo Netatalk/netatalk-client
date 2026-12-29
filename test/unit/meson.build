@@ -48,7 +48,11 @@ reconnect_dependencies = [root_dependencies, pthread_dep]
 
 # The program calls FUSE's destroy callback.
 if with_fuse
-    reconnect_sources += files('../../fuse/fuse_error.c', '../../fuse/fuse_fs.c')
+    reconnect_sources += files(
+        '../../fuse/fuse_error.c',
+        '../../fuse/fuse_fs.c',
+        '../../fuse/fuse_kept.c',
+    )
     reconnect_dependencies += fuse_dep
 endif
 
@@ -202,6 +206,23 @@ daemon_socket_test = executable(
 test(
     'daemon socket lifecycle',
     daemon_socket_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+daemon_client_test = executable(
+    'test_daemon_client',
+    sources: ['test_daemon_client.c', '../../daemon/daemon_client.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'afpsld answers',
+    daemon_client_test,
     args: ['--tap'],
     protocol: 'tap',
     verbose: true,
@@ -518,6 +539,23 @@ test(
     verbose: true,
 )
 
+fuse_kept_test = executable(
+    'test_fuse_kept',
+    sources: ['test_fuse_kept.c', '../../fuse/fuse_kept.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    dependencies: [root_dependencies, pthread_dep],
+    c_args: cflags,
+)
+
+test(
+    'pages kept across opens',
+    fuse_kept_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
 fuse_ipc_test = executable(
     'test_fuse_ipc',
     sources: ['test_fuse_ipc.c', '../../fuse/fuse_ipc.c'],
@@ -562,6 +600,7 @@ if with_fuse
         sources: files(
             '../../fuse/fuse_error.c',
             '../../fuse/fuse_fs.c',
+            '../../fuse/fuse_kept.c',
             'afp_fake_server.c',
             'test_fuse_read.c',
         ),
@@ -584,6 +623,7 @@ if with_fuse
         sources: files(
             '../../fuse/fuse_error.c',
             '../../fuse/fuse_fs.c',
+            '../../fuse/fuse_kept.c',
             'afp_fake_server.c',
             'test_fuse_session.c',
         ),
@@ -861,9 +901,12 @@ test(
     verbose: true,
 )
 
+# Its own behind.c takes the trap flags. The library's calls reach it on ELF;
+# macOS binds them to the library's own.
 write_behind_test = executable(
     'test_write_behind',
     sources: files(
+        '../../lib/behind.c',
         'afp_fake_server.c',
         'ring_helpers.c',
         'test_write_behind.c',
@@ -871,7 +914,7 @@ write_behind_test = executable(
     include_directories: incdir,
     link_with: libafpclient,
     dependencies: [root_dependencies, pthread_dep],
-    c_args: cflags,
+    c_args: traps ? cflags + trap_args : cflags,
 )
 
 test(
