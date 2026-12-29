@@ -102,9 +102,6 @@
 #endif
 #endif
 
-/* The most bytes any FUSE kernel request carries */
-#define AFP_FUSE_MAX_REQUEST (1024U * 1024U)
-
 /*!
  * @brief A mount's front end, the FUSE session's user data
  */
@@ -116,6 +113,7 @@ struct afp_fuse_mount {
     double negative_timeout;
     /*! FreeBSD's read cap, for -o max_read= and conn->max_read; else 0 */
     unsigned int max_read;
+    unsigned int iosize;    /*!< the user's iosize= on macOS, or 0 */
     /*! the counted requests, which the mount's end waits for */
     alignas(AFP_LINE) pthread_mutex_t count_lock;
     pthread_cond_t count_zero;
@@ -125,7 +123,8 @@ struct afp_fuse_mount {
 /* max_threads=, which fuse_parse_cmdline() takes at version 35 and drops */
 #define AFP_KEY_REFUSED 1
 
-/* The timeouts, which fuse_session_new() does not take, and max_threads= */
+/* The timeouts, which fuse_session_new() does not take, max_threads=, and
+ * iosize=, passed on once */
 static const struct fuse_opt mount_opts[] = {
     { "entry_timeout=%lf", offsetof(struct afp_fuse_mount, entry_timeout), 0 },
     { "attr_timeout=%lf", offsetof(struct afp_fuse_mount, attr_timeout), 0 },
@@ -133,6 +132,9 @@ static const struct fuse_opt mount_opts[] = {
         "negative_timeout=%lf",
         offsetof(struct afp_fuse_mount, negative_timeout), 0
     },
+#ifdef __APPLE__
+    { "iosize=%u", offsetof(struct afp_fuse_mount, iosize), 0 },
+#endif
     FUSE_OPT_KEY("max_threads=", AFP_KEY_REFUSED),
     FUSE_OPT_END
 };
@@ -158,20 +160,6 @@ static int mount_option(void *data, const char *arg, int key,
     }
 
     return 1;
-}
-
-/*!
- * @brief A mount's kernel request cap: the server's quantum, at most 1 MiB
- *
- * @param[in] volume  the mount's volume
- * @returns the cap in bytes
- */
-static unsigned int request_cap(const struct afp_volume *volume)
-{
-    unsigned int quantum = __atomic_load_n(&volume->server->quantum,
-                                           __ATOMIC_RELAXED);
-    return quantum && quantum < AFP_FUSE_MAX_REQUEST ? quantum
-           : AFP_FUSE_MAX_REQUEST;
 }
 
 /*!
@@ -1459,25 +1447,25 @@ static void read_key_make(void)
 }
 
 /*!
- * @brief Read a request's bytes into the calling worker's buffer
+ * @brief Read a request's bytes into the caller's answer
  *
- * The reads go on to the size, the fork's end or a read that makes no
- * progress, as the kernel takes a short count for the file's end.
+ * The worker's buffer grows in whole pages to the request and stays: macOS's
+ * reply copies into it, and a reply cut short at it would read as the end.
  *
- * @param[in]  volume  volume of the fork
- * @param[in]  fp      the open fork, or a pseudo-file
- * @param[in]  size    the bytes asked
- * @param[in]  offset  where they start
- * @param[out] bytes   receives the buffer, which holds the bytes read
- * @returns the bytes read, or a negative errno: -ENOMEM where the buffer
- *          cannot grow
+ * @param[in] volume  volume of the fork
+ * @param[in] fp      the open fork, or a pseudo-file
+ * @param[in] size    the bytes asked
+ * @param[in] offset  where they start
+ * @param[in] answer  the caller's answer, called exactly once, with -ENOMEM
+ *                    where the buffer cannot grow
+ * @param[in] arg     its argument
+ * @returns the answer's result
  */
-ssize_t afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
-                      size_t size, off_t offset, char **bytes)
+int afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
+                  size_t size, off_t offset, ml_read_answer_fn answer,
+                  void *arg)
 {
     struct read_buffer *b;
-    size_t got = 0;
-    int eof = 0;
     (void) pthread_once(&read_once, read_key_make);
     b = pthread_getspecific(read_key);
 
@@ -1485,14 +1473,14 @@ ssize_t afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
         void *p;
 
         if (posix_memalign(&p, AFP_LINE, sizeof(*b)) != 0) {
-            return -ENOMEM;
+            return answer(arg, NULL, 0, 0, -ENOMEM);
         }
 
         b = memset(p, 0, sizeof(*b));
 
         if (pthread_setspecific(read_key, b) != 0) {
             free(b);
-            return -ENOMEM;
+            return answer(arg, NULL, 0, 0, -ENOMEM);
         }
     }
 
@@ -1503,7 +1491,7 @@ ssize_t afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
         if (afpc_point(AFPC_POINT_READ_GROW, b)
                 || posix_memalign(&grown, AFP_FUSE_PAGE,
                                   pages * AFP_FUSE_PAGE) != 0) {
-            return -ENOMEM;
+            return answer(arg, NULL, 0, 0, -ENOMEM);
         }
 
         free(b->bytes);
@@ -1511,33 +1499,47 @@ ssize_t afp_fuse_read(struct afp_volume *volume, struct afp_file_info *fp,
         b->size = pages * AFP_FUSE_PAGE;
     }
 
-    while (got < size) {
-        int n = ml_read(volume, b->bytes + got, size - got,
-                        offset + (off_t) got, fp, &eof);
+    return ml_read_answer(volume, b->bytes, size, offset, fp, answer, arg);
+}
 
-        if (n < 0) {
-            return n;
-        }
+/*!
+ * @brief Reply to a read with its bytes where they lie
+ *
+ * On macOS the pieces go through the worker's buffer, which outlives the
+ * reply: macFUSE may read a reply's memory after the call.
+ *
+ * @param[in] arg     the request
+ * @param[in] pieces  the read's bytes
+ * @param[in] count   how many pieces
+ * @param[in] eof     unused: a short reply is the file's end
+ * @param[in] error   0, or the read's negative errno, sent without its bytes
+ * @returns the reply's result
+ */
+static int reply_read(void *arg, const struct iovec *pieces,
+                      unsigned int count, int eof, int error)
+{
+    fuse_req_t req = arg;
+    (void) eof;
 
-        if (n == 0) {
-            if (!eof) {
-                log_for_client(NULL, AFPFSD, LOG_WARNING,
-                               "*** read made no progress at offset %llu",
-                               (unsigned long long)(offset + (off_t) got));
-            }
-
-            break;
-        }
-
-        got += (size_t) n;
-
-        if (eof) {
-            break;
-        }
+    if (error < 0) {
+        return fuse_reply_err(req, -error);
     }
 
-    *bytes = b->bytes;
-    return (ssize_t) got;
+#ifdef __APPLE__
+    {
+        const struct read_buffer *b = pthread_getspecific(read_key);
+        size_t at = ml_pieces_copy(b->bytes, pieces, count);
+        return fuse_reply_buf(req, b->bytes, at);
+    }
+#else
+
+    if (count <= 1) {
+        return fuse_reply_buf(req, count ? pieces[0].iov_base : NULL,
+                              count ? pieces[0].iov_len : 0);
+    }
+
+    return fuse_reply_iov(req, pieces, (int) count);
+#endif
 }
 
 /*!
@@ -1554,8 +1556,6 @@ static void fs_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
 {
     struct afp_fuse_mount *m = fuse_req_userdata(req);
     struct afp_file_info *fp = (struct afp_file_info *)(uintptr_t) fi->fh;
-    char *bytes = NULL;
-    ssize_t got;
     log_for_client(NULL, AFPFSD, LOG_DEBUG,
                    "*** cache read ino=%llu offset=%llu size=%zu",
                    (unsigned long long) ino, (unsigned long long) offset, size);
@@ -1565,14 +1565,11 @@ static void fs_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t offset,
         return;
     }
 
-    got = afp_fuse_read(m->volume, fp, size, offset, &bytes);
-
-    if (got < 0) {
-        fuse_reply_err(req, (int) - got);
-        return;
-    }
-
-    fuse_reply_buf(req, bytes, (size_t) got);
+    /* The release follows the reply, and FreeBSD and macOS run destroy on
+     * a worker with no wait for the others: every read is counted. */
+    count_rise(m);
+    (void) afp_fuse_read(m->volume, fp, size, offset, reply_read, req);
+    count_fall(m);
 }
 
 /*!
@@ -2502,7 +2499,7 @@ static void mount_started(struct afp_volume *vol, void *handle)
 static void fs_init(void *userdata, struct fuse_conn_info *conn)
 {
     struct afp_fuse_mount *m = userdata;
-    unsigned int cap = request_cap(m->volume);
+    unsigned int cap = afp_request_cap(m->volume);
 #ifdef HAVE_FUSE_NO_INTERRUPT
     conn->no_interrupt = 1;
 #endif
@@ -2522,6 +2519,17 @@ static void fs_init(void *userdata, struct fuse_conn_info *conn)
         conn->max_read = m->max_read;
     }
 
+#ifdef __FreeBSD__
+
+    /* A cluster is the read-ahead and the offer, one block: the cap less the
+     * offer makes it the cap's whole blocks, two at least. */
+    if (__atomic_load_n(&m->volume->readahead, __ATOMIC_RELAXED) > 0) {
+        unsigned int offer = conn->max_readahead;
+        conn->max_readahead = cap > offer && cap - offer > offer
+                              ? cap - offer : offer;
+    }
+
+#endif
 #ifdef __APPLE__
 #ifdef FUSE_CAP_RENAME_SWAP
     conn->want |= FUSE_CAP_RENAME_SWAP;
@@ -2658,6 +2666,35 @@ static const struct fuse_lowlevel_ops afp_ll_oper = {
 };
 
 /*!
+ * @brief macFUSE's iosize=: the request unit with a window, a user's larger
+ *        iosize= lowered to it
+ *
+ * @param[in] volume  the mount's volume, its window known
+ * @param[in] asked   the user's iosize=, or 0 for none
+ * @returns the iosize, or 0 for none
+ */
+unsigned int afp_fuse_iosize(const struct afp_volume *volume,
+                             unsigned int asked)
+{
+    const unsigned int unit = afp_request_unit(volume, 16384);
+
+    if (asked > unit) {
+        log_for_client(NULL, AFPFSD, LOG_INFO,
+                       "Volume %s: iosize=%u taken as iosize=%u, the most a "
+                       "request carries",
+                       volume->volume_name_printable, asked, unit);
+        return unit;
+    }
+
+    if (asked == 0
+            && __atomic_load_n(&volume->readahead, __ATOMIC_RELAXED) > 0) {
+        return unit;
+    }
+
+    return asked;
+}
+
+/*!
  * @brief Run a volume's mount on libfuse's low-level interface
  *
  * @param[in] argc    count of argv
@@ -2713,11 +2750,25 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
         goto out;
     }
 
+#ifdef __APPLE__
+    {
+        char option[48];
+        unsigned int iosize = afp_fuse_iosize(volume, m->iosize);
+
+        if (iosize != 0) {
+            snprintf(option, sizeof(option), "-oiosize=%u", iosize);
+
+            if (fuse_opt_add_arg(&args, option) != 0) {
+                goto out;
+            }
+        }
+    }
+#endif
 #ifdef __FreeBSD__
     {
         /* FreeBSD cuts every read at max_read, ~0 unless the mount gives it. */
         char option[48];
-        m->max_read = request_cap(volume);
+        m->max_read = afp_request_cap(volume);
         snprintf(option, sizeof(option), "-omax_read=%u", m->max_read);
 
         if (fuse_opt_add_arg(&args, option) != 0) {

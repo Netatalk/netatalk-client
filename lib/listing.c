@@ -387,9 +387,47 @@ mode_t afp_dirent_mode(const struct afp_dirent *e)
 }
 
 /*!
+ * @brief The most bytes one FUSE kernel request of a mount carries
+ *
+ * @param[in] volume  the mount's volume, with its server
+ * @returns the cap in bytes
+ */
+unsigned int afp_request_cap(const struct afp_volume *volume)
+{
+    unsigned int quantum = __atomic_load_n(&volume->server->quantum,
+                                           __ATOMIC_RELAXED);
+    return quantum && quantum < AFP_FUSE_MAX_REQUEST ? quantum
+           : AFP_FUSE_MAX_REQUEST;
+}
+
+/*!
+ * @brief The size a mount gives programs to read and write in
+ *
+ * A call larger than the cap would leave Linux a runt request, as its
+ * requests follow the mount's max_write.
+ *
+ * @param[in] volume  the mount's volume, with its server
+ * @param[in] floor   the least size, a power of two
+ * @returns the size in bytes
+ */
+unsigned int afp_request_unit(const struct afp_volume *volume,
+                              unsigned int floor)
+{
+    unsigned int cap = afp_request_cap(volume);
+    unsigned int unit = AFP_FUSE_MAX_REQUEST;
+
+    while (unit > floor && unit > cap) {
+        unit >>= 1;
+    }
+
+    return unit;
+}
+
+/*!
  * @brief Present a record as a struct stat
  *
- * A directory's size is the one Mac OS X 10.2 showed.
+ * A directory's size is the one Mac OS X 10.2 showed. With a window a data
+ * fork's block size is the request unit, which programs size their calls by.
  *
  * @param[in]  volume  volume of the entry
  * @param[in]  e       the record
@@ -415,7 +453,10 @@ int afp_dirent_to_stat(struct afp_volume *volume, const struct afp_dirent *e,
     stbuf->st_ino = e->cnid;
     stbuf->st_uid = uid;
     stbuf->st_gid = gid;
-    stbuf->st_blksize = 4096;
+    stbuf->st_blksize = S_ISREG(stbuf->st_mode) && e->kind == AFP_META_NONE
+                        && __atomic_load_n(&volume->readahead,
+                                           __ATOMIC_RELAXED) > 0
+                        ? afp_request_unit(volume, 4096) : 4096;
 
     if (S_ISDIR(stbuf->st_mode)) {
         stbuf->st_nlink = e->offspring + 2;
