@@ -93,6 +93,7 @@ enum afpc_point {
     AFPC_POINT_WRITES_THROUGH,
     AFPC_POINT_MANAGER_WAIT,
     AFPC_POINT_MANAGER_RELEASE,
+    AFPC_POINT_PAIR_SECOND,
 };
 
 typedef int (*afpc_point_fn)(enum afpc_point point, void *object);

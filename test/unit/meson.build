@@ -74,6 +74,7 @@ copy_range_test = executable(
     'test_copy_range',
     sources: files(
         'afp_fake_server.c',
+        'ring_helpers.c',
         'test_copy_range.c',
     ),
     include_directories: incdir,
@@ -87,6 +88,7 @@ test(
     copy_range_test,
     args: ['--tap'],
     protocol: 'tap',
+    timeout: 120,
     verbose: true,
 )
 

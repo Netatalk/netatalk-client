@@ -754,6 +754,37 @@ SKIP: {
 }
 
 # -----------------------------------------------------------------------
+# fuse_create_flight: a create sends one each of FPCreateFile, FPOpenFork and
+# FPSetFileDirParms; the read sent with the mode answers libfuse's stat.
+# -----------------------------------------------------------------------
+{
+    my $before = settled_counts();
+    my $cached = cache_counts();
+
+    for my $n (1 .. 4) {
+        sysopen(my $fh, "$mnt_dir/flight.$n", O_WRONLY | O_CREAT | O_EXCL, 0640)
+          or BAIL_OUT("Cannot create $mnt_dir/flight.$n: $!");
+        close $fh;
+    }
+
+    my $after = counts_after_release($before, 4);
+    is(request_delta($before, $after, 'afpCreateFile'), 4,
+       'fuse_create_flight: one FPCreateFile a file');
+    is(request_delta($before, $after, 'afpOpenFork'), 4,
+       'fuse_create_flight: one FPOpenFork a file');
+    is(request_delta($before, $after, 'afpSetFileDirParms'), 4,
+       'fuse_create_flight: one FPSetFileDirParms a file');
+
+  SKIP: {
+        skip 'this count follows the Linux kernel caches', 1 unless $^O eq 'linux';
+        is(cache_delta($cached, cache_counts(), 'fetches'), 4,
+           "fuse_create_flight: one fetch a file, the kernel's lookup; libfuse's stats fetch nothing");
+    }
+
+    unlink map {"$mnt_dir/flight.$_"} 1 .. 4;
+}
+
+# -----------------------------------------------------------------------
 # fuse_listing: 800 entries take four FPEnumerateExt2 and one FPGetFileDirParms.
 # -----------------------------------------------------------------------
 {
@@ -978,7 +1009,7 @@ SKIP: {
 
 # -----------------------------------------------------------------------
 # fuse_copy: coreutils cp uses copy_file_range, so a file copies on the
-# server, with its resource fork, once its data fork reaches 1 MiB. Before
+# server, with its resource fork, once its data fork reaches 8 MiB. Before
 # Netatalk 4.5, the cap is 1 GiB for both forks together. Any other file goes
 # through the client.
 # -----------------------------------------------------------------------
@@ -1004,37 +1035,37 @@ SKIP: {
     # The name is UTF-8 "copy_gate_é".
     $src = "$mnt_dir/copy_gate_\xc3\xa9.src";
     $dst = "$mnt_dir/copy_gate_\xc3\xa9.dst";
-    write_bytes($src, 1 << 20);
+    write_bytes($src, 8 << 20);
     $before = request_counts();
-    is(system('cp', $src, $dst), 0, 'fuse_copy: cp of 1 MiB succeeds');
+    is(system('cp', $src, $dst), 0, 'fuse_copy: cp under a non-ASCII name succeeds');
     $after = request_counts();
     is(request_delta($before, $after, 'afpCopyFile'), 1,
-       'fuse_copy: a 1 MiB copy under a non-ASCII name is one FPCopyFile');
+       'fuse_copy: an 8 MiB copy under a non-ASCII name is one FPCopyFile');
     is(system('cmp', '-s', $src, $dst), 0,
-       'fuse_copy: the 1 MiB copy matches its source');
+       'fuse_copy: the copy under a non-ASCII name matches its source');
     unlink $src, $dst;
 
     $src = "$mnt_dir/copy_small.src";
     $dst = "$mnt_dir/copy_small.dst";
     my $quantum = server_quantum();
-    my $quanta  = int(((1020 << 10) + $quantum - 1) / $quantum);
-    write_bytes($src, 1020 << 10);
+    my $quanta  = int(((8188 << 10) + $quantum - 1) / $quantum);
+    write_bytes($src, 8188 << 10);
     $before = request_counts();
-    is(system('cp', $src, $dst), 0, 'fuse_copy: cp of 1020 KiB succeeds');
+    is(system('cp', $src, $dst), 0, 'fuse_copy: cp of 8188 KiB succeeds');
     $after = request_counts();
     is(request_delta($before, $after, 'afpCopyFile'), 0,
-       'fuse_copy: a copy below 1 MiB stays on the client');
+       'fuse_copy: a copy below 8 MiB stays on the client');
     is(request_delta($before, $after, 'afpReadExt'), $quanta,
-       'fuse_copy: a 1020 KiB copy reads a quantum at a time');
+       'fuse_copy: an 8188 KiB copy reads a quantum at a time');
     is(request_delta($before, $after, 'afpWriteExt'), $quanta,
-       'fuse_copy: a 1020 KiB copy writes a quantum at a time');
+       'fuse_copy: an 8188 KiB copy writes a quantum at a time');
     is(system('cmp', '-s', $src, $dst), 0,
-       'fuse_copy: the 1020 KiB copy matches its source');
+       'fuse_copy: the 8188 KiB copy matches its source');
     unlink $src, $dst;
 
     $src = "$mnt_dir/copy_forked.src";
     $dst = "$mnt_dir/copy_forked.dst";
-    write_bytes($src,                                    1 << 20);
+    write_bytes($src,                                    8 << 20);
     write_bytes("$mnt_dir/.AppleDouble/copy_forked.src", 4096);
     $before = request_counts();
     is(system('cp', $src, $dst), 0, 'fuse_copy: cp of a file with a resource fork succeeds');
@@ -1135,7 +1166,7 @@ SKIP: {
     skip $SYSCALL_SKIP, 13 unless $copy_file_range_nr;
     my $src = "$mnt_dir/ranges.src";
     my $dst = "$mnt_dir/ranges.dst";
-    write_bytes($src, 1 << 20);
+    write_bytes($src, 8 << 20);
     sysopen(my $in,  $src, O_RDONLY)                    or BAIL_OUT("Cannot open $src: $!");
     sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $dst: $!");
     my $before = request_counts();
@@ -1156,43 +1187,43 @@ SKIP: {
     sysopen(my $first,  $twice, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $twice: $!");
     sysopen(my $second, $twice, O_WRONLY)                    or BAIL_OUT("Cannot open $twice: $!");
     my $copied;
-    ($copied, $before, $after) = counted_copy($in, $first, 1 << 20, 0, 0);
+    ($copied, $before, $after) = counted_copy($in, $first, 8 << 20, 0, 0);
     close $second;
     close $first;
     is(offload_delta($before, $after), 0,
        'fuse_copy_ranges: a destination with a second handle open is not copied on the server');
-    ok($copied == 1 << 20 && same_bytes($src, $twice, 1 << 20),
+    ok($copied == 8 << 20 && same_bytes($src, $twice, 8 << 20),
        'fuse_copy_ranges: the destination with a second handle open holds the copy');
 
     my $shifted = "$mnt_dir/ranges.shifted";
     sysopen(my $shift_out, $shifted, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $shifted: $!");
-    ($copied, $before, $after) = counted_copy($in, $shift_out, 1 << 20, 0, 256 << 10);
+    ($copied, $before, $after) = counted_copy($in, $shift_out, 8 << 20, 0, 256 << 10);
     close $shift_out;
     is(offload_delta($before, $after), 0,
        'fuse_copy_ranges: a whole source to another destination offset is not copied on the server');
-    ok($copied == 1 << 20 && same_bytes($src, $shifted, 1 << 20, 0, 256 << 10),
+    ok($copied == 8 << 20 && same_bytes($src, $shifted, 8 << 20, 0, 256 << 10),
        'fuse_copy_ranges: the whole source lands at its destination offset');
 
     my $written = "$mnt_dir/ranges.written";
     sysopen(my $written_out, $written, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $written: $!");
-    syswrite($written_out, "\xff" x (1200 << 10)) == 1200 << 10
+    syswrite($written_out, "\xff" x (8368 << 10)) == 8368 << 10
       or BAIL_OUT("Short write to $written: $!");
-    ($copied, $before, $after) = counted_copy($in, $written_out, 1 << 20, 0, 0);
+    ($copied, $before, $after) = counted_copy($in, $written_out, 8 << 20, 0, 0);
     close $written_out;
     is(offload_delta($before, $after), 0,
        'fuse_copy_ranges: a destination written since its create is not copied on the server');
-    ok($copied == 1 << 20 && same_bytes($src, $written, 1 << 20) && (-s $written) == (1200 << 10),
+    ok($copied == 8 << 20 && same_bytes($src, $written, 8 << 20) && (-s $written) == (8368 << 10),
        'fuse_copy_ranges: the copy overwrites the written destination and keeps its tail');
 
     my $forked = "$mnt_dir/ranges.forked";
     sysopen(my $forked_out, $forked, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $forked: $!");
     set_resource_fork($forked, "r" x 4096);
-    ($copied, $before, $after) = counted_copy($in, $forked_out, 1 << 20, 0, 0);
+    ($copied, $before, $after) = counted_copy($in, $forked_out, 8 << 20, 0, 0);
     close $forked_out;
     close $in;
     is(offload_delta($before, $after), 0,
        'fuse_copy_ranges: a destination with a resource fork is not copied on the server');
-    ok($copied == 1 << 20 && (-s "$mnt_dir/.AppleDouble/ranges.forked") == 4096,
+    ok($copied == 8 << 20 && (-s "$mnt_dir/.AppleDouble/ranges.forked") == 4096,
        'fuse_copy_ranges: the destination keeps its resource fork');
     unlink $src, $dst, $twice, $shifted, $written, $forked;
 }
@@ -1205,17 +1236,17 @@ SKIP: {
     skip $SYSCALL_SKIP, 4 unless $copy_file_range_nr;
     my $src = "$mnt_dir/metadata.src";
     my $dst = "$mnt_dir/metadata.dst";
-    write_bytes($src, 1 << 20);
+    write_bytes($src, 8 << 20);
     chmod(0600, $src)                                   or BAIL_OUT("Cannot chmod $src: $!");
     utime(978307200, 978307200, $src)                   or BAIL_OUT("Cannot set the times of $src: $!");
     sysopen(my $in, $src, O_RDONLY)                     or BAIL_OUT("Cannot open $src: $!");
     sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL) or BAIL_OUT("Cannot create $dst: $!");
     chmod(0640, $dst)                                   or BAIL_OUT("Cannot chmod $dst: $!");
     my $start = time;
-    my ($copied, $before, $after) = counted_copy($in, $out, 1 << 20, 0, 0);
+    my ($copied, $before, $after) = counted_copy($in, $out, 8 << 20, 0, 0);
     close $out;
     close $in;
-    is($copied, 1 << 20, 'fuse_copy_metadata: the copy copies the whole source');
+    is($copied, 8 << 20, 'fuse_copy_metadata: the copy copies the whole source');
     is(request_delta($before, $after, 'afpCopyFile'), 1,
        'fuse_copy_metadata: the copy goes to the server');
     # The sleep outlasts the kernel's attribute cache, so stat(2) asks the
@@ -1234,17 +1265,17 @@ SKIP: {
 SKIP: {
     skip $SYSCALL_SKIP, 4 unless $copy_file_range_nr;
     my $src = "$mnt_dir/sync.src";
-    write_bytes($src, 1 << 20);
+    write_bytes($src, 8 << 20);
 
     for my $flag ([O_SYNC, 'O_SYNC'], [O_DSYNC, 'O_DSYNC']) {
         my ($bits, $name) = @$flag;
         my $dst = "$mnt_dir/sync.$name";
         sysopen(my $in,  $src, O_RDONLY)                            or BAIL_OUT("Cannot open $src: $!");
         sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL | $bits) or BAIL_OUT("Cannot create $dst: $!");
-        my ($copied, $before, $after) = counted_copy($in, $out, 1 << 20, 0, 0);
+        my ($copied, $before, $after) = counted_copy($in, $out, 8 << 20, 0, 0);
         close $out;
         close $in;
-        is($copied, 1 << 20, "fuse_copy_sync: the copy into an $name file succeeds");
+        is($copied, 8 << 20, "fuse_copy_sync: the copy into an $name file succeeds");
         is(request_delta($before, $after, 'afpSyncFork'), 1,
            "fuse_copy_sync: the copy into an $name file sends one FPSyncFork");
         unlink $dst;
@@ -1292,7 +1323,7 @@ SKIP: {
     my $other = "$mnt_dir.other";
     mkdir $other unless -d $other;
     mount_or_bail('fuse_copy_renamed: a second mount succeeds', 'mount_afpfs', $AFP_AUTH_URL, $other);
-    my $size   = 2 * server_quantum();
+    my $size   = 8 << 20;
     my $src    = "$mnt_dir/renamed.src";
     my $dst    = "$mnt_dir/renamed.dst";
     my $kept   = "$mnt_dir/renamed.kept";
@@ -2457,7 +2488,7 @@ mount_or_bail('fuse_rename_dir: authenticated mount succeeds', 'mount_afpfs', $A
 
 SKIP: {
     skip $SYSCALL_SKIP, 2 unless $copy_file_range_nr;
-    my $size = 1 << 20;
+    my $size = 8 << 20;
     my $src  = "$mnt_dir/renamed_open.src";
     my $dst  = "$mnt_dir/renamed_open.dst";
     write_bytes($src, $size);
@@ -2506,10 +2537,9 @@ mount_or_bail(
 unmount_or_bail('fuse_rename_exchange: unmount succeeds');
 
 # -----------------------------------------------------------------------
-# fuse_unlink_probe: the lookup after a create carried each file's record,
-# so no unlink(2) asks the server about the type; an rmdir(2) does, as
-# FPDelete would remove a file put where a cached folder stood. The long
-# timeouts keep the kernel's own lookups and stats out of the count.
+# fuse_unlink_probe: an unlink(2) takes the type from its create's record; an
+# rmdir(2) asks, as FPDelete would remove a file put where a cached folder
+# stood. The long timeouts keep the kernel's lookups and stats out of the count.
 # -----------------------------------------------------------------------
 mount_or_bail(
               'fuse_unlink_probe: a mount with 30 s entry and attribute timeouts succeeds',

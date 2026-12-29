@@ -1193,7 +1193,7 @@ sub write_file {
     require File::Compare;
     my $dir    = File::Temp::tempdir(CLEANUP => 1);
     my $name   = "afpsld_copy_$$.bin";
-    my $size   = 4 << 20;
+    my $size   = 8 << 20;
     my $source = "$dir/$name";
     write_file($source, $size);
     my $log = `afpcmd '$source' '$AFP_URL' 2>&1`;
