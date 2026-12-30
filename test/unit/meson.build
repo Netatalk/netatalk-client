@@ -490,6 +490,22 @@ test(
     verbose: true,
 )
 
+macfuse_test = executable(
+    'test_macfuse',
+    sources: ['test_macfuse.c', '../../fuse/macfuse.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    c_args: cflags,
+)
+
+test(
+    'macFUSE back end choice',
+    macfuse_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
 test(
     'log message escaping',
     log_test,

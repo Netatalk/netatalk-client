@@ -182,6 +182,20 @@ On macOS with macFUSE, use:
 /sbin/umount ./afpfs_mnt
 ```
 
+### Running the FSKit test on macOS
+
+`test_macos_fskit.t` mounts through macFUSE's FSKit back end. It needs macOS 26, macFUSE 5.5.0 or later with
+its file system extension switched on, and a Netatalk server on the same Mac with a volume that guests may
+write. `AFP_TEST_SHARE_DIR` names the volume's folder:
+
+```sh
+AFP_TEST_SHARE_DIR=/path/to/share prove test_macos_fskit.t
+```
+
+Use an empty volume, as the test leaves its files there, about 180 MB. Unmount every volume of the client
+first, as it ends the mount daemons. With `AFP_TEST_FSKIT_OFF=1` it tests only that a mount is refused while
+the extension is switched off. The workflow `macos.yml` runs both on a hosted runner.
+
 ---
 
 ## Performance tests

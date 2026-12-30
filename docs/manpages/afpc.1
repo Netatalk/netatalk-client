@@ -139,6 +139,64 @@ Behind them the client keeps a folder's ID for two minutes, an object's
 attributes for a tenth of its age between 4 and 60 seconds, and an absence
 for one to two seconds, whatever the options say, so another client's
 change shows within those times plus the kernel's own.
+FSKit, below, is the exception.
+.Pp
+On macOS the client mounts through macFUSE's kernel extension where the user
+has allowed it in System Settings under Privacy & Security.
+Where it is missing, the client recommends it, with how to allow it, and falls
+back to Apple's FSKit.
+.Cm backend Ns = Ns Cm fskit
+mounts through FSKit in any case, and
+.Cm backend Ns = Ns Cm kernel
+through the kernel extension or not at all.
+.Pp
+FSKit needs macOS 26 or later, macFUSE 5.5.0 or later, a build with libfuse 3,
+and macFUSE switched on in System Settings under General, Login Items &
+Extensions, By Category, File System Extensions.
+It does not mount for root.
+macFUSE creates a missing mount point in
+.Pa /Volumes .
+.Pp
+FSKit suits only a volume that neither another computer nor the server itself
+changes while it is mounted.
+Its limits are Apple's and macFUSE's:
+.Bl -bullet -compact
+.It
+A file that changes elsewhere can keep its old length until the volume is
+unmounted.
+It then reads cut short, or padded with bytes that are not its own, and
+saving it can lose the other change.
+.It
+A program that swaps two files in one step loses one of them.
+.It
+A resource fork of more than 128 KiB can be lost or cut short, onto the
+volume as well as off it, and the Finder does not report that.
+.Xr cp 1
+does not always report it either, and off the volume it can report an error
+for a copy that is whole.
+A resource fork is a second part that some Mac files have, such as old fonts
+and programs.
+Mount through the kernel extension for such files.
+.It
+A folder shown in the Finder can list only some of its files until the
+volume is unmounted.
+.It
+A program that asks for its data to be put on the server's disk, by
+.Xr fsync 2 ,
+is told that it is, but the server is not asked.
+.Fl F
+asks it for each written file after the close.
+.It
+After heavy writes, later writes can be very slow, and an unmount can take
+an hour.
+.El
+.Pp
+Unmount an FSKit volume with
+.Xr umount 8
+before
+.Nm afpc fs exit ,
+which ends its daemon.
+A volume without its daemon hangs for about a minute.
 .It Fl F , Fl -flush-on-close
 Flush a file written through the mount to the server's disk when the
 kernel releases it after its last descriptor is closed, or at unmount at
