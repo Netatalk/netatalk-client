@@ -194,7 +194,7 @@ endif
 with_afpcmd = readline_dep.found() or libedit_readline_header != ''
 with_fuse = get_option('enable-fuse') and fuse_dep.found()
 with_crypt = gcrypt_dep.found()
-with_perf_tools = get_option('with-testsuite') and host_os == 'linux'
+with_perf_tools = get_option('with-testsuite') and host_os in ['linux', 'darwin']
 
 if get_option('enable-fuse') and not with_fuse
     warning(

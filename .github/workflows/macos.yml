@@ -12,20 +12,9 @@ on:
       - 'README.md'
       - 'TODO'
 
-  pull_request:
-    branches: ["main"]
-    types:
-      - opened
-      - synchronize
-      - reopened
-    paths-ignore:
-      - 'AUTHORS'
-      - 'BUGS'
-      - 'COPYING'
-      - 'INSTALL.md'
-      - 'NEWS'
-      - 'README.md'
-      - 'TODO'
+  # perf.yml runs it for every pull request, as its dashboard shows the
+  # speedtest's results.
+  workflow_call:
 
 permissions:
   contents: read
@@ -39,11 +28,12 @@ jobs:
   fskit-mount:
     name: FSKit mount tests - macOS 26 (Apple Silicon)
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_AUTO_UPDATE: 1
       AFP_TEST_SHARE_DIR: /private/tmp/afpfs_test
+      SPEEDTEST_SHARE_DIR: /private/tmp/speedtest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,9 +54,12 @@ jobs:
           sudo installer -pkg "$RUNNER_TEMP/macfuse/Extras/macFUSE $MACFUSE_VERSION.pkg" -target /
       - name: Build and install the client
         run: |
-          meson setup build
+          meson setup build -Dbuildtype=release -Dwith-testsuite=true
           meson compile -C build
           sudo meson install -C build
+      - name: Test the speedtest tool
+        timeout-minutes: 5
+        run: meson test -C build --print-errorlogs 'vfs_speedtest CSV layout'
       - name: Checkout netatalk at the pinned commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,11 +77,11 @@ jobs:
             -Dwith-homebrew=true -Dwith-init-style=none
           meson compile -C netatalk/build
           sudo meson install -C netatalk/build
-      - name: Serve a volume to guests
+      - name: Serve two volumes to guests
         id: server
         timeout-minutes: 2
         run: |
-          mkdir "$AFP_TEST_SHARE_DIR"
+          mkdir "$AFP_TEST_SHARE_DIR" "$SPEEDTEST_SHARE_DIR"
           cat > "$RUNNER_TEMP/afp.conf" << EOF
           [Global]
           afp listen = 127.0.0.1
@@ -102,6 +95,9 @@ jobs:
 
           [afpfs_test]
           path = $AFP_TEST_SHARE_DIR
+
+          [speedtest]
+          path = $SPEEDTEST_SHARE_DIR
           EOF
           sudo "$(brew --prefix)/sbin/netatalk" -F "$RUNNER_TEMP/afp.conf"
           until nc -z 127.0.0.1 548; do
@@ -120,10 +116,26 @@ jobs:
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         timeout-minutes: 15
         run: prove -v test/integration/test_macos_fskit.t
+      # For the dashboard, which a pull request from a fork or by Dependabot does
+      # not have.
+      - name: Run vfs_speedtest on this client's mount and on Apple's
+        id: speedtest
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+        timeout-minutes: 30
+        run: bash test/perf/macos_speedtest.sh speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
+      - name: Upload speedtest results
+        if: ${{ !cancelled() && steps.speedtest.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speedtest-macos
+          path: ${{ runner.temp }}/speedtest-macos
+          retention-days: 30
       - name: Show the logs
         if: failure()
         timeout-minutes: 3
         run: |
-          sudo tail -100 "$RUNNER_TEMP/afpd.log" || true
+          # Each connect that the speedtest times leaves an "exited 4"
+          sudo grep -v 'exited 4$' "$RUNNER_TEMP/afpd.log" | tail -100 || true
           log show --last 20m --style compact --predicate \
-            'process CONTAINS "io.macfuse" OR process == "fskitd" OR process == "afpfsd"' | tail -2000
+            'process CONTAINS "io.macfuse" OR process == "fskitd" OR process == "afpfsd" OR sender IN {"afpfs", "asp_tcp"}' \
+            | tail -2000

@@ -29,10 +29,11 @@ if with_fuse
 endif
 
 if with_perf_tools
-    manfiles += [
-        'vfs_lantest.1',
-        'vfs_speedtest.1',
-    ]
+    manfiles += ['vfs_speedtest.1']
+endif
+
+if with_perf_tools and host_os == 'linux'
+    manfiles += ['vfs_lantest.1']
 endif
 
 install_man(manfiles)

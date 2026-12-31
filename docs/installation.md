@@ -223,7 +223,7 @@ Installing.
 | `zeroconf`                  | `auto`       | `enabled` fails the configure step without a backend, `disabled` omits  |
 | `zeroconf-backend`          | `auto`       | `avahi` or `dnssd`, `auto` picks Avahi, or DNS-SD on macOS              |
 | `enable-docs`               | `true`       | install the manual pages and these guides                               |
-| `with-testsuite`            | `false`      | build the *vfs_lantest* and *vfs_speedtest* benchmark tools, Linux only |
+| `with-testsuite`            | `false`      | build *vfs_speedtest* (Linux, macOS) and *vfs_lantest* (Linux)          |
 | `pkg_config_path`           | empty        | additional pkg-config search directories                                |
 | `werror`                    | `true`       | treat compiler warnings as errors                                       |
 

@@ -203,5 +203,6 @@ the extension is switched off. The workflow `macos.yml` runs both on a hosted ru
 `test/perf/` holds `vfs_lantest` and `vfs_speedtest`, the `afp_lantest` and `afp_speedtest` workloads
 issued as POSIX file operations on any mounted filesystem, and the container the performance dashboard
 runs them in, on a FUSE mount of a Netatalk volume and on a CIFS mount of a Samba share of the same
-directory; see [test/perf/README.md](perf/README.md). On Linux with `-Dwith-testsuite=true`, `meson test` runs both
-tools against a temporary directory to check their CSV layouts and cleanup.
+directory. On macOS the dashboard runs `vfs_speedtest` on a mount by this client beside one by Apple's AFP client.
+See [test/perf/README.md](perf/README.md). With `-Dwith-testsuite=true`, `meson test` runs the tools against a temporary
+directory to check their CSV layouts and cleanup. macOS has `vfs_speedtest` alone.

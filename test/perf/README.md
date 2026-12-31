@@ -6,7 +6,9 @@ mount. The two tools know nothing about the protocol behind the mount, so the
 same binaries measure the Netatalk FUSE client, a CIFS mount of a Samba share,
 an NFS mount or a local directory. The performance dashboard runs them in one
 privileged container on loopback, first against the Netatalk (AFP) FUSE mount
-and then against the Samba (SMB) CIFS mount of the same directory.
+and then against the Samba (SMB) CIFS mount of the same directory. On a macOS
+runner it runs `vfs_speedtest` on this client's mount beside a mount by Apple's
+AFP client.
 
 ## Pieces
 
@@ -27,9 +29,12 @@ and then against the Samba (SMB) CIFS mount of the same directory.
 - `entrypoint.sh`: starts the server, delays the loopback link when asked,
   mounts over AFP and, when asked, over SMB, runs one tool per mount into
   `/results`, profiles `afpfsd` when asked.
+- `macos_speedtest.sh`: the run on macOS, see "macOS, beside Apple's AFP
+  client" below.
 - `.github/workflows/perf.yml`: the dashboard. One build job, four
   benchmark jobs (latency charts, the throughput charts on loopback as it
-  is and at a 2 ms round trip, flamegraph), one job that merges the metrics
+  is and at a 2 ms round trip, flamegraph), the macOS job, which is
+  `macos.yml`'s, and one job that merges the metrics
   into `perf-history/history.yml` on `gh-pages` and posts the comment. The
   comment shows the AFP mount with its ratio to the SMB run of the same
   container, AFP/SMB for throughput and SMB/AFP for runtime, so above 1.00
@@ -49,10 +54,10 @@ and then against the Samba (SMB) CIFS mount of the same directory.
   a chart as `<dir>/pr-<N>.<ext>` on `gh-pages`. The dashboard needs
   nothing from the netatalk repository beyond the server image.
 
-The tools are built by meson on Linux with `-Dwith-testsuite=true`, the flag
+The tools are built by meson with `-Dwith-testsuite=true`, the flag
 the Netatalk server uses for its own test suite, and installed beside the other
 netatalk-client programs, with the manual pages `vfs_lantest(1)` and
-`vfs_speedtest(1)`.
+`vfs_speedtest(1)`. On Linux it builds both, on macOS `vfs_speedtest` alone.
 
 ## Data I/O
 
@@ -62,12 +67,14 @@ cache and read-ahead, and whatever the client behind the mount holds or
 asks ahead. Two rules keep the kernel's cache from answering for the
 filesystem. A timed write ends with the file's `close`, which sends what
 the kernel or the client still holds. A timed read starts after
-`posix_fadvise(POSIX_FADV_DONTNEED)` has dropped the file's cached pages.
+`posix_fadvise(POSIX_FADV_DONTNEED)` has dropped the file's cached pages. On
+macOS `msync(MS_INVALIDATE)` on a mapping of the file drops them.
 
 `copy_file_range()` stands in for the server-side copies: an SMB3 server
 runs it as a server-side copy, an NFS 4.2 server as a COPY, a FUSE daemon
 through its `copy_file_range` operation when it has one; without an offload
-the kernel moves the bytes itself.
+the kernel moves the bytes itself. macOS does not have the call, so ServerCopy
+does not run there.
 
 ## vfs_lantest
 
@@ -202,6 +209,31 @@ inside `afpd` (`sqlite`), so the two mounts' traffic is all that crosses the
 interface. The host kernel needs the `sch_netem` module, which the workflow
 loads on the runner.
 
+## macOS, beside Apple's AFP client
+
+`macos.yml` builds this client and Netatalk on a macOS runner and runs the FSKit
+mount tests. Then `macos_speedtest.sh` mounts a volume twice as a guest: with this
+client through macFUSE's FSKit back end, and with `mount_afp`. Both stay mounted.
+The volume is on a RAM disk, as a sweep writes some 40 GiB, so the speed of a hosted
+runner's disk stays out of the figures. dummynet adds 1 ms each way on the server's
+port, as netem does in the container.
+
+The sweep is the container's without ServerCopy. Each size and operation runs on
+one mount and then on the other. The one that is first changes each time, so a
+change in the runner's speed slows both alike. The ratio Netatalk-client/Apple is
+above 1.00 where this client was faster.
+
+The write figures rest on `close` returning only once the server has every byte.
+The script checks that on both mounts before the sweep, with 20 ms added each way,
+and stops where it does not hold.
+
+Before every turn the script times five TCP connects, which shows the round trip.
+It also counts the turns of Apple's client in which macFUSE's file system
+extension used the CPU. The extension can go on working after heavy writes, and
+that slows Apple's client. The step's log has both.
+
+A hosted runner can't load macFUSE's kernel extension, so the figures are FSKit's.
+
 ## Repository settings the dashboard needs
 
 - A `gh-pages` branch and GitHub Pages serving it from `/`; the charts are
@@ -223,3 +255,6 @@ dashboard shows the server's effect. The base image tag carries the pin and
 a hash of `base.Dockerfile`, so a change to that file builds a new base the
 same way. The dashboard's 30-PR rolling average absorbs the step within
 weeks and its run-baseline column (`Adj Δ%`) cancels a uniform shift.
+
+The server on macOS has a pin of its own: `NETATALK_REF` in
+`.github/workflows/macos.yml`.

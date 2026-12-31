@@ -513,6 +513,7 @@ static void run_copy(void)
     leave_opdir();
 }
 
+#ifndef __APPLE__
 /*!
  * @brief ServerCopy: time a copy_file_range() run, Source to new Destination
  */
@@ -542,13 +543,16 @@ static void run_servercopy(void)
     vfs_unlink(src);
     leave_opdir();
 }
+#endif
 
-/*! The operations, indexed as op_names */
+/*! The operations, indexed as op_names; NULL for one the system cannot run */
 static void (*const op_fn[NUM_OPS])(void) = {
     run_read,
     run_write,
     run_copy,
+#ifndef __APPLE__
     run_servercopy,
+#endif
 };
 
 /*!
@@ -596,6 +600,10 @@ static void select_ops(char *list)
         if (op == NUM_OPS) {
             fprintf(stderr, "%s: unknown operation '%s'\n", vfs_progname, tok);
             usage();
+        }
+
+        if (op_fn[op] == NULL) {
+            vfs_fatal_msg("ServerCopy needs copy_file_range(), which macOS does not have");
         }
 
         if (num_run_ops == NUM_OPS) {
