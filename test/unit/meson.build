@@ -412,14 +412,27 @@ test(
     verbose: true,
 )
 
-path_conversion_allocs_test = executable(
-    'test_path_conversion_allocs',
+counted_conversion = static_library(
+    'counted_conversion',
     sources: files(
         '../../lib/codepage.c',
         '../../lib/unicode.c',
-        'test_path_conversion_allocs.c',
     ),
     include_directories: incdir,
+    dependencies: root_dependencies,
+    c_args: cflags
+    + [
+        '-Dmalloc=counted_malloc',
+        '-Dcalloc=counted_calloc',
+        '-Drealloc=counted_realloc',
+    ],
+)
+
+path_conversion_allocs_test = executable(
+    'test_path_conversion_allocs',
+    sources: files('test_path_conversion_allocs.c'),
+    include_directories: incdir,
+    link_with: counted_conversion,
     dependencies: root_dependencies,
     c_args: cflags,
 )
