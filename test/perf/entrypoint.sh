@@ -29,6 +29,8 @@
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
 #   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
 #                        (default none; needs the host's sch_netem)
+#   AFP_LINK_CPU         the CPU, 0 to 31, that receives each packet of the
+#                        delayed loopback (default: the CPU releasing it)
 #   TEST_FLAGS           flags placed before the benchmark's own
 #   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             smbd port (default 445)
@@ -45,6 +47,8 @@ SERVER_PIN=""
 PIN=""
 PERF_PID=""
 RC=0
+# netem's queue, in packets: its default of 1000 can drop packets in flight
+NETEM_LIMIT=100000
 
 fatal() {
     echo "FATAL: $*" >&2
@@ -218,9 +222,16 @@ wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
 # Both mounts reach their server over loopback, and so would a CNID daemon:
 # the delay is the link's alone with the CNID store in afpd.
 if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
-    tc qdisc add dev lo root netem delay "${AFP_TEST_DELAY_MS}ms" \
+    tc qdisc add dev lo root netem limit "$NETEM_LIMIT" delay "${AFP_TEST_DELAY_MS}ms" \
         || fatal "no delay on the loopback link; the host kernel needs the sch_netem module"
-    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way" >&2
+
+    # Both ends' CPUs release packets, so a burst can arrive out of order.
+    if [ -n "${AFP_LINK_CPU:-}" ]; then
+        printf '%x\n' "$((1 << AFP_LINK_CPU))" > /sys/class/net/lo/queues/rx-0/rps_cpus \
+            || fatal "no receiving CPU $AFP_LINK_CPU on the loopback link; it must be one of the machine's CPUs 0 to 31"
+    fi
+
+    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way${AFP_LINK_CPU:+, received on CPU $AFP_LINK_CPU}" >&2
 fi
 
 for m in ${MOUNTS:-afp}; do
@@ -248,5 +259,11 @@ for m in ${MOUNTS:-afp}; do
             ;;
     esac
 done
+
+if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
+    echo "*** loopback link's counters:" >&2
+    tc -s qdisc show dev lo >&2
+    nstat -az TcpExtTCPOFOQueue >&2
+fi
 
 exit "$RC"

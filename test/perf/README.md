@@ -202,12 +202,22 @@ shows what the client and the server cost in CPU and little of how many
 round trips an operation takes. With `AFP_TEST_DELAY_MS=1` every packet
 on the container's loopback interface waits 1 ms (`tc` with `netem`),
 which adds 2 ms to each request and its reply on both mounts, about the
-round trip of a wireless local network. The dashboard runs the speedtest
+round trip of a wireless local network. netem adds the delay alone: it
+sets no rate, its queue holds 100,000 packets, so it drops nothing, and
+the job's log ends with its counters. The dashboard runs the speedtest
 sweep both ways and keeps the two as separate series; the delayed run's
 chart and figures fold away below the loopback chart. The CNID store runs
 inside `afpd` (`sqlite`), so the two mounts' traffic is all that crosses the
 interface. The host kernel needs the `sch_netem` module, which the workflow
-loads on the runner.
+loads on the runner. The workflow also raises the runner's receive backlog
+(`net.core.netdev_max_backlog`), where the packets queue past netem, from
+1,000 to 100,000 packets.
+
+Both ends' CPUs release packets from the one netem queue, so a burst can
+reach TCP out of order, which a wire does not do. `AFP_LINK_CPU` names the one
+CPU, 0 to 31, that receives them all; the workflow names the servers', CPU 1.
+The job's log ends with the segments received out of order
+(`TcpExtTCPOFOQueue`).
 
 ## macOS, beside Apple's AFP client
 

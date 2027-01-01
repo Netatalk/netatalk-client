@@ -497,6 +497,8 @@ jobs:
       # Each packet waits 1 ms on the container's loopback link: a request
       # and its reply take 2 ms longer on both mounts.
       AFP_TEST_DELAY_MS: "1"
+      # The servers' CPU receives every packet, in the order sent.
+      AFP_LINK_CPU: "1"
     outputs:
       metrics: ${{ steps.speedtest-summary.outputs.METRICS }}
       smb_metrics: ${{ steps.speedtest-summary.outputs.SMB_METRICS }}
@@ -522,6 +524,8 @@ jobs:
               "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           fi
+          # Past netem, packets queue in the receive backlog, 1,000 by default.
+          sudo sysctl -w net.core.netdev_max_backlog=100000
           lscpu -e=CPU,CORE,SOCKET,ONLINE
           mkdir -p "$RUNNER_TEMP/results"
           env | grep -E '^(AFP_|SHARE_NAME=|INSECURE_AUTH=|TESTSUITE=|MOUNTS=|TEST_FLAGS=)' > "$RUNNER_TEMP/perf.env"
@@ -534,8 +538,8 @@ jobs:
         run: cat speedtest.log
       - name: Validate CSV output
         run: |
-          grep -q '^\*\*\* loopback link: ' speedtest.log || {
-            echo "ERROR: the run did not delay the loopback link" >&2
+          grep -q '^\*\*\* loopback link: .*, received on CPU ' speedtest.log || {
+            echo "ERROR: the run did not delay the loopback link, or did not receive its packets on one CPU" >&2
             exit 1
           }
           for csv in speedtest-afp.csv speedtest-smb.csv; do
