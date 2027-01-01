@@ -35,8 +35,8 @@ so the same chart scripts read both.
 The operations open their files as any program does, so a transfer goes
 through the kernel's page cache and read-ahead and through whatever the
 client behind the mount holds or asks ahead.
-Write and Copy time the close of the file they write, and Read and Copy
-start after
+Write, Copy and ServerCopy time the close of the file they write, and Read
+and Copy start after
 .Xr posix_fadvise 2 ,
 or on macOS
 .Xr msync 2 ,

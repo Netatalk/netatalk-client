@@ -443,7 +443,7 @@ static void run_write(void)
     begin_op(OP_WRITE);
 
     for (int i = 1; i <= warmup + count; i++) {
-        int fd = vfs_open(file, O_RDWR);
+        int fd = vfs_open(file, O_WRONLY);
         vfs_timer_start();
         write_all(fd, file);
         vfs_close(fd, file);
@@ -498,7 +498,7 @@ static void run_copy(void)
 
     for (int i = 1; i <= warmup + count; i++) {
         int in = vfs_open(src, O_RDONLY);
-        int out = vfs_open(dst, O_RDWR);
+        int out = vfs_open(dst, O_WRONLY);
         vfs_uncache(in, src);
         vfs_timer_start();
         copy_all(in, out, src, dst);
@@ -515,7 +515,7 @@ static void run_copy(void)
 
 #ifndef __APPLE__
 /*!
- * @brief ServerCopy: time a copy_file_range() run, Source to new Destination
+ * @brief ServerCopy test: Source copied into a new Destination, close timed
  */
 static void run_servercopy(void)
 {
@@ -533,9 +533,9 @@ static void run_servercopy(void)
         int out = vfs_open(dst, O_WRONLY | O_CREAT | O_EXCL);
         vfs_timer_start();
         vfs_copy_range(in, out, (size_t)size, dst);
+        vfs_close(out, dst);
         finish_run(OP_SERVERCOPY, i);
         vfs_close(in, src);
-        vfs_close(out, dst);
         vfs_unlink(dst);
     }
 

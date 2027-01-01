@@ -118,7 +118,7 @@ test are dropped), `-q` chunk KiB, `-s` large-file MiB.
 | Read | `pread` per chunk of one file, filled before the first run |
 | Write | `pwrite` per chunk, the same file rewritten every run, and its `close` |
 | Copy | `pread` from Source then `pwrite` to Destination per chunk, and Destination's `close` |
-| ServerCopy | `copy_file_range` of Source into a fresh Destination until all of it is copied |
+| ServerCopy | `copy_file_range` of Source into a fresh Destination until all of it is copied, and Destination's `close` |
 
 ```sh
 vfs_speedtest -c -n 20 -f Read,Write,Copy,ServerCopy \
