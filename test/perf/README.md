@@ -270,6 +270,13 @@ that slows Apple's client. And it counts the runs that stalled: over three times
 the median of their size and operation, and 10 ms beyond it. One of them moves
 the mean of 20 runs, which the tables show. The step's log has all three.
 
+A turn that fails runs once more on a new mount, and its first try adds no
+figures. Apple's client can lose its session in a sweep, and then does not get it
+back. The step's log says how many turns ran again. It has what waited on the
+server's connections in such a turn, and where the server's processes were. It
+ends with what the sweep added to TCP's statistics and with dummynet's counters: a
+link that loses or reorders packets shows there.
+
 A step of its own then makes both mounts again at an MTU of 1,500 and counts each
 client's TCP segments, as above. It has five minutes, as macFUSE can take very
 long to unmount a volume after heavy writes.

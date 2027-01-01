@@ -101,16 +101,95 @@ extension_time() {
         | awk '/io\.macfuse\..*fsmodule/ { split($1, t, ":"); sum += t[1] * 60 + t[2] } END { print sum + 0 }'
 }
 
-# One size and operation on one mount. usage: sweep NAME FOLDER OPERATION MIB
-sweep() {
-    local name=$1 folder=$2 operation=$3 mib=$4
+# Note every 2 s, once a turn has taken 30 s, what the server's connections have to
+# receive and to send: a lost session shows there at which end its data waited.
+# No turn of Apple's client takes that long unless it hangs, so note first where
+# the server's processes are, in the kernel too, from the newest, which serves that
+# client. usage: watch_turn NAME
+watch_turn() {
+    local name=$1 process
+    sleep 30
+
+    if [[ "$name" = apple ]]; then
+        for process in $(pgrep -x afpd | sort -rn); do
+            sudo spindump "$process" 1 100 -onlyTarget -noFile -noBinary | sed '/Binary Images:/,$d'
+        done
+    fi
+
+    while :; do
+        date +%T
+        netstat -an -p tcp | grep "\.$port .*ESTABLISHED" || true
+        sleep 2
+    done
+}
+
+# One size and operation on one mount. A turn that fails adds no rows.
+# usage: turn NAME FOLDER OPERATION MIB
+turn() {
+    local name=$1 folder=$2 operation=$3 mib=$4 watch status=0
     mount | grep -q " on $folder " || {
         echo "There is no volume on $folder" >&2
-        exit 1
+        return 1
     }
 
     connects >> "$out/connects"
-    vfs_speedtest -c -n "$runs" -f "$operation" -z "$mib" -P "$folder" >> "$out/$name.csv"
+    watch_turn "$name" > "$queues" 2>&1 &
+    watch=$!
+    vfs_speedtest -c -n "$runs" -f "$operation" -z "$mib" -P "$folder" > "$rows" || status=$?
+    { kill "$watch" && wait "$watch"; } 2> /dev/null || true
+
+    if [[ "$status" -ne 0 ]]; then
+        cat "$queues"
+        return 1
+    fi
+
+    cat "$rows" >> "$out/$name.csv"
+}
+
+# A turn, and once more on a new mount where it fails: Apple's client can lose its
+# session, and then does not get it back. usage: sweep NAME FOLDER OPERATION MIB
+sweep() {
+    local name=$1 folder=$2 operation=$3 mib=$4
+
+    if turn "$name" "$folder" "$operation" "$mib"; then
+        return
+    fi
+
+    echo "::warning::$operation, $mib MiB, failed on $folder and runs again on a new mount"
+    repeated="$repeated $name"
+    umount -f "$folder" || true
+    rm -rf "$share"/*Test-*
+
+    # Right after a lost mount macOS can call the folder busy
+    for _ in {1..12}; do
+        "mount_$name" && break
+        sleep 5
+    done
+
+    turn "$name" "$folder" "$operation" "$mib"
+}
+
+# How many turns ran again. usage: again NAME
+again() {
+    local name=$1
+    tr ' ' '\n' <<< "$repeated" | grep -cx "$name" || true
+}
+
+# TCP's statistics, which macOS gives to root alone
+tcp_statistics() {
+    sudo netstat -s -p tcp
+}
+
+# What the sweep added to them, and dummynet's counters. A link that loses or
+# reorders packets shows there.
+link_counters() {
+    echo "*** TCP's statistics, grown by:"
+    tcp_statistics | awk '
+        { text = $0; gsub(/[0-9]+/, "#", text) }
+        NR == FNR { was[text] = $1; next }
+        $1 != was[text] { print $1 - was[text], substr($0, index($0, $2)) }' "$tcp_before" -
+    echo "*** dummynet's pipe to the server, the one that dnctl shows:"
+    sudo dnctl show
 }
 
 on_client() {
@@ -176,6 +255,12 @@ delayed 1
 
 turns=0
 busy=0
+repeated=
+rows=$(mktemp)
+queues=$(mktemp)
+tcp_before=$(mktemp)
+tcp_statistics > "$tcp_before"
+trap link_counters EXIT
 
 for size in $sizes; do
     for operation in Read Write Copy; do
@@ -200,7 +285,8 @@ Server: netatalk \`$NETATALK_REF\` · TCP connect: $(median < "$out/connects") m
 ($(sort -n "$out/connects" | head -1) to $(sort -n "$out/connects" | tail -1)) · \
 macFUSE's extension was busy in $busy of the $turns turns of Apple's client · \
 runs that stalled, over three times their median and 10 ms beyond it: $(stalled "$out/client.csv"), \
-Apple's client $(stalled "$out/apple.csv")
+Apple's client $(stalled "$out/apple.csv") · \
+turns that ran again on a new mount: $(again client), Apple's client $(again apple)
 EOF
 cat "$out/notes.md"
 : > "$out/segments-client.txt"
