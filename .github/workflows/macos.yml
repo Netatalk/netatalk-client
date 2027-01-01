@@ -122,7 +122,14 @@ jobs:
         id: speedtest
         if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
         timeout-minutes: 30
-        run: bash test/perf/macos_speedtest.sh speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
+        run: bash test/perf/macos_speedtest.sh sweep speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
+      # FSKit workaround (macfuse/macfuse#1246): after heavy writes an unmount, with
+      # which the count begins, can take an hour. The sweep's figures do not wait for it.
+      - name: Count the TCP segments of a file on each mount
+        if: ${{ steps.speedtest.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash test/perf/macos_speedtest.sh count speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
       - name: Upload speedtest results
         if: ${{ !cancelled() && steps.speedtest.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

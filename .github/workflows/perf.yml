@@ -504,9 +504,12 @@ jobs:
       AFP_TEST_DELAY_MS: "1"
       # The servers' CPU receives every packet, in the order sent.
       AFP_LINK_CPU: "1"
+      AFP_COUNT_SEGMENTS: "1"
     outputs:
       metrics: ${{ steps.speedtest-summary.outputs.METRICS }}
       smb_metrics: ${{ steps.speedtest-summary.outputs.SMB_METRICS }}
+      segments: ${{ steps.speedtest-summary.outputs.SEGMENTS }}
+      smb_segments: ${{ steps.speedtest-summary.outputs.SMB_SEGMENTS }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -604,6 +607,12 @@ jobs:
             echo "SMB_METRICS<<EOFSMB"
             cat smb-speedtest-metrics.txt
             echo "EOFSMB"
+            echo "SEGMENTS<<EOFSEGMENTS"
+            sed 's/^table|/&segments_2ms./' "$RUNNER_TEMP/results/segments-afp.txt"
+            echo "EOFSEGMENTS"
+            echo "SMB_SEGMENTS<<EOFSEGMENTS"
+            sed 's/^table|/&smb_segments_2ms./' "$RUNNER_TEMP/results/segments-smb.txt"
+            echo "EOFSEGMENTS"
           } >> "$GITHUB_OUTPUT"
       - name: Upload speedtest artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -776,6 +785,8 @@ jobs:
           }
           extract speedtest_macos speedtest-macos/client.csv speedtest-macos-metrics.txt
           extract apple_speedtest_macos speedtest-macos/apple.csv apple-speedtest-macos-metrics.txt
+          sed 's/^table|/&segments_macos./' speedtest-macos/segments-client.txt > segments-macos-metrics.txt
+          sed 's/^table|/&apple_segments_macos./' speedtest-macos/segments-apple.txt > apple-segments-macos-metrics.txt
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             gnuplot-nox fonts-dejavu-core pngquant
@@ -804,6 +815,8 @@ jobs:
           SMB_SPEEDTEST_METRICS: ${{ needs.perfgraph-speedtest.outputs.smb_metrics }}
           SPEEDTEST_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.metrics }}
           SMB_SPEEDTEST_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.smb_metrics }}
+          SEGMENTS_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.segments }}
+          SMB_SEGMENTS_2MS_METRICS: ${{ needs.perfgraph-speedtest-2ms.outputs.smb_segments }}
         run: |
           # Each graph job publishes self-describing "render|key|name|unit|
           # value" lines. Merge them into the YAML history on gh-pages
@@ -821,6 +834,8 @@ jobs:
           printf '%s\n' "$SMB_SPEEDTEST_METRICS" > smb-speedtest-metrics.txt
           printf '%s\n' "$SPEEDTEST_2MS_METRICS" > speedtest-2ms-metrics.txt
           printf '%s\n' "$SMB_SPEEDTEST_2MS_METRICS" > smb-speedtest-2ms-metrics.txt
+          printf '%s\n' "$SEGMENTS_2MS_METRICS" > segments-2ms-metrics.txt
+          printf '%s\n' "$SMB_SEGMENTS_2MS_METRICS" > smb-segments-2ms-metrics.txt
           git clone --depth 1 --branch gh-pages \
             "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" gh-pages
           perl .github/scripts/perf_history.pl \
@@ -835,12 +850,18 @@ jobs:
             --section smb_speedtest_2ms=smb-speedtest-2ms-metrics.txt \
             --section speedtest_macos=speedtest-macos-metrics.txt \
             --section apple_speedtest_macos=apple-speedtest-macos-metrics.txt \
+            --section segments_2ms=segments-2ms-metrics.txt \
+            --section smb_segments_2ms=smb-segments-2ms-metrics.txt \
+            --section segments_macos=segments-macos-metrics.txt \
+            --section apple_segments_macos=apple-segments-macos-metrics.txt \
             --adjust lantest \
             --adjust smb_lantest \
             --adjust-exclude one_large_file \
             --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
             --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
             --ratio speedtest_macos=speedtest_macos/apple_speedtest_macos:Netatalk-client/Apple \
+            --ratio segments_2ms=segments_2ms/smb_segments_2ms:AFP/SMB \
+            --ratio segments_macos=segments_macos/apple_segments_macos:Netatalk-client/Apple \
             --ratio lantest=smb_lantest/lantest:SMB/AFP \
             --ratio-exclude avg_op_time
       - name: Publish updated history to gh-pages
@@ -887,12 +908,18 @@ jobs:
               --section smb_speedtest_2ms=../smb-speedtest-2ms-metrics.txt \
               --section speedtest_macos=../speedtest-macos-metrics.txt \
               --section apple_speedtest_macos=../apple-speedtest-macos-metrics.txt \
+              --section segments_2ms=../segments-2ms-metrics.txt \
+              --section smb_segments_2ms=../smb-segments-2ms-metrics.txt \
+              --section segments_macos=../segments-macos-metrics.txt \
+              --section apple_segments_macos=../apple-segments-macos-metrics.txt \
               --adjust lantest \
               --adjust smb_lantest \
               --adjust-exclude one_large_file \
               --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
               --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
               --ratio speedtest_macos=speedtest_macos/apple_speedtest_macos:Netatalk-client/Apple \
+              --ratio segments_2ms=segments_2ms/smb_segments_2ms:AFP/SMB \
+              --ratio segments_macos=segments_macos/apple_segments_macos:Netatalk-client/Apple \
               --ratio lantest=smb_lantest/lantest:SMB/AFP \
               --ratio-exclude avg_op_time \
               --github-output "$GITHUB_OUTPUT"
@@ -1085,6 +1112,10 @@ jobs:
 
             ${{ steps.history-publish.outputs.speedtest_2ms_table || steps.history.outputs.speedtest_2ms_table }}
 
+            TCP segments per MiB of a 256 MiB file, at an MTU of 1,500. A full one holds 1,448 bytes of data, a short one fewer. Fewer segments are better.
+
+            ${{ steps.history-publish.outputs.segments_2ms_table || steps.history.outputs.segments_2ms_table }}
+
             </details>
 
             <details>
@@ -1098,12 +1129,18 @@ jobs:
 
             ${{ steps.history-publish.outputs.speedtest_macos_table || steps.history.outputs.speedtest_macos_table }}
 
+            TCP segments per MiB of a 256 MiB file, at an MTU of 1,500. A full one holds 1,448 bytes of data, a short one fewer. Fewer segments are better.
+
+            ${{ steps.history-publish.outputs.segments_macos_table || steps.history.outputs.segments_macos_table }}
+
             <details>
             <summary>Apple's AFP client</summary>
 
             ${{ steps.history-publish.outputs.apple_speedtest_macos_inline || steps.history.outputs.apple_speedtest_macos_inline }}
 
             ${{ steps.history-publish.outputs.apple_speedtest_macos_table || steps.history.outputs.apple_speedtest_macos_table }}
+
+            ${{ steps.history-publish.outputs.apple_segments_macos_table || steps.history.outputs.apple_segments_macos_table }}
 
             </details>
 
@@ -1127,6 +1164,8 @@ jobs:
             <summary>🔝 Throughputs per operation at a <b>2 ms round trip</b> (vs. historical average)</summary>
 
             ${{ steps.history-publish.outputs.smb_speedtest_2ms_table || steps.history.outputs.smb_speedtest_2ms_table }}
+
+            ${{ steps.history-publish.outputs.smb_segments_2ms_table || steps.history.outputs.smb_segments_2ms_table }}
 
             </details>
 

@@ -33,6 +33,8 @@
 #                        (default none; needs the host's sch_netem)
 #   AFP_LINK_CPU         the CPU, 0 to 31, that receives each packet of the
 #                        delayed loopback (default: the CPU releasing it)
+#   AFP_COUNT_SEGMENTS   after the suite, count the TCP segments of a file each
+#                        way at Ethernet's MTU -> /results/segments-<mount>.txt
 #   TEST_FLAGS           flags placed before the benchmark's own
 #   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             smbd port (default 445)
@@ -114,6 +116,7 @@ stop_profiling() {
 
 mount_afp() {
     mkdir -p "$AFP_MNT"
+    rm -f /tmp/afpfsd.log
     # The manager logs this line after its socket listens; afpc probed
     # before that would start a second, unpinned manager of its own.
     # shellcheck disable=SC2086
@@ -201,6 +204,28 @@ run_suite() {
     [ "$rc" -eq 0 ] || RC=$rc
 }
 
+# The TCP segments of a file on the mount named $1, which it makes for that, as a
+# connection keeps the segment size that it began with.
+count_on() {
+    name="$1"
+    port=548
+    mnt="$AFP_MNT"
+    counted=0
+
+    if [ "$name" = smb ]; then
+        port="$SMB_PORT"
+        mnt="$SMB_MNT"
+    fi
+
+    ip link set lo mtu 1500
+    ethtool -K lo tso off gso off gro off > /dev/null
+    "mount_$name"
+    sh /count_segments.sh "$mnt" "${NETATALK_SHARE_DIR:-/mnt/afpshare}" "$port" \
+        > "$RESULTS/segments-$name.txt" || counted=$?
+    "unmount_$name"
+    return "$counted"
+}
+
 case "${TESTSUITE:-}" in
     lan) STEM=lantest ;;
     speed) STEM=speedtest ;;
@@ -272,6 +297,17 @@ if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
     echo "*** loopback link's counters:" >&2
     tc -s qdisc show dev lo >&2
     nstat -az TcpExtTCPOFOQueue >&2
+fi
+
+# The suite's figures stand without the count: one that fails ends its subshell
+# alone, and leaves an empty file.
+if [ -n "${AFP_COUNT_SEGMENTS:-}" ]; then
+    for m in ${MOUNTS:-afp}; do
+        (count_on "$m") || {
+            echo "WARNING: the TCP segments on the $m mount were not counted" >&2
+            : > "$RESULTS/segments-$m.txt"
+        }
+    done
 fi
 
 exit "$RC"

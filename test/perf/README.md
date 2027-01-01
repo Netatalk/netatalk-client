@@ -31,6 +31,8 @@ AFP client.
   `/results`, profiles `afpfsd` when asked.
 - `macos_speedtest.sh`: the run on macOS, see "macOS, beside Apple's AFP
   client" below.
+- `count_segments.sh`: counts the TCP segments of a file to and from the
+  server, on both systems, see "TCP segments of a file" below.
 - `.github/workflows/perf.yml`: the dashboard. One build job, four
   benchmark jobs (latency charts, the throughput charts on loopback as it
   is and at a 2 ms round trip, flamegraph), the macOS job, which is
@@ -225,6 +227,21 @@ CPU, 0 to 31, that receives them all; the workflow names the servers', CPU 1.
 The job's log ends with the segments received out of order
 (`TcpExtTCPOFOQueue`).
 
+## TCP segments of a file
+
+A sweep's times depend on the runner's speed. What a file takes on the wire
+does not, so a count shows a change in the client's sends that the times
+hide. With `AFP_COUNT_SEGMENTS=1`, as in the 2 ms job, the container mounts
+both volumes once more after the suite, over a loopback with an MTU of 1,500
+and no offloads, which carries the segments that a wire would.
+`count_segments.sh` then writes a file of 256 MiB and reads another, and
+`tcpdump` counts the segments with data that go the file's way.
+
+A MiB needs 724.2 full segments of 1,448 bytes. A short one holds fewer, and
+each request has at least one, its last, unless the next request follows in
+the same segment. The comment shows both counts per MiB with their history and
+their ratio to the SMB mount.
+
 ## macOS, beside Apple's AFP client
 
 `macos.yml` builds this client and Netatalk on a macOS runner and runs the FSKit
@@ -246,7 +263,13 @@ and stops where it does not hold.
 Before every turn the script times five TCP connects, which shows the round trip.
 It also counts the turns of Apple's client in which macFUSE's file system
 extension used the CPU. The extension can go on working after heavy writes, and
-that slows Apple's client. The step's log has both.
+that slows Apple's client. And it counts the runs that stalled: over three times
+the median of their size and operation, and 10 ms beyond it. One of them moves
+the mean of 20 runs, which the tables show. The step's log has all three.
+
+A step of its own then makes both mounts again at an MTU of 1,500 and counts each
+client's TCP segments, as above. It has five minutes, as macFUSE can take very
+long to unmount a volume after heavy writes.
 
 A hosted runner can't load macFUSE's kernel extension, so the figures are FSKit's.
 

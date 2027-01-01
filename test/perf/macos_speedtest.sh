@@ -4,17 +4,20 @@
 # host, and 1 ms is added each way. Every size and operation runs on one mount
 # and then on the other, and the one that is first changes each time.
 #
-# usage: macos_speedtest.sh VOLUME SHARE FOLDER
-# VOLUME lets guests in, and SHARE is its folder on this host, on which a RAM
-# disk is mounted. FOLDER gets client.csv, apple.csv, and the run's checks in
+# usage: macos_speedtest.sh sweep|count VOLUME SHARE FOLDER
+# VOLUME lets guests in, and SHARE is its folder on this host, on which the sweep
+# mounts a RAM disk. FOLDER gets client.csv, apple.csv, and the run's checks in
 # notes.md. NETATALK_REF names the server's commit.
+# After a sweep, count puts the TCP segments of a file on each mount in
+# segments-client.txt and segments-apple.txt, which the sweep leaves empty.
 set -eu
 
 : "${CI:?This changes the rules of the firewall, so it runs on a CI runner alone}"
 
-volume=$1
-share=$2
-out=$3
+task=$1
+volume=$2
+share=$3
+out=$4
 client=/Volumes/speed-client
 apple=/private/tmp/speed-apple
 port=548
@@ -33,6 +36,20 @@ connects() {
 
 median() {
     sort -n | awk '{ value[NR] = $1 } END { print value[int((NR + 1) / 2)] }'
+}
+
+# How many runs took over three times the median of their size and operation, and
+# 10 ms beyond it, of how many. usage: stalled FILE
+stalled() {
+    local file=$1
+    awk -F, '
+        $2 ~ /^[0-9]+$/ { took[++n] = $4; next }
+        $1 ~ /_median$/ {
+            for (i = 1; i <= n; i++) stalled += took[i] > 3 * $4 && took[i] > $4 + 10000
+            runs += n
+            n = 0
+        }
+        END { print stalled + 0 " of " runs }' "$file"
 }
 
 # Add so many ms each way on the server's port. usage: delay MS
@@ -68,6 +85,14 @@ closes_late() {
             $got eq $bytes or die "close(2) on $mounted returns before the server has every byte\n";
             unlink $mounted;
         }' "$folder" "$share"
+}
+
+mount_client() {
+    afpc fs mount -a guest -O backend=fskit,nobrowse "127.0.0.1:$volume" "$client" < /dev/null
+}
+
+mount_apple() {
+    mount_afp -s -o nobrowse "afp://127.0.0.1/$volume" "$apple"
 }
 
 # CPU seconds of macFUSE's file system extension
@@ -107,14 +132,35 @@ on_apple() {
     fi
 }
 
+# The TCP segments of a file on one mount, made again for that, as a connection
+# keeps the segment size that it began with. usage: count_on NAME FOLDER
+count_on() {
+    local name=$1 folder=$2 counted
+    counted=$(mktemp)
+
+    if umount "$folder" && sudo ifconfig lo0 mtu 1500 && "mount_$name" \
+        && sh "$(dirname "$0")/count_segments.sh" "$folder" "$share" "$port" > "$counted"; then
+        cat "$counted"
+        mv "$counted" "$out/segments-$name.txt"
+    else
+        echo "::warning::The TCP segments on $folder were not counted"
+    fi
+}
+
+if [[ "$task" = count ]]; then
+    count_on client "$client"
+    count_on apple "$apple"
+    exit
+fi
+
 mkdir -p "$out" "$apple"
 # 1 GiB of memory for the server's files, as a sweep writes some 40 GiB: the speed
 # of a hosted runner's disk stays out of the figures.
 disk=$(hdiutil attach -nomount ram://2097152 | awk '{ print $1 }')
 newfs_hfs -U "$(id -u)" -G "$(id -g)" "$disk"
 sudo mount -t hfs -o nobrowse "$disk" "$share"
-afpc fs mount -a guest -O backend=fskit,nobrowse "127.0.0.1:$volume" "$client" < /dev/null
-mount_afp -s -o nobrowse "afp://127.0.0.1/$volume" "$apple"
+mount_client
+mount_apple
 
 delay 20
 sudo pfctl -q -f - << EOF
@@ -152,6 +198,10 @@ done
 cat > "$out/notes.md" << EOF
 Server: netatalk \`$NETATALK_REF\` · TCP connect: $(median < "$out/connects") ms \
 ($(sort -n "$out/connects" | head -1) to $(sort -n "$out/connects" | tail -1)) · \
-macFUSE's extension was busy in $busy of the $turns turns of Apple's client
+macFUSE's extension was busy in $busy of the $turns turns of Apple's client · \
+runs that stalled, over three times their median and 10 ms beyond it: $(stalled "$out/client.csv"), \
+Apple's client $(stalled "$out/apple.csv")
 EOF
 cat "$out/notes.md"
+: > "$out/segments-client.txt"
+: > "$out/segments-apple.txt"
