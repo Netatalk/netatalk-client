@@ -597,7 +597,10 @@ test(
 
 dsi_recv_test = executable(
     'test_dsi_recv',
-    sources: ['test_dsi_recv.c'],
+    sources: files(
+        'afp_fake_server.c',
+        'test_dsi_recv.c',
+    ),
     include_directories: incdir,
     link_with: libafpclient,
     dependencies: root_dependencies,

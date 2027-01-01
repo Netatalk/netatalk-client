@@ -88,7 +88,9 @@ sub start_afpfsd_manager {
 
     close $log_fh;
     $afpfsd_pid = $pid;
-    sleep 1;
+    # Until it listens, an afpc command would start a manager of its own.
+    my $manager_socket = sprintf('/tmp/afp_server-%d', $>);
+    within(10, sub { IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $manager_socket) });
 
     my $exited = waitpid($pid, WNOHANG);
     if ($exited == $pid) {

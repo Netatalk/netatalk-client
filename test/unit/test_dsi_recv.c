@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "afp_fake_server.h"
 #include "lib/afp_internal.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
@@ -888,43 +889,6 @@ static int accept_within(int fd)
     return -1;
 }
 
-/*!
- * @brief Connect a socket to a listener's address, within SOCKET_WAIT_MS
- *
- * @param[in] fd    the socket, in blocking mode again on return
- * @param[in] addr  the address
- * @returns 0, or -1
- */
-static int connect_within(int fd, const struct sockaddr_in *addr)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    int error = 0;
-    socklen_t len = sizeof(error);
-    int ret = -1;
-
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        return -1;
-    }
-
-    if (connect(fd, (const struct sockaddr *) addr, sizeof(*addr)) == 0) {
-        ret = 0;
-    } else if (errno == EINPROGRESS) {
-        for (int waited = 0; waited < SOCKET_WAIT_MS;
-                waited += SOCKET_SLICE_MS) {
-            struct pollfd pfd = { fd, POLLOUT, 0 };
-
-            if (poll(&pfd, 1, SOCKET_SLICE_MS) == 1) {
-                ret = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0
-                      && error == 0 ? 0 : -1;
-                break;
-            }
-        }
-    }
-
-    fcntl(fd, F_SETFL, flags);
-    return ret;
-}
-
 /*! A run of the receiver on its own thread, and its result. */
 struct receive_call {
     struct afp_server *server;
@@ -1611,7 +1575,7 @@ static int utest_disconnect_shuts_the_write_side(void)
     s.server->fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (s.server->fd < 0
-            || connect_within(s.server->fd, &l.addr) != 0
+            || afp_fake_server_connect_within(s.server->fd, &l.addr) != 0
             || (s.peer = accept_within(l.fd)) < 0) {
         ret = 3;
     } else {
@@ -2175,25 +2139,29 @@ static int utest_reply_of_another_command_is_dropped(void)
 }
 
 /*!
- * @brief Accept one connection and close it unanswered
+ * @brief Accept a connect's two connections and close them unanswered
+ *
+ * OpenBSD 8.0 may accept the session's before the status's.
  *
  * @param[in] listener  the listener
  * @returns NULL
  */
 static void *accept_and_close(void *listener)
 {
-    int fd = accept_within(*(int *) listener);
+    for (int i = 0; i < 2; i++) {
+        int fd = accept_within(*(int *) listener);
 
-    if (fd >= 0) {
-        close(fd);
+        if (fd >= 0) {
+            close(fd);
+        }
     }
 
     return NULL;
 }
 
 /*!
- * @brief Open a listener whose server closes its one connection unanswered,
- *        and a server to connect to it
+ * @brief Open a listener whose server closes a connect's two connections
+ *        unanswered, and a server to connect to it
  *
  * A connect that fails before it connects leaves the acceptor waiting, so a
  * test joins it only after a connect that reached it.
@@ -3125,7 +3093,7 @@ static int small_tcp_pair(struct listener *l, int *client, int *peer)
     if (setsockopt(*client, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) != 0
             || setsockopt(l->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size))
             != 0
-            || connect_within(*client, &l->addr) != 0) {
+            || afp_fake_server_connect_within(*client, &l->addr) != 0) {
         close(*client);
         return -1;
     }
