@@ -27,6 +27,8 @@
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
 #   AFP_VERSION_LABEL    AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
+#   AFP_READ_AHEAD_KB    the AFP mount's kernel read-ahead in KiB, set as root
+#                        after the mount (default: the kernel's)
 #   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
 #                        (default none; needs the host's sch_netem)
 #   AFP_LINK_CPU         the CPU, 0 to 31, that receives each packet of the
@@ -122,6 +124,12 @@ mount_afp() {
         -f "${AFP_VERSION_LABEL:-3.4}" "127.0.0.1:$SHARE_NAME" "$AFP_MNT" >&2 \
         || fatal "AFP mount failed"
     mountpoint -q "$AFP_MNT" || fatal "$AFP_MNT is not a mount"
+
+    if [ -n "${AFP_READ_AHEAD_KB:-}" ]; then
+        ra="/sys/class/bdi/$(mountpoint -d "$AFP_MNT")/read_ahead_kb"
+        echo "$AFP_READ_AHEAD_KB" > "$ra" || fatal "cannot write $ra"
+        echo "*** AFP mount's read-ahead: $(cat "$ra") KiB" >&2
+    fi
 }
 
 unmount_afp() {
