@@ -327,10 +327,6 @@ jobs:
           dest-dir: lantest
           commit-prefix: lantest
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      # The publish action clones gh-pages into the workspace and leaves the
-      # clone behind; the second publish needs the path free.
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
       - name: Publish CIFS chart to gh-pages branch
         uses: ./.github/actions/publish-gh-pages
         with:
@@ -474,10 +470,6 @@ jobs:
           dest-dir: speedtest
           commit-prefix: speedtest
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      # The publish action clones gh-pages into the workspace and leaves the
-      # clone behind; the second publish needs the path free.
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
       - name: Publish CIFS chart to gh-pages branch
         uses: ./.github/actions/publish-gh-pages
         with:
@@ -748,10 +740,9 @@ jobs:
       - flamegraph-lantest
       - perfgraph-speedtest
       - perfgraph-speedtest-2ms
-      - macos
       - latencygraph-lantest
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     # !cancelled() so the dashboard still posts the charts that did succeed
     # when a graph job failed or was skipped, while a run superseded by a newer
     # push (cancel-in-progress above) does not overwrite the history or the
@@ -765,50 +756,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A failure in the macOS steps leaves the comment without their part.
-      - name: Download the macOS speedtest results
-        id: macos-results
-        if: ${{ needs.macos.result == 'success' }}
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: speedtest-macos
-          path: speedtest-macos
-      - name: Extract the macOS metrics and render their chart (PNG)
-        id: speedtest-macos
-        if: ${{ steps.macos-results.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          # $1 key prefix, $2 CSV, $3 metrics file
-          extract() {
-            awk -F, -v prefix="$1" -f .github/scripts/speedtest_metrics.awk "$2" > "$3"
-          }
-          extract speedtest_macos speedtest-macos/client.csv speedtest-macos-metrics.txt
-          extract apple_speedtest_macos speedtest-macos/apple.csv apple-speedtest-macos-metrics.txt
-          sed 's/^table|/&segments_macos./' speedtest-macos/segments-client.txt > segments-macos-metrics.txt
-          sed 's/^table|/&apple_segments_macos./' speedtest-macos/segments-apple.txt > apple-segments-macos-metrics.txt
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            gnuplot-nox fonts-dejavu-core pngquant
-          COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-          SHORT_SHA="$(echo "$COMMIT_SHA" | cut -c1-7)"
-          perl contrib/scripts/plot_speedtest.pl speedtest-macos/client.csv \
-            -o speedtest-macos \
-            --title "Netatalk (AFP) Speedtest on macOS, 2 ms round trip — throughput" \
-            --subtitle "commit ${SHORT_SHA} · vfs_speedtest on the Netatalk (AFP) FSKit mount · 1 ms added each way on loopback · mean MB/s, shaded band = min–max" \
-            --ratio-below speedtest-macos/apple.csv \
-            --ratio-title "Netatalk-client/Apple throughput ratio, 2 ms round trip" \
-            --ratio-subtitle "mean MB/s on the Netatalk client's mount over the mount of Apple's AFP client in the same run · above 1.00 the Netatalk client is faster" \
-            --ylabel "Netatalk-client/Apple throughput ratio" \
-            --meta warmup=1
-          pngquant --force --ext .png speedtest-macos.png
-          echo "speedtest-macos.png size: $(du -h speedtest-macos.png | cut -f1)"
-      - name: Merge metrics into history and compute deltas
+      - name: Merge the metrics into the history and publish it
         id: history
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSHED_AT: ${{ github.event.pull_request.updated_at }}
           LANTEST_METRICS: ${{ needs.latencygraph-lantest.outputs.metrics }}
           SMB_LANTEST_METRICS: ${{ needs.latencygraph-lantest.outputs.smb_metrics }}
           SPEEDTEST_METRICS: ${{ needs.perfgraph-speedtest.outputs.metrics }}
@@ -820,14 +774,11 @@ jobs:
         run: |
           # Each graph job publishes self-describing "render|key|name|unit|
           # value" lines. Merge them into the YAML history on gh-pages
-          # (per-PR upsert, 100-entry cap, pruning of keys that stop
-          # receiving data) and emit the dashboard fragments comparing the
-          # current run against the recent historical average. The AFP
-          # sections also carry their ratio to the SMB run of the same
-          # container, oriented so that above 1.00 the AFP mount is the
-          # faster one: AFP/SMB throughput, SMB/AFP runtime. On macOS the
-          # ratio is to Apple's client; a run without macOS results has no
-          # file for them, which counts as no data.
+          # (per-PR upsert, 100-entry cap) and emit the dashboard fragments
+          # comparing the current run against the recent historical average.
+          # The AFP sections also carry their ratio to the SMB run of the
+          # same container, oriented so that above 1.00 the AFP mount is the
+          # faster one: AFP/SMB throughput, SMB/AFP runtime.
           printf '%s\n' "$LANTEST_METRICS" > lantest-metrics.txt
           printf '%s\n' "$SMB_LANTEST_METRICS" > smb-lantest-metrics.txt
           printf '%s\n' "$SPEEDTEST_METRICS" > speedtest-metrics.txt
@@ -836,115 +787,34 @@ jobs:
           printf '%s\n' "$SMB_SPEEDTEST_2MS_METRICS" > smb-speedtest-2ms-metrics.txt
           printf '%s\n' "$SEGMENTS_2MS_METRICS" > segments-2ms-metrics.txt
           printf '%s\n' "$SMB_SEGMENTS_2MS_METRICS" > smb-segments-2ms-metrics.txt
-          git clone --depth 1 --branch gh-pages \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" gh-pages
-          perl .github/scripts/perf_history.pl \
-            --history gh-pages/perf-history/history.yml \
-            --pr "$PR_NUMBER" \
-            --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          bash .github/scripts/publish_history.sh \
             --section lantest=lantest-metrics.txt \
             --section smb_lantest=smb-lantest-metrics.txt \
             --section speedtest=speedtest-metrics.txt \
             --section smb_speedtest=smb-speedtest-metrics.txt \
             --section speedtest_2ms=speedtest-2ms-metrics.txt \
             --section smb_speedtest_2ms=smb-speedtest-2ms-metrics.txt \
-            --section speedtest_macos=speedtest-macos-metrics.txt \
-            --section apple_speedtest_macos=apple-speedtest-macos-metrics.txt \
             --section segments_2ms=segments-2ms-metrics.txt \
             --section smb_segments_2ms=smb-segments-2ms-metrics.txt \
-            --section segments_macos=segments-macos-metrics.txt \
-            --section apple_segments_macos=apple-segments-macos-metrics.txt \
             --adjust lantest \
             --adjust smb_lantest \
             --adjust-exclude one_large_file \
             --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
             --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
-            --ratio speedtest_macos=speedtest_macos/apple_speedtest_macos:Netatalk-client/Apple \
             --ratio segments_2ms=segments_2ms/smb_segments_2ms:AFP/SMB \
-            --ratio segments_macos=segments_macos/apple_segments_macos:Netatalk-client/Apple \
             --ratio lantest=smb_lantest/lantest:SMB/AFP \
             --ratio-exclude avg_op_time
-      - name: Publish updated history to gh-pages
-        id: history-publish
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          # Another PR's dashboard may push between clone and push, and both
-          # runs modify the same YAML series, so a rebase could CONFLICT.
-          # On a rejected push, reset to the fresh remote head and re-run the
-          # merge script: the per-PR upsert is idempotent, so regenerating on
-          # top of the other run's history is always conflict-free.
-          cd gh-pages
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add perf-history/history.yml
-          git diff --cached --quiet && echo "No history change to commit" && exit 0
-          git commit -m "perf-history: metrics for PR ${PR_NUMBER}"
-          pushed=0
-          for attempt in 1 2 3; do
-            if git push origin gh-pages; then
-              pushed=1
-              break
-            fi
-            echo "gh-pages push rejected (attempt ${attempt}); regenerating on fresh head..."
-            sleep $((attempt * 3))
-            if ! git fetch origin gh-pages; then
-              echo "fetch failed (attempt ${attempt}); retrying push..."
-              continue
-            fi
-            git reset --hard origin/gh-pages
-            # Emit the regenerated fragments as this step's outputs: the
-            # dashboard comment prefers them over the pre-retry ones, so the
-            # posted deltas always match the history actually published.
-            perl ../.github/scripts/perf_history.pl \
-              --history perf-history/history.yml \
-              --pr "$PR_NUMBER" \
-              --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              --section lantest=../lantest-metrics.txt \
-              --section smb_lantest=../smb-lantest-metrics.txt \
-              --section speedtest=../speedtest-metrics.txt \
-              --section smb_speedtest=../smb-speedtest-metrics.txt \
-              --section speedtest_2ms=../speedtest-2ms-metrics.txt \
-              --section smb_speedtest_2ms=../smb-speedtest-2ms-metrics.txt \
-              --section speedtest_macos=../speedtest-macos-metrics.txt \
-              --section apple_speedtest_macos=../apple-speedtest-macos-metrics.txt \
-              --section segments_2ms=../segments-2ms-metrics.txt \
-              --section smb_segments_2ms=../smb-segments-2ms-metrics.txt \
-              --section segments_macos=../segments-macos-metrics.txt \
-              --section apple_segments_macos=../apple-segments-macos-metrics.txt \
-              --adjust lantest \
-              --adjust smb_lantest \
-              --adjust-exclude one_large_file \
-              --ratio speedtest=speedtest/smb_speedtest:AFP/SMB \
-              --ratio speedtest_2ms=speedtest_2ms/smb_speedtest_2ms:AFP/SMB \
-              --ratio speedtest_macos=speedtest_macos/apple_speedtest_macos:Netatalk-client/Apple \
-              --ratio segments_2ms=segments_2ms/smb_segments_2ms:AFP/SMB \
-              --ratio segments_macos=segments_macos/apple_segments_macos:Netatalk-client/Apple \
-              --ratio lantest=smb_lantest/lantest:SMB/AFP \
-              --ratio-exclude avg_op_time \
-              --github-output "$GITHUB_OUTPUT"
-            git add perf-history/history.yml
-            if git diff --cached --quiet; then
-              echo "No history change after regenerating on fresh head"
-              pushed=1
-              break
-            fi
-            git commit -m "perf-history: metrics for PR ${PR_NUMBER}"
-          done
-          [ "$pushed" = "1" ] || { echo "ERROR: gh-pages push failed after retries" >&2; exit 1; }
+      # A step that fails takes only its own piece out of the comment.
       - name: Render performance trend charts (PNG)
         id: trend-chart
+        if: ${{ !cancelled() }}
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          # The cross-PR trends from the merged history (the local file holds
-          # this PR's values whether or not the push needed retries), one per
-          # mount and one of the SMB/AFP ratio of every lantest row. The
-          # image markdown is emitted only on a successful render, so the
-          # comment degrades to no image instead of a broken link.
-          if [ ! -s gh-pages/perf-history/history.yml ]; then
-            echo "No history file yet; skipping trend charts" && exit 0
-          fi
+          # The cross-PR trends from the merged history, one per mount and
+          # one of the SMB/AFP ratio of every lantest row. The image markdown
+          # is emitted only on a successful render, so the comment degrades to
+          # no image instead of a broken link.
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             gnuplot-nox fonts-dejavu-core pngquant
@@ -952,7 +822,7 @@ jobs:
           SHORT_SHA="$(echo "$COMMIT_SHA" | cut -c1-7)"
           SUBTITLE="commit ${SHORT_SHA} · band: decaying min–max envelope · solid: rolling average (last 30 PRs)"
           if perl contrib/scripts/plot_perf_history.pl \
-            gh-pages/perf-history/history.yml \
+            history.yml \
             -o perf-trend \
             --title "Netatalk (AFP) FUSE mount Lantest — per-test runtime trend across PRs" \
             --subtitle "$SUBTITLE"
@@ -963,7 +833,7 @@ jobs:
             echo "image_md=[![Performance trend](${URL})](${URL})" >> "$GITHUB_OUTPUT"
           fi
           if perl contrib/scripts/plot_perf_history.pl \
-            gh-pages/perf-history/history.yml \
+            history.yml \
             -o perf-trend-smb \
             --prefix smb_lantest. \
             --title "Samba (SMB) CIFS mount Lantest — per-test runtime trend across PRs" \
@@ -978,7 +848,7 @@ jobs:
           # per test: a test above the parity line at 1.00 is faster on the
           # Netatalk client than on the CIFS mount.
           if perl contrib/scripts/plot_perf_history.pl \
-            gh-pages/perf-history/history.yml \
+            history.yml \
             -o perf-ratio \
             --ratio-prefix smb_lantest. \
             --title "Netatalk (AFP) FUSE mount Lantest — SMB/AFP runtime ratio per test across PRs" \
@@ -990,67 +860,52 @@ jobs:
             URL="https://netatalk.github.io/netatalk-client/perf-ratio/pr-${PR_NUMBER}.png"
             echo "ratio_image_md=[![SMB/AFP runtime ratio trend](${URL})](${URL})" >> "$GITHUB_OUTPUT"
           fi
-          # The publish action clones gh-pages itself; drop the history
-          # step's clone so the paths don't collide.
-          rm -rf gh-pages
       - name: Publish trend chart to gh-pages branch
-        if: ${{ steps.trend-chart.outputs.rendered == '1' }}
+        id: publish-trend
+        if: ${{ !cancelled() && steps.trend-chart.outputs.rendered == '1' }}
         uses: ./.github/actions/publish-gh-pages
         with:
           files: perf-trend.png
           dest-dir: perf-history
           commit-prefix: perf-history
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      # The first publish leaves its gh-pages clone behind.
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
       - name: Publish SMB trend chart to gh-pages branch
-        if: ${{ steps.trend-chart.outputs.smb_rendered == '1' }}
+        id: publish-smb-trend
+        if: ${{ !cancelled() && steps.trend-chart.outputs.smb_rendered == '1' }}
         uses: ./.github/actions/publish-gh-pages
         with:
           files: perf-trend-smb.png
           dest-dir: perf-history-smb
           commit-prefix: perf-history-smb
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
       - name: Publish ratio trend chart to gh-pages branch
-        if: ${{ steps.trend-chart.outputs.ratio_rendered == '1' }}
+        id: publish-ratio
+        if: ${{ !cancelled() && steps.trend-chart.outputs.ratio_rendered == '1' }}
         uses: ./.github/actions/publish-gh-pages
         with:
           files: perf-ratio.png
           dest-dir: perf-ratio
           commit-prefix: perf-ratio
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Drop the publish clone
-        run: rm -rf gh-pages
-      - name: Publish macOS speedtest chart to gh-pages branch
-        id: macos-chart
-        if: ${{ steps.speedtest-macos.outcome == 'success' }}
-        continue-on-error: true
-        uses: ./.github/actions/publish-gh-pages
-        with:
-          files: speedtest-macos.png
-          dest-dir: speedtest-macos
-          commit-prefix: speedtest-macos
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Find existing dashboard comment
-        id: find-comment
-        uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          body-includes: '<!-- perf-dashboard -->'
-      - name: Delete previous dashboard comment
-        if: ${{ steps.find-comment.outputs.comment-id != '' }}
+      # All of them: a run that could not delete one has left it.
+      - name: Delete the previous dashboard comments
+        if: ${{ !cancelled() }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            await github.rest.issues.deleteComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: Number('${{ steps.find-comment.outputs.comment-id }}')
+            const where = { owner: context.repo.owner, repo: context.repo.repo };
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...where,
+              issue_number: context.issue.number,
+              per_page: 100,
             });
+            for (const comment of comments) {
+              if (comment.user.login === 'github-actions[bot]' && comment.body.includes('<!-- perf-dashboard -->')) {
+                await github.rest.issues.deleteComment({ ...where, comment_id: comment.id });
+              }
+            }
       - name: Post performance dashboard comment
+        if: ${{ !cancelled() }}
         uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
         with:
           issue-number: ${{ github.event.pull_request.number }}
@@ -1062,6 +917,7 @@ jobs:
 
             Each test is a VFS Speedtest on a Netatalk (AFP) FUSE mount and a Samba (SMB) CIFS mount in the same container.
             A speedtest also runs on macOS at a 2 ms round trip, with the ratio to Apple's AFP client in the same run.
+            Appends results once a macOS runner is available.
 
             ## 🔥 Lantest on the Netatalk (AFP) FUSE mount - FlameGraph (afpfsd)
 
@@ -1092,12 +948,12 @@ jobs:
 
             ${{ needs.perfgraph-speedtest.result == 'success' && format('[![Speedtest throughput and AFP/SMB ratio, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
-            ${{ steps.history-publish.outputs.speedtest_inline || steps.history.outputs.speedtest_inline }}
+            ${{ steps.history.outputs.speedtest_inline }}
 
             <details>
             <summary>🔝 Throughputs per operation (vs. historical average)</summary>
 
-            ${{ steps.history-publish.outputs.speedtest_table || steps.history.outputs.speedtest_table }}
+            ${{ steps.history.outputs.speedtest_table }}
 
             </details>
 
@@ -1108,41 +964,22 @@ jobs:
 
             ${{ needs.perfgraph-speedtest-2ms.result == 'success' && format('[![Speedtest throughput and AFP/SMB ratio at a 2 ms round trip, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/speedtest-2ms/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-2ms/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
-            ${{ steps.history-publish.outputs.speedtest_2ms_inline || steps.history.outputs.speedtest_2ms_inline }}
+            ${{ steps.history.outputs.speedtest_2ms_inline }}
 
-            ${{ steps.history-publish.outputs.speedtest_2ms_table || steps.history.outputs.speedtest_2ms_table }}
+            ${{ steps.history.outputs.speedtest_2ms_table }}
 
             TCP segments per MiB of a 256 MiB file, at an MTU of 1,500. A full one holds 1,448 bytes of data, a short one fewer. Fewer segments are better.
 
-            ${{ steps.history-publish.outputs.segments_2ms_table || steps.history.outputs.segments_2ms_table }}
+            ${{ steps.history.outputs.segments_2ms_table || '_This run has no count of them._' }}
 
             </details>
 
             <details>
             <summary>📈 <b>2 ms round trip</b>: filesize sweep performance <b>(Netatalk-client/Apple on MacOS)</b></summary>
 
-            ${{ steps.macos-results.outcome != 'success' && '_No speedtest data from macOS in this run._' || '' }}
-
-            ${{ steps.macos-chart.outcome == 'success' && format('[![Speedtest throughput and Netatalk-client/Apple ratio at a 2 ms round trip on macOS](https://netatalk.github.io/netatalk-client/speedtest-macos/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-macos/pr-{0}.png)', github.event.pull_request.number) || '' }}
-
-            ${{ steps.history-publish.outputs.speedtest_macos_inline || steps.history.outputs.speedtest_macos_inline }}
-
-            ${{ steps.history-publish.outputs.speedtest_macos_table || steps.history.outputs.speedtest_macos_table }}
-
-            TCP segments per MiB of a 256 MiB file, at an MTU of 1,500. A full one holds 1,448 bytes of data, a short one fewer. Fewer segments are better.
-
-            ${{ steps.history-publish.outputs.segments_macos_table || steps.history.outputs.segments_macos_table }}
-
-            <details>
-            <summary>Apple's AFP client</summary>
-
-            ${{ steps.history-publish.outputs.apple_speedtest_macos_inline || steps.history.outputs.apple_speedtest_macos_inline }}
-
-            ${{ steps.history-publish.outputs.apple_speedtest_macos_table || steps.history.outputs.apple_speedtest_macos_table }}
-
-            ${{ steps.history-publish.outputs.apple_segments_macos_table || steps.history.outputs.apple_segments_macos_table }}
-
-            </details>
+            <!-- macos -->
+            _This commit has no figures from macOS yet: [its run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) adds them here once it has had a macOS runner._
+            <!-- /macos -->
 
             </details>
 
@@ -1151,21 +988,21 @@ jobs:
 
             ${{ needs.perfgraph-speedtest.result == 'success' && format('[![Speedtest throughput, Samba (SMB) CIFS mount](https://netatalk.github.io/netatalk-client/speedtest-smb/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-smb/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
-            ${{ steps.history-publish.outputs.smb_speedtest_inline || steps.history.outputs.smb_speedtest_inline }}
+            ${{ steps.history.outputs.smb_speedtest_inline }}
 
             <details>
             <summary>🔝 Throughputs per operation (vs. historical average)</summary>
 
-            ${{ steps.history-publish.outputs.smb_speedtest_table || steps.history.outputs.smb_speedtest_table }}
+            ${{ steps.history.outputs.smb_speedtest_table }}
 
             </details>
 
             <details>
             <summary>🔝 Throughputs per operation at a <b>2 ms round trip</b> (vs. historical average)</summary>
 
-            ${{ steps.history-publish.outputs.smb_speedtest_2ms_table || steps.history.outputs.smb_speedtest_2ms_table }}
+            ${{ steps.history.outputs.smb_speedtest_2ms_table }}
 
-            ${{ steps.history-publish.outputs.smb_segments_2ms_table || steps.history.outputs.smb_segments_2ms_table }}
+            ${{ steps.history.outputs.smb_segments_2ms_table }}
 
             </details>
 
@@ -1179,16 +1016,16 @@ jobs:
 
             ${{ needs.latencygraph-lantest.result == 'success' && format('[![Lantest latency, Netatalk (AFP) FUSE mount](https://netatalk.github.io/netatalk-client/lantest/pr-{0}.png)](https://netatalk.github.io/netatalk-client/lantest/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
-            ${{ steps.history-publish.outputs.lantest_inline || steps.history.outputs.lantest_inline }}
+            ${{ steps.history.outputs.lantest_inline }}
 
             <details>
             <summary>🐢 All operations (avg runtime, in test order, vs. historical average)</summary>
 
-            ${{ steps.history-publish.outputs.lantest_table || steps.history.outputs.lantest_table }}
+            ${{ steps.history.outputs.lantest_table }}
 
-            ${{ steps.trend-chart.outputs.ratio_image_md }}
+            ${{ steps.publish-ratio.outcome == 'success' && steps.trend-chart.outputs.ratio_image_md || '' }}
 
-            ${{ steps.trend-chart.outputs.image_md }}
+            ${{ steps.publish-trend.outcome == 'success' && steps.trend-chart.outputs.image_md || '' }}
 
             </details>
 
@@ -1197,15 +1034,161 @@ jobs:
 
             ${{ needs.latencygraph-lantest.result == 'success' && format('[![Lantest latency, Samba (SMB) CIFS mount](https://netatalk.github.io/netatalk-client/lantest-smb/pr-{0}.png)](https://netatalk.github.io/netatalk-client/lantest-smb/pr-{0}.png)', github.event.pull_request.number) || '' }}
 
-            ${{ steps.history-publish.outputs.smb_lantest_inline || steps.history.outputs.smb_lantest_inline }}
+            ${{ steps.history.outputs.smb_lantest_inline }}
 
             <details>
             <summary>🐢 All operations (avg runtime, in test order, vs. historical average)</summary>
 
-            ${{ steps.history-publish.outputs.smb_lantest_table || steps.history.outputs.smb_lantest_table }}
+            ${{ steps.history.outputs.smb_lantest_table }}
 
-            ${{ steps.trend-chart.outputs.smb_image_md }}
+            ${{ steps.publish-smb-trend.outcome == 'success' && steps.trend-chart.outputs.smb_image_md || '' }}
+
+            </details>
 
             </details>
 
+  # The macOS part of the comment. GitHub's macOS runners are often busy, so the
+  # comment does not wait for it.
+  macos-dashboard:
+    name: Performance Dashboard, macOS part
+    needs:
+      - macos
+      - perf-dashboard
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A step that fails takes only its own piece out of the comment.
+      - name: Begin with a part that has no figures
+        run: |
+          # GitHub cancels a job that has waited too long for a runner.
+          echo "_This commit has no figures from macOS: GitHub had no macOS runner free, or a job failed. [Its run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) says which, and \"Re-run failed jobs\" there adds the figures here._" > macos-part.md
+      - name: Download the macOS speedtest results
+        if: ${{ needs.macos.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: speedtest-macos
+          path: speedtest-macos
+      - name: Extract the metrics
+        id: metrics
+        if: ${{ needs.macos.result == 'success' }}
+        run: |
+          # $1 key prefix, $2 CSV, $3 metrics file
+          extract() {
+            awk -F, -v prefix="$1" -f .github/scripts/speedtest_metrics.awk "$2" > "$3"
+          }
+          extract speedtest_macos speedtest-macos/client.csv speedtest-metrics.txt
+          extract apple_speedtest_macos speedtest-macos/apple.csv apple-speedtest-metrics.txt
+          sed 's/^table|/&segments_macos./' speedtest-macos/segments-client.txt > segments-metrics.txt
+          sed 's/^table|/&apple_segments_macos./' speedtest-macos/segments-apple.txt > apple-segments-metrics.txt
+      - name: Merge the metrics into the history and publish it
+        id: history
+        if: ${{ needs.macos.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSHED_AT: ${{ github.event.pull_request.updated_at }}
+        run: |
+          bash .github/scripts/publish_history.sh \
+            --section speedtest_macos=speedtest-metrics.txt \
+            --section apple_speedtest_macos=apple-speedtest-metrics.txt \
+            --section segments_macos=segments-metrics.txt \
+            --section apple_segments_macos=apple-segments-metrics.txt \
+            --ratio speedtest_macos=speedtest_macos/apple_speedtest_macos:Netatalk-client/Apple \
+            --ratio segments_macos=segments_macos/apple_segments_macos:Netatalk-client/Apple
+      - name: Render the sweep's chart and the trend chart (PNG)
+        id: charts
+        if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gnuplot-nox fonts-dejavu-core pngquant
+          COMMIT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          SHORT_SHA="$(echo "$COMMIT_SHA" | cut -c1-7)"
+          perl contrib/scripts/plot_speedtest.pl speedtest-macos/client.csv \
+            -o speedtest-macos \
+            --title "Netatalk (AFP) Speedtest on macOS, 2 ms round trip — throughput" \
+            --subtitle "commit ${SHORT_SHA} · vfs_speedtest on the Netatalk (AFP) FSKit mount · 1 ms added each way on loopback · mean MB/s, shaded band = min–max" \
+            --ratio-below speedtest-macos/apple.csv \
+            --ratio-title "Netatalk-client/Apple throughput ratio, 2 ms round trip" \
+            --ratio-subtitle "mean MB/s on the Netatalk client's mount over the mount of Apple's AFP client in the same run · above 1.00 the Netatalk client is faster" \
+            --ylabel "Netatalk-client/Apple throughput ratio" \
+            --meta warmup=1
+          pngquant --force --ext .png speedtest-macos.png
+          echo "sweep_rendered=1" >> "$GITHUB_OUTPUT"
+          # The axis has every PR of the Linux sweep: one without macOS figures
+          # keeps its place, and the lines pass over it.
+          perl contrib/scripts/plot_perf_history.pl \
+            history.yml \
+            -o speedtest-macos-trend \
+            --prefix apple_speedtest_macos. \
+            --suffix _mean_mbs \
+            --ratio-prefix speedtest_macos. \
+            --axis-prefix speedtest_2ms. \
+            --title "Netatalk-client/Apple throughput ratio on macOS across PRs, 2 ms round trip" \
+            --subtitle "commit ${SHORT_SHA} · throughput of the Netatalk client over Apple's AFP client in the same run · above 1.00 the Netatalk client is faster" \
+            --ylabel "Netatalk-client/Apple throughput ratio"
+          pngquant --force --ext .png speedtest-macos-trend.png
+          echo "trend_rendered=1" >> "$GITHUB_OUTPUT"
+      - name: Publish the sweep's chart to gh-pages branch
+        id: publish-sweep
+        if: ${{ !cancelled() && steps.charts.outputs.sweep_rendered == '1' }}
+        uses: ./.github/actions/publish-gh-pages
+        with:
+          files: speedtest-macos.png
+          dest-dir: speedtest-macos
+          commit-prefix: speedtest-macos
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the trend chart to gh-pages branch
+        id: publish-trend
+        if: ${{ !cancelled() && steps.charts.outputs.trend_rendered == '1' }}
+        uses: ./.github/actions/publish-gh-pages
+        with:
+          files: speedtest-macos-trend.png
+          dest-dir: speedtest-macos-trend
+          commit-prefix: speedtest-macos-trend
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Write the macOS part
+        if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
+        env:
+          PART: |
+            ${{ steps.publish-sweep.outcome == 'success' && format('[![Speedtest throughput and Netatalk-client/Apple ratio at a 2 ms round trip on macOS](https://netatalk.github.io/netatalk-client/speedtest-macos/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-macos/pr-{0}.png)', github.event.pull_request.number) || '_The chart of this sweep was not published._' }}
+
+            ${{ steps.history.outputs.speedtest_macos_inline }}
+
+            ${{ steps.history.outputs.speedtest_macos_table }}
+
+            ${{ steps.publish-trend.outcome == 'success' && format('[![Netatalk-client/Apple throughput ratio on macOS across PRs](https://netatalk.github.io/netatalk-client/speedtest-macos-trend/pr-{0}.png)](https://netatalk.github.io/netatalk-client/speedtest-macos-trend/pr-{0}.png)', github.event.pull_request.number) || '' }}
+
+            TCP segments per MiB of a 256 MiB file, at an MTU of 1,500. A full one holds 1,448 bytes of data, a short one fewer. Fewer segments are better.
+
+            ${{ steps.history.outputs.segments_macos_table || '_This run has no count of them._' }}
+
+            <details>
+            <summary>Apple's AFP client</summary>
+
+            ${{ steps.history.outputs.apple_speedtest_macos_inline }}
+
+            ${{ steps.history.outputs.apple_speedtest_macos_table }}
+
+            ${{ steps.history.outputs.apple_segments_macos_table }}
+
             </details>
+        run: printf '%s\n' "$PART" > macos-part.md
+      - name: Put the macOS part into this commit's dashboard comment
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const update = require('./.github/scripts/update_dashboard.js');
+            await update({ github, context, core });

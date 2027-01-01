@@ -35,9 +35,10 @@ AFP client.
   server, on both systems, see "TCP segments of a file" below.
 - `.github/workflows/perf.yml`: the dashboard. One build job, four
   benchmark jobs (latency charts, the throughput charts on loopback as it
-  is and at a 2 ms round trip, flamegraph), the macOS job, which is
-  `macos.yml`'s, and one job that merges the metrics
-  into `perf-history/history.yml` on `gh-pages` and posts the comment. The
+  is and at a 2 ms round trip, flamegraph), and one job that merges the
+  metrics into `perf-history/history.yml` on `gh-pages` and posts the
+  comment. Beside them the macOS job, which is `macos.yml`'s, and one job
+  that adds its results later, see "The history and the comment" below. The
   comment shows the AFP mount with its ratio to the SMB run of the same
   container, AFP/SMB for throughput and SMB/AFP for runtime, so above 1.00
   the Netatalk client was the faster mount, and a chart of that ratio per
@@ -52,7 +53,9 @@ AFP client.
   charts draw a parity line at 1.00.
 - `.github/scripts/perf_history.pl`: merges a run's metrics into the
   history and writes the comment's tables and stats, with `--ratio` the
-  ratio columns and figures; `.github/actions/publish-gh-pages`: publishes
+  ratio columns and figures; `publish_history.sh` beside it: runs the merge
+  on the fresh history and publishes it; `update_dashboard.js`: puts the
+  macOS part into the comment; `.github/actions/publish-gh-pages`: publishes
   a chart as `<dir>/pr-<N>.<ext>` on `gh-pages`. The dashboard needs
   nothing from the netatalk repository beyond the server image.
 
@@ -212,7 +215,7 @@ on the container's loopback interface waits 1 ms (`tc` with `netem`),
 which adds 2 ms to each request and its reply on both mounts, about the
 round trip of a wireless local network. netem adds the delay alone: it
 sets no rate, its queue holds 100,000 packets, so it drops nothing, and
-the job's log ends with its counters. The dashboard runs the speedtest
+the job's log has its counters after the sweep. The dashboard runs the speedtest
 sweep both ways and keeps the two as separate series; the delayed run's
 chart and figures fold away below the loopback chart. The CNID store runs
 inside `afpd` (`sqlite`), so the two mounts' traffic is all that crosses the
@@ -224,7 +227,7 @@ loads on the runner. The workflow also raises the runner's receive backlog
 Both ends' CPUs release packets from the one netem queue, so a burst can
 reach TCP out of order, which a wire does not do. `AFP_LINK_CPU` names the one
 CPU, 0 to 31, that receives them all; the workflow names the servers', CPU 1.
-The job's log ends with the segments received out of order
+Beside those counters the log has the segments received out of order
 (`TcpExtTCPOFOQueue`).
 
 ## TCP segments of a file
@@ -272,6 +275,36 @@ client's TCP segments, as above. It has five minutes, as macFUSE can take very
 long to unmount a volume after heavy writes.
 
 A hosted runner can't load macFUSE's kernel extension, so the figures are FSKit's.
+
+## The history and the comment
+
+`perf-history/history.yml` on `gh-pages` holds a series for each metric, with
+one value a pull request: its newest. The averages in the comment take the
+newest 30 values of a series, and the file keeps 100. A trend chart leaves out a
+series that the newest three pull requests lack, as after a test was renamed.
+
+Every run of every pull request writes that file, and the runs overlap. So
+`publish_history.sh` merges on the fresh file and pushes, and where another run
+was first it starts over, up to ten times. git never merges the file. It
+depends on the values alone, whatever the order of the merges: the series are
+sorted by name, the values by the time of their commit's push and by pull
+request, and a merge replaces an older value of its own pull request and deletes
+nothing else.
+
+GitHub's macOS runners are often busy. The comment appears as soon as the Linux
+jobs are done, with a line in place of the macOS part. When the macOS job ends,
+`macos-dashboard` merges its sections, draws their charts and puts the part into
+the comment, if that is still the comment of the same commit. A newer push ends
+the whole run, its waiting macOS job too.
+
+GitHub cancels a job that has had no runner for 15 minutes or more, so in a
+shortage the macOS figures do not come by themselves. The part then links the run,
+where "Re-run failed jobs" tries again, as after a macOS job that failed.
+
+So a pull request can lack macOS figures. Its macOS series then have no value
+for it, and no run of another section ages them. The trend chart of the macOS
+part has the pull requests of the Linux sweep on its axis: one without macOS
+figures keeps its place, and the lines go from the nearest point to the next.
 
 ## Repository settings the dashboard needs
 
