@@ -58,15 +58,20 @@ RUN meson install --destdir=/staging/ -C build \
 
 FROM ${BASE_IMAGE} AS deploy
 
-# tc delays the loopback link for a run that asks for it.
+# tc delays the loopback link for a run that asks for it; ethtool and tcpdump
+# serve the count of its TCP segments.
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
-&&  apt-get install --yes --no-install-recommends iproute2 \
+&&  apt-get install --yes --no-install-recommends \
+    ethtool \
+    iproute2 \
+    tcpdump \
 &&  rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /staging/ /
 # The loader's cache gains the client's library.
 RUN ldconfig
 COPY test/perf/entrypoint.sh /entrypoint_perf.sh
+COPY test/perf/count_segments.sh /count_segments.sh
 
 ENTRYPOINT ["/bin/sh", "/entrypoint_perf.sh"]

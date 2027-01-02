@@ -33,6 +33,8 @@ On macOS, macFUSE (5.1.3 or later) is recommended for the FUSE client.
 
 macFUSE can be installed from [https://macfuse.github.io/](the macFUSE website) or via Homebrew.
 Follow the instructions to install the macFUSE software and kernel extension.
+On macOS 26 and later, macFUSE 5.5.0 or later can also mount without the kernel extension:
+see *macOS with Homebrew* in docs/installation.md.
 
 Note that macFUSE 5.1.2 and earlier has a bug that prevents writing extended attributes,
 which can lead to errors when copying files to the FUSE mount in the Finder.

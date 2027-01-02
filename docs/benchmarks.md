@@ -17,10 +17,9 @@ a server measured through a mount can be compared.
 ## Building
 
 The tools are built with the `with-testsuite` meson option, the flag the
-Netatalk server uses for its own test suite. It is off by default and takes
-effect on Linux only, because the tools create files with `mknod(2)` and
-copy with `copy_file_range(2)`. They install beside the other Netatalk Client
-programs
+Netatalk server uses for its own test suite. It is off by default. On Linux it
+builds both tools, and on macOS `vfs_speedtest`; it has no effect on other
+systems. They install beside the other Netatalk Client programs
 with the manual pages `vfs_lantest(1)` and `vfs_speedtest(1)`:
 
 ```sh
@@ -67,7 +66,7 @@ vfs_lantest -c -n 20 -P /mnt/afpfs > lantest.csv
 one file size or across a sweep of sizes, with one warmup run and N measured
 runs per size and operation. `Read`, `Write` and `Copy` move the data through
 user space one chunk at a time; `ServerCopy` hands the whole file to
-`copy_file_range(2)`.
+`copy_file_range(2)`, which macOS does not have.
 
 Options: `-P directory` (required), `-f operations` (default Write),
 `-n runs` (default 1), `-W warmup` (default 1), `-d MiB` (one size, default 64)
@@ -87,7 +86,8 @@ the kernel's page cache and read-ahead and through whatever the client behind
 the mount holds or asks ahead. Two rules keep the kernel's cache from
 answering for the filesystem: a timed write ends with the file's `close`,
 which sends what the kernel or the client still holds, and a timed read
-starts after `posix_fadvise(2)` has dropped the file's cached pages.
+starts after `posix_fadvise(2)`, or on macOS `msync(2)`, has dropped the file's
+cached pages.
 
 `copy_file_range(2)` stands in for a server-side copy. An SMB3 server runs it
 as a server-side copy and an NFS 4.2 server as a `COPY`; a FUSE filesystem
@@ -138,5 +138,6 @@ perl contrib/scripts/plot_speedtest.pl speedtest.csv -o speedtest
 
 The Netatalk Client performance dashboard runs both tools on every pull
 request, on a FUSE mount of a Netatalk volume and on a CIFS mount of a Samba
-share of the same directory; the container is described in
+share of the same directory. On macOS it runs `vfs_speedtest` on a mount by the
+Netatalk Client and on one by Apple's AFP client. Both runs are described in
 [test/perf/README.md](https://github.com/Netatalk/netatalk-client/blob/main/test/perf/README.md).

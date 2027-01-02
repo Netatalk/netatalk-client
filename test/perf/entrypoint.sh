@@ -27,8 +27,14 @@
 #   AFP_SUBTESTS         speed operations (default Read,Write,Copy,ServerCopy)
 #   AFP_VERSION_LABEL    AFP version the mount requests (default 3.4)
 #   AFP_TEST_CPUS        taskset list for afpfsd and the benchmark
+#   AFP_READ_AHEAD_KB    the AFP mount's kernel read-ahead in KiB, set as root
+#                        after the mount (default: the kernel's)
 #   AFP_TEST_DELAY_MS    ms each packet waits on loopback, decimals allowed
 #                        (default none; needs the host's sch_netem)
+#   AFP_LINK_CPU         the CPU, 0 to 31, that receives each packet of the
+#                        delayed loopback (default: the CPU releasing it)
+#   AFP_COUNT_SEGMENTS   after the suite, count the TCP segments of a file each
+#                        way at Ethernet's MTU -> /results/segments-<mount>.txt
 #   TEST_FLAGS           flags placed before the benchmark's own
 #   FLAMEGRAPH           profile afpfsd; PERF_FREQ sets the rate (907 Hz)
 #   SMB_PORT             smbd port (default 445)
@@ -45,6 +51,8 @@ SERVER_PIN=""
 PIN=""
 PERF_PID=""
 RC=0
+# netem's queue, in packets: its default of 1000 can drop packets in flight
+NETEM_LIMIT=100000
 
 fatal() {
     echo "FATAL: $*" >&2
@@ -108,6 +116,7 @@ stop_profiling() {
 
 mount_afp() {
     mkdir -p "$AFP_MNT"
+    rm -f /tmp/afpfsd.log
     # The manager logs this line after its socket listens; afpc probed
     # before that would start a second, unpinned manager of its own.
     # shellcheck disable=SC2086
@@ -118,6 +127,12 @@ mount_afp() {
         -f "${AFP_VERSION_LABEL:-3.4}" "127.0.0.1:$SHARE_NAME" "$AFP_MNT" >&2 \
         || fatal "AFP mount failed"
     mountpoint -q "$AFP_MNT" || fatal "$AFP_MNT is not a mount"
+
+    if [ -n "${AFP_READ_AHEAD_KB:-}" ]; then
+        ra="/sys/class/bdi/$(mountpoint -d "$AFP_MNT")/read_ahead_kb"
+        echo "$AFP_READ_AHEAD_KB" > "$ra" || fatal "cannot write $ra"
+        echo "*** AFP mount's read-ahead: $(cat "$ra") KiB" >&2
+    fi
 }
 
 unmount_afp() {
@@ -189,6 +204,28 @@ run_suite() {
     [ "$rc" -eq 0 ] || RC=$rc
 }
 
+# The TCP segments of a file on the mount named $1, which it makes for that, as a
+# connection keeps the segment size that it began with.
+count_on() {
+    name="$1"
+    port=548
+    mnt="$AFP_MNT"
+    counted=0
+
+    if [ "$name" = smb ]; then
+        port="$SMB_PORT"
+        mnt="$SMB_MNT"
+    fi
+
+    ip link set lo mtu 1500
+    ethtool -K lo tso off gso off gro off > /dev/null
+    "mount_$name"
+    sh /count_segments.sh "$mnt" "${NETATALK_SHARE_DIR:-/mnt/afpshare}" "$port" \
+        > "$RESULTS/segments-$name.txt" || counted=$?
+    "unmount_$name"
+    return "$counted"
+}
+
 case "${TESTSUITE:-}" in
     lan) STEM=lantest ;;
     speed) STEM=speedtest ;;
@@ -218,9 +255,16 @@ wait_for 30 afp_listening 548 127.0.0.1 || fatal "the AFP server did not start"
 # Both mounts reach their server over loopback, and so would a CNID daemon:
 # the delay is the link's alone with the CNID store in afpd.
 if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
-    tc qdisc add dev lo root netem delay "${AFP_TEST_DELAY_MS}ms" \
+    tc qdisc add dev lo root netem limit "$NETEM_LIMIT" delay "${AFP_TEST_DELAY_MS}ms" \
         || fatal "no delay on the loopback link; the host kernel needs the sch_netem module"
-    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way" >&2
+
+    # Both ends' CPUs release packets, so a burst can arrive out of order.
+    if [ -n "${AFP_LINK_CPU:-}" ]; then
+        printf '%x\n' "$((1 << AFP_LINK_CPU))" > /sys/class/net/lo/queues/rx-0/rps_cpus \
+            || fatal "no receiving CPU $AFP_LINK_CPU on the loopback link; it must be one of the machine's CPUs 0 to 31"
+    fi
+
+    echo "*** loopback link: ${AFP_TEST_DELAY_MS} ms each way${AFP_LINK_CPU:+, received on CPU $AFP_LINK_CPU}" >&2
 fi
 
 for m in ${MOUNTS:-afp}; do
@@ -248,5 +292,22 @@ for m in ${MOUNTS:-afp}; do
             ;;
     esac
 done
+
+if [ "${AFP_TEST_DELAY_MS:-0}" != 0 ]; then
+    echo "*** loopback link's counters:" >&2
+    tc -s qdisc show dev lo >&2
+    nstat -az TcpExtTCPOFOQueue >&2
+fi
+
+# The suite's figures stand without the count: one that fails ends its subshell
+# alone, and leaves an empty file.
+if [ -n "${AFP_COUNT_SEGMENTS:-}" ]; then
+    for m in ${MOUNTS:-afp}; do
+        (count_on "$m") || {
+            echo "WARNING: the TCP segments on the $m mount were not counted" >&2
+            : > "$RESULTS/segments-$m.txt"
+        }
+    done
+fi
 
 exit "$RC"

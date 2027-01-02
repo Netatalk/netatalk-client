@@ -6,15 +6,6 @@ vfs_common = static_library(
     c_args: cflags,
 )
 
-vfs_lantest = executable(
-    'vfs_lantest',
-    sources: ['vfs_lantest.c'],
-    c_args: cflags,
-    dependencies: m_dep,
-    link_with: vfs_common,
-    install: true,
-)
-
 vfs_speedtest = executable(
     'vfs_speedtest',
     sources: ['vfs_speedtest.c'],
@@ -23,8 +14,20 @@ vfs_speedtest = executable(
     link_with: vfs_common,
     install: true,
 )
+perf_tools = [vfs_speedtest]
 
-foreach tool : [vfs_lantest, vfs_speedtest]
+if host_os == 'linux'
+    perf_tools += executable(
+        'vfs_lantest',
+        sources: ['vfs_lantest.c'],
+        c_args: cflags,
+        dependencies: m_dep,
+        link_with: vfs_common,
+        install: true,
+    )
+endif
+
+foreach tool : perf_tools
     test(
         tool.name() + ' CSV layout',
         find_program('perl'),

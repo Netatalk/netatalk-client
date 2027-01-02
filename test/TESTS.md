@@ -182,6 +182,20 @@ On macOS with macFUSE, use:
 /sbin/umount ./afpfs_mnt
 ```
 
+### Running the FSKit test on macOS
+
+`test_macos_fskit.t` mounts through macFUSE's FSKit back end. It needs macOS 26, macFUSE 5.5.0 or later with
+its file system extension switched on, and a Netatalk server on the same Mac with a volume that guests may
+write. `AFP_TEST_SHARE_DIR` names the volume's folder:
+
+```sh
+AFP_TEST_SHARE_DIR=/path/to/share prove test_macos_fskit.t
+```
+
+Use an empty volume, as the test leaves its files there, about 180 MB. Unmount every volume of the client
+first, as it ends the mount daemons. With `AFP_TEST_FSKIT_OFF=1` it tests only that a mount is refused while
+the extension is switched off. The workflow `macos.yml` runs both on a hosted runner.
+
 ---
 
 ## Performance tests
@@ -189,5 +203,6 @@ On macOS with macFUSE, use:
 `test/perf/` holds `vfs_lantest` and `vfs_speedtest`, the `afp_lantest` and `afp_speedtest` workloads
 issued as POSIX file operations on any mounted filesystem, and the container the performance dashboard
 runs them in, on a FUSE mount of a Netatalk volume and on a CIFS mount of a Samba share of the same
-directory; see [test/perf/README.md](perf/README.md). On Linux with `-Dwith-testsuite=true`, `meson test` runs both
-tools against a temporary directory to check their CSV layouts and cleanup.
+directory. On macOS the dashboard runs `vfs_speedtest` on a mount by this client beside one by Apple's AFP client.
+See [test/perf/README.md](perf/README.md). With `-Dwith-testsuite=true`, `meson test` runs the tools against a temporary
+directory to check their CSV layouts and cleanup. macOS has `vfs_speedtest` alone.

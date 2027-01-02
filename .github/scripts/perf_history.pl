@@ -24,9 +24,8 @@
 # where render is "table" (a row in the section's markdown table) or
 # "inline" (a bold run-on stat for the section header). Keys are free-form
 # and self-describing (e.g. lantest.creating_2000_files.mean_ms); a renamed
-# test simply starts a new key, and the old key is pruned automatically
-# once it stops receiving entries, so nothing is positional and metrics
-# can be added, renamed or dropped at any time.
+# test simply starts a new key, so nothing is positional and metrics can be
+# added, renamed or dropped at any time.
 #
 # The history file is a YAML mapping of key -> list of {pr, ts, value}
 # entries. Each PR holds at most one entry per key: a re-run of the same PR
@@ -35,6 +34,11 @@
 # historical stats for the delta exclude the current PR's own entry and
 # cover only the newest 30 stored values, so the baseline follows recent
 # performance instead of averaging the whole stored series.
+#
+# Runs of several PRs merge into the file at the same time, in any order. So
+# the file depends on the entries alone: the keys are sorted, the entries of a
+# key by time and PR, and of two entries of one PR the later one stays. The time
+# is the run's own, the same at every try of its merge. Nothing else is deleted.
 #
 # The YAML reader/writer below handles exactly the shape this script
 # writes (block mapping of block sequences of flat mappings); anything it
@@ -90,11 +94,6 @@ my $MAX_ENTRIES_PER_METRIC = 100;
 # an accepted performance change becomes the new baseline within weeks
 # rather than being diluted by the full 100-entry series.
 my $HIST_STATS_WINDOW = 30;
-
-# A key with no entry in its group's most recent runs (distinct PRs) is
-# obsolete — its test was renamed or removed — and gets pruned. Three runs
-# of grace keep a test that merely skipped a run or two alive.
-my $PRUNE_GRACE_RUNS = 3;
 
 # Parse pipe-separated metric lines; skip anything malformed.
 sub load_metrics {
@@ -169,6 +168,12 @@ sub _yaml_quote {
     return "'$s'";
 }
 
+# The entries of a key in the file's order: by time, then by PR.
+sub in_order {
+    my %ts = map { $_ => $_->{ts} // '' } @_;
+    return sort { $ts{$a} cmp $ts{$b} || $a->{pr} <=> $b->{pr} } @_;
+}
+
 # Write the history in the shape load_history reads, keys without entries
 # left out.
 sub save_history {
@@ -179,7 +184,7 @@ sub save_history {
     for my $key (sort keys %$hist) {
         next unless @{$hist->{$key}};
         print $fh _yaml_quote($key) . ":\n";
-        for my $e (@{$hist->{$key}}) {
+        for my $e (in_order(@{$hist->{$key}})) {
             print $fh "- pr: $e->{pr}\n";
             print $fh "  ts: " . _yaml_quote($e->{ts} // '') . "\n";
             print $fh "  value: $e->{value}\n";
@@ -309,49 +314,16 @@ sub parse_ratios {
     return \%ratio;
 }
 
-# Replace or append the PR's entry for a key, keeping the newest
-# $MAX_ENTRIES_PER_METRIC.
+# Put the PR's entry for a key in the place of its earlier one, keeping the
+# newest $MAX_ENTRIES_PER_METRIC. An older run that merges late changes nothing.
 sub upsert {
     my ($hist, $key, $pr, $ts, $value) = @_;
-    my @entries = grep { $_->{pr} ne $pr } @{$hist->{$key} // []};
-    push @entries, {pr => $pr, ts => $ts, value => $value};
+    my @entries = @{$hist->{$key} // []};
+    return if grep { $_->{pr} eq $pr && ($_->{ts} // '') gt $ts } @entries;
+    @entries = in_order((grep { $_->{pr} ne $pr } @entries), {pr => $pr, ts => $ts, value => $value});
     splice @entries, 0, @entries - $MAX_ENTRIES_PER_METRIC
       if @entries > $MAX_ENTRIES_PER_METRIC;
     $hist->{$key} = \@entries;
-}
-
-# Prune obsolete keys after the current run's rows have been upserted.
-# When a test is renamed or removed, its old key stops receiving entries
-# while the rest of its group (keys sharing the first dot-separated
-# segment, e.g. "lantest") moves on; without pruning the dead key stays in
-# the history — and in every future trend-chart legend — forever, since
-# the per-key entry cap only trims keys that still receive data. A key
-# with no entry in its group's $PRUNE_GRACE_RUNS most recent runs
-# (distinct PRs, ranked by their newest timestamp) is dropped. Only groups
-# with rows in the current run are examined: a section whose CI job failed
-# contributes no rows, and its keys must not age toward pruning on another
-# section's clock.
-sub prune_stale {
-    my ($hist, $rows) = @_;
-    my %groups = map { ((split /\./, $_->[1], 2)[0]) => 1 } @$rows;
-    for my $group (keys %groups) {
-        my @keys = grep { (split /\./, $_, 2)[0] eq $group } keys %$hist;
-        my %pr_ts;
-        for my $key (@keys) {
-            for my $e (@{$hist->{$key}}) {
-                my $ts = $e->{ts} // '';
-                $pr_ts{$e->{pr}} = $ts
-                  if !exists $pr_ts{$e->{pr}} || $ts gt $pr_ts{$e->{pr}};
-            }
-        }
-        my @recent =
-          (sort { $pr_ts{$b} cmp $pr_ts{$a} } keys %pr_ts)[0 .. $PRUNE_GRACE_RUNS - 1];
-        my %recent = map { $_ => 1 } grep {defined} @recent;
-        for my $key (@keys) {
-            delete $hist->{$key}
-              unless grep { $recent{$_->{pr}} } @{$hist->{$key}};
-        }
-    }
 }
 
 # Median of a list, undef for an empty one.
@@ -537,7 +509,6 @@ sub main {
 
     open my $out, '>>:encoding(UTF-8)', $github_output
       or die "cannot append $github_output: $!\n";
-    my @all_rows;
     for my $section (@loaded) {
         my ($name, $rows) = @$section;
         my ($table_md, $inline_md) =
@@ -546,11 +517,9 @@ sub main {
         write_output($out, "${name}_table",  $table_md);
         write_output($out, "${name}_inline", $inline_md);
         upsert($hist, $_->[1], $pr, $timestamp, $_->[4]) for @$rows;
-        push @all_rows, @$rows;
     }
     close $out;
 
-    prune_stale($hist, \@all_rows);
     save_history($history_path, $hist);
     return 0;
 }

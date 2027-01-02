@@ -44,7 +44,7 @@
 #     plot_perf_history.pl HISTORY.yml [-o OUTPUT_BASENAME] [--title TITLE]
 #                          [--subtitle SUBTITLE] [--prefix KEY_PREFIX]
 #                          [--suffix KEY_SUFFIX] [--ratio-prefix KEY_PREFIX]
-#                          [--ylabel LABEL]
+#                          [--axis-prefix KEY_PREFIX] [--ylabel LABEL]
 #
 # Only keys matching PREFIX...SUFFIX are plotted (defaults: "lantest." and
 # ".mean_ms", i.e. the dashboard's per-test table metrics; the inline
@@ -61,6 +61,13 @@
 # envelopes, over a thick black line at 1.00, the parity between the two
 # runs; the orientation decides which side of the line is faster, which
 # --ylabel should say.
+#
+# A series that the newest three PRs of all the chosen ones lack is left out:
+# its test was renamed or removed.
+#
+# With --axis-prefix the axis also has every PR of the series under
+# AXIS_PREFIX, for series that many PRs lack: such a PR keeps its place, and
+# a line goes over it, from the nearest point before it to the nearest after.
 
 use strict;
 use warnings;
@@ -73,6 +80,9 @@ my $BACKGROUND_COLOR = '#F6F8FA';
 # row per test series.
 my $WIDTH_PX  = 1430;
 my $HEIGHT_PX = 780;
+
+# A series needs a point in one of this many newest PRs to be drawn.
+my $NEWEST_PRS = 3;
 
 # One stable color per series, assigned in legend order. Tab10 first, then
 # its pastel pairs and a few darker reserves so ~22 lantest tests stay
@@ -106,6 +116,14 @@ my @SHORT_LABELS = (
                     ['mixed_cache_operations'    => 'Mixed cache'],
                     ['deep_path_traversal'       => 'Deep traverse'],
                     ['cache_validation'          => 'Cache validate'],
+                    ['read.peak_mean'            => 'Read peak'],
+                    ['read.avg_mean'             => 'Read avg'],
+                    ['write.peak_mean'           => 'Write peak'],
+                    ['write.avg_mean'            => 'Write avg'],
+                    ['servercopy.peak_mean'      => 'ServerCopy peak'],
+                    ['servercopy.avg_mean'       => 'ServerCopy avg'],
+                    ['copy.peak_mean'            => 'Copy peak'],
+                    ['copy.avg_mean'             => 'Copy avg'],
 );
 
 # Map a metric key to a short legend label, falling back to the key's
@@ -175,22 +193,23 @@ sub gp_quote {
     return $s;
 }
 
-# Global PR order: unique PRs across all selected series, sorted by the
-# earliest timestamp any series recorded for them (ISO 8601 sorts
+# Global PR order: unique PRs across all selected series and the axis's,
+# sorted by the latest timestamp any of them recorded (ISO 8601 sorts
 # lexically), so every series shares one x position per PR even when a
-# series is missing some PRs.
+# series is missing some PRs. A PR can have older values too, of a test
+# that it has since renamed.
 sub pr_positions {
-    my ($series) = @_;
-    my %first_ts;
-    for my $entries (values %$series) {
+    my ($series, $axis) = @_;
+    my %last_ts;
+    for my $entries (values %$series, values %$axis) {
         for my $e (@$entries) {
             my $ts = $e->{ts} // '';
-            $first_ts{$e->{pr}} = $ts
-              if !exists $first_ts{$e->{pr}} || $ts lt $first_ts{$e->{pr}};
+            $last_ts{$e->{pr}} = $ts
+              if !exists $last_ts{$e->{pr}} || $ts gt $last_ts{$e->{pr}};
         }
     }
-    my @prs = sort { ($first_ts{$a} cmp $first_ts{$b}) || ($a <=> $b) }
-      keys %first_ts;
+    my @prs = sort { ($last_ts{$a} cmp $last_ts{$b}) || ($a <=> $b) }
+      keys %last_ts;
     my %pos = map { $prs[$_] => $_ } 0 .. $#prs;
     return (\@prs, \%pos);
 }
@@ -199,7 +218,8 @@ sub pr_positions {
 # has in the runtime chart.
 my $PARITY_COLOR = '#000000';
 
-# $opts: ratio => 1 for a ratio chart, ylabel => the y-axis label.
+# $opts: ratio => 1 for a ratio chart, ylabel => the y-axis label, axis => the
+# series whose PRs the axis has too.
 sub plot {
     my ($series, $out_base, $title, $subtitle, $opts) = @_;
     my @keys = sort { short_label($a) cmp short_label($b) || $a cmp $b }
@@ -210,8 +230,9 @@ sub plot {
     }
     my $ratio = $opts->{ratio};
 
-    my ($prs, $pos) = pr_positions($series);
-    my $n = scalar @$prs;
+    my ($prs, $pos) = pr_positions($series, $opts->{axis});
+    my $n    = scalar @$prs;
+    my %held = map { $_->{pr} => 1 } map { @{$series->{$_}} } @keys;
 
     # Per-step decay factor for the envelope edges: after a new extreme,
     # each subsequent in-band PR moves the edge this fraction of its
@@ -375,8 +396,9 @@ sub plot {
     push @header, $subtitle if defined $subtitle && $subtitle ne '';
     push @header,
       sprintf(
-              'Tests: %d · PRs: %d (#%s … #%s)',
-              scalar(@keys), $n, $prs->[0], $prs->[-1]
+              'Tests: %d · PRs: %d (#%s … #%s)%s',
+              scalar(@keys), $n, $prs->[0], $prs->[-1],
+              keys %held < $n ? sprintf(', %d with data', scalar keys %held) : ''
       );
     my $header = gp_quote(join("\n", @header));
 
@@ -451,6 +473,7 @@ sub main {
     my $prefix   = 'lantest.';
     my $suffix   = '.mean_ms';
     my $ratio_prefix;
+    my $axis_prefix;
     my $ylabel;
     GetOptions(
                'o|output=s'     => \$output,
@@ -459,11 +482,12 @@ sub main {
                'prefix=s'       => \$prefix,
                'suffix=s'       => \$suffix,
                'ratio-prefix=s' => \$ratio_prefix,
+               'axis-prefix=s'  => \$axis_prefix,
                'ylabel=s'       => \$ylabel,
       )
       or die "usage: plot_perf_history.pl HISTORY.yml [-o BASENAME] "
       . "[--title T] [--subtitle S] [--prefix P] [--suffix S] "
-      . "[--ratio-prefix P] [--ylabel L]\n";
+      . "[--ratio-prefix P] [--axis-prefix P] [--ylabel L]\n";
     my $input = shift @ARGV
       or die "missing input history YAML (perf_history.pl output)\n";
     $ylabel //=
@@ -494,7 +518,17 @@ sub main {
         } @{$hist->{$key}};
         $series{$key} = [map { {pr => $_->{pr}, ts => $_->{ts}, value => $num{$_->{pr}}{value} / $_->{value}} } @both];
     }
-    return plot(\%series, $output, $title, $subtitle, {ratio => defined $ratio_prefix, ylabel => $ylabel})
+    my ($prs) = pr_positions(\%series, {});
+    my @newest = reverse @$prs;
+    splice @newest, $NEWEST_PRS if @newest > $NEWEST_PRS;
+    my %newest = map { $_ => 1 } @newest;
+    for my $key (keys %series) {
+        delete $series{$key} unless grep { $newest{$_->{pr}} } @{$series{$key}};
+    }
+    my %axis = map { $_ => $hist->{$_} } grep { defined $axis_prefix && index($_, $axis_prefix) == 0 } keys %$hist;
+    return
+      plot(\%series, $output, $title, $subtitle,
+           {ratio => defined $ratio_prefix, ylabel => $ylabel, axis => \%axis})
       ? 0
       : 1;
 }

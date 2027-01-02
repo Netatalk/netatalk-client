@@ -1399,7 +1399,8 @@ static void mount_afpfs_usage(void)
  * @brief Build the mount request of mount_afpfs from its command line
  *
  * Takes an AFP URL and a mount point after -o options; attr_timeout,
- * entry_timeout and negative_timeout go to libfuse, which parses them.
+ * entry_timeout, negative_timeout and, on macOS, backend go to libfuse, which
+ * parses them.
  *
  * @param[in] argc  argument count
  * @param[in] argv  mount_afpfs's arguments
@@ -1510,6 +1511,9 @@ static int handle_mount_afpfs(int argc, char *argv[])
                 }
             } else if (strncmp(command, "attr_timeout=", 13) == 0
                        || strncmp(command, "entry_timeout=", 14) == 0
+#ifdef __APPLE__
+                       || strncmp(command, "backend=", 8) == 0
+#endif
                        || strncmp(command, "negative_timeout=", 17) == 0) {
                 size_t used = strlen(req->fuse_options);
                 int n = snprintf(req->fuse_options + used,

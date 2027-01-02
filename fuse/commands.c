@@ -30,6 +30,7 @@
 #include <getopt.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <getopt.h>
 #include <signal.h>
@@ -49,12 +50,30 @@
 #include "fuse_error.h"
 #include "fuse_fs.h"
 #include "fuse_ipc.h"
+#include "macfuse.h"
 
 #if defined(__APPLE__)
-#define FUSE_DEVICE "/dev/macfuse0"
+#define FUSE_DEVICE MACFUSE_DEVICE
+/* macOS has nothing to allow until something has tried to load the extension. */
+#define HOW_TO_ALLOW \
+    "run /Library/Filesystems/macfuse.fs/Contents/Resources/load_macfuse and " \
+    "allow it in System Settings, Privacy & Security"
+/* The end of a message that says why there is no mount */
+#define ALLOW_EXTENSION \
+    ". To mount through macFUSE's kernel extension, " HOW_TO_ALLOW
 #else
 #define FUSE_DEVICE "/dev/fuse"
+#define HOW_TO_ALLOW ""
+#define ALLOW_EXTENSION ""
 #endif
+
+/* The longest wait for a mount's start, in seconds */
+#define START_WAIT 5
+/* FSKit workaround (macfuse/macfuse#1132): macFUSE can take ten seconds to
+ * refuse an FSKit mount. */
+#define FSKIT_START_WAIT 15
+/* The step of the wait for an FSKit mount's volume, in nanoseconds */
+#define VOLUME_WAIT_STEP 10000000L
 
 #define AFPFSD_CLIENT_INCOMING_BUF \
     (sizeof(struct afpfsd_ipc_mount_request) + 1U)
@@ -251,12 +270,16 @@ struct start_fuse_thread_arg {
     int fuse_result;
     int fuse_errno;
     int changeuid;
+    /* The mount goes through macFUSE's FSKit back end */
+    int fskit;
     char fuse_options[AFPFSD_IPC_FUSE_OPTIONS_LEN];
     /* The mount command and the mount's thread, which writes its result as
      * the mount ends, long after the command has returned */
     int holders;
     /* The command stopped waiting, leaving a failed start to the thread */
     int abandoned;
+    /* FUSE's loop has returned; startup_mutex guards both flags */
+    int ended;
 };
 
 /*!
@@ -288,11 +311,41 @@ static int end_fuse_thread(struct start_fuse_thread_arg *arg, int result,
     arg->fuse_result = result;
     arg->fuse_errno = error;
     volume->starting = 0;
+    arg->ended = 1;
     abandoned = arg->abandoned;
     pthread_cond_signal(&volume->startup_condition_cond);
     pthread_mutex_unlock(&volume->startup_mutex);
     start_fuse_thread_release(arg);
     return abandoned;
+}
+
+/*!
+ * @brief Wait until an FSKit mount's volume is there or FUSE's loop has returned
+ *
+ * FSKit workaround (macfuse/macfuse#1227, closed: it is by design): macFUSE
+ * calls afp_init(), which ends the start, before the volume is mounted, and has
+ * no call that says when it is. So this looks for it in the mount table.
+ *
+ * @param[in] arg    the start, its volume's startup_mutex held
+ * @param[in] until  the end of the wait, in seconds
+ * @returns 0, or ETIMEDOUT
+ */
+static int await_volume(const struct start_fuse_thread_arg *arg, time_t until)
+{
+    const struct timespec step = { 0, VOLUME_WAIT_STEP };
+    struct afp_volume *volume = arg->volume;
+
+    while (!arg->ended && !macfuse_volume_on(volume->mountpoint)) {
+        if (time(NULL) >= until) {
+            return ETIMEDOUT;
+        }
+
+        pthread_mutex_unlock(&volume->startup_mutex);
+        nanosleep(&step, NULL);
+        pthread_mutex_lock(&volume->startup_mutex);
+    }
+
+    return 0;
 }
 
 /*
@@ -421,6 +474,13 @@ static void *start_fuse_thread(void *other)
         fuseargv[fuseargc] = "-o";
         fuseargc++;
         fuseargv[fuseargc] = arg->fuse_options;
+        fuseargc++;
+    }
+
+    if (arg->fskit) {
+        /* FSKit workaround (no issue yet): last, as macFUSE's allow_other
+         * clears quiet, without which a refused mount waits for a dialog. */
+        fuseargv[fuseargc] = "-obackend=fskit,quiet";
         fuseargc++;
     }
 
@@ -716,20 +776,87 @@ static unsigned char process_status(struct afpfsd_client * c)
 }
 
 /*!
+ * @brief Choose between macFUSE's kernel extension and FSKit for a mount
+ *
+ * A mount whose FUSE options name a back end gets that one. For any other,
+ * FSKit takes the place of an extension that is missing.
+ *
+ * @param[in,out] c        the client, told where FSKit takes that place
+ * @param[in]     options  the mount's FUSE options
+ * @returns 1 for an FSKit mount, else 0
+ */
+static int choose_backend(struct afpfsd_client *c, const char *options)
+{
+    if (macfuse_names_fskit(options)) {
+        return 1;
+    }
+
+    /* The first test also loads an allowed extension, for any back end. */
+    if (!macfuse_lacks_extension() || macfuse_names_backend(options)) {
+        return 0;
+    }
+
+    log_for_client((void *)c, AFPFSD, LOG_NOTICE,
+                   "macFUSE kernel extension not found, falling back to FSKit");
+    return 1;
+}
+
+/*!
+ * @brief Check that this Mac, macFUSE and build can serve an FSKit mount
+ *
+ * @param[in,out] c  the client, told why they cannot
+ * @returns 0, or -1 once the client has been told why
+ */
+static int check_fskit(struct afpfsd_client *c)
+{
+#if defined(__APPLE__) && FUSE_USE_VERSION >= 30
+    struct utsname os;
+
+    /* Darwin 25 is macOS 26, the first to take a network volume from FSKit. */
+    if (uname(&os) == 0 && strtol(os.release, NULL, 10) < 25) {
+        log_for_client((void *)c, AFPFSD, LOG_ERR,
+                       "FSKit needs macOS 26 or later" ALLOW_EXTENSION);
+        return -1;
+    }
+
+    if (macfuse_fskit_is_sound(fuse_pkgversion())) {
+        return 0;
+    }
+
+    log_for_client((void *)c, AFPFSD, LOG_ERR,
+                   "FSKit needs macFUSE 5.5.0 or later: an earlier one can "
+                   "damage small files" ALLOW_EXTENSION);
+#else
+    log_for_client((void *)c, AFPFSD, LOG_ERR,
+                   "FSKit needs macOS and a build with libfuse 3"
+                   ALLOW_EXTENSION);
+#endif
+    return -1;
+}
+
+/*!
  * @brief Check that a mount point and the FUSE device can take a mount
  *
  * libfuse serves /dev/fd/N, a mounted /dev/fuse descriptor, as is: the device
  * need not exist. A dead daemon's mount there, foreground or not, is released.
+ * An FSKit mount needs no device. It is refused while a macFUSE volume is
+ * there, and macFUSE makes a missing folder in /Volumes for it.
  *
  * @param[in,out] c           the client, told why a check fails
  * @param[in]     mountpoint  the mount point
+ * @param[in]     fskit       1 for an FSKit mount
  * @returns 0, or -1 once the client has been told why
  */
-static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
+static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint,
+                            int fskit)
 {
     struct stat st;
     unsigned int fd;
     int len = 0;
+
+    if (fskit && check_fskit(c) != 0) {
+        return -1;
+    }
 
     if (sscanf(mountpoint, "/dev/fd/%u%n", &fd, &len) == 1
             && (size_t) len == strlen(mountpoint)) {
@@ -748,7 +875,23 @@ static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
 
     release_dead_mount(mountpoint);
 
+    /* FSKit workaround (macfuse/macfuse#1201, closed): a volume whose daemon
+     * has ended still holds a stat() for a minute, macFUSE's daemon_timeout.
+     * So the mount table is asked first. */
+    if (fskit && macfuse_volume_on(mountpoint)) {
+        log_for_client((void *)c, AFPFSD, LOG_ERR,
+                       "%s has a macFUSE volume on it: unmount it first, "
+                       "with umount(8)", mountpoint);
+        return -1;
+    }
+
     if (stat(mountpoint, &st) != 0) {
+        if (fskit && errno == ENOENT
+                && strncmp(mountpoint, "/Volumes/", 9) == 0
+                && strchr(mountpoint + 9, '/') == NULL) {
+            return 0;
+        }
+
         log_for_client((void *)c, AFPFSD, LOG_ERR,
                        "Mount point %s does not exist: %s",
                        mountpoint, strerror(errno));
@@ -768,9 +911,13 @@ static int check_mountpoint(struct afpfsd_client *c, const char *mountpoint)
         return -1;
     }
 
+    if (fskit) {
+        return 0;
+    }
+
     if (stat(FUSE_DEVICE, &st)) {
-        log_for_client((void *)c, AFPFSD, LOG_ERR, "Could not find %s",
-                       FUSE_DEVICE);
+        log_for_client((void *)c, AFPFSD, LOG_ERR,
+                       "Could not find %s" ALLOW_EXTENSION, FUSE_DEVICE);
         return -1;
     }
 
@@ -801,6 +948,7 @@ static int process_mount(struct afpfsd_client * c)
     struct afp_server *held = NULL;
     struct afp_volume * volume;
     struct afp_connection_request conn_req;
+    int fskit;
     int ret;
     memcpy(&req, (void *)((uintptr_t)c->incoming_string + 1), sizeof(req));
 
@@ -823,8 +971,15 @@ static int process_mount(struct afpfsd_client * c)
         }
     }
 
-    if (check_mountpoint(c, req.mountpoint) != 0) {
+    fskit = choose_backend(c, req.fuse_options);
+
+    if (check_mountpoint(c, req.mountpoint, fskit) != 0) {
         goto error;
+    }
+
+    if (fskit && !macfuse_names_fskit(req.fuse_options)) {
+        log_for_client((void *)c, AFPFSD, LOG_WARNING,
+                       "The kernel extension is recommended: " HOW_TO_ALLOW);
     }
 
     log_for_client(NULL, AFPFSD, LOG_INFO,
@@ -887,12 +1042,13 @@ static int process_mount(struct afpfsd_client * c)
 
         arg->volume = volume;
         arg->changeuid = req.changeuid;
+        arg->fskit = fskit;
         snprintf(arg->fuse_options, sizeof(arg->fuse_options), "%s",
                  req.fuse_options);
         arg->holders = 2;
         gettimeofday(&tv, NULL);
         ts.tv_sec = tv.tv_sec;
-        ts.tv_sec += 5;
+        ts.tv_sec += fskit ? FSKIT_START_WAIT : START_WAIT;
         ts.tv_nsec = tv.tv_usec * 1000;
         pthread_mutex_init(&volume->startup_mutex, NULL);
         pthread_cond_init(&volume->startup_condition_cond, NULL);
@@ -921,6 +1077,12 @@ static int process_mount(struct afpfsd_client * c)
         }
 
         starting = volume->starting;
+
+        if (fskit && !starting) {
+            ret = await_volume(arg, ts.tv_sec);
+            starting = ret == ETIMEDOUT;
+        }
+
         arg->abandoned = starting && ret == ETIMEDOUT;
         fuse_result = arg->fuse_result;
         fuse_errno = arg->fuse_errno;
@@ -940,9 +1102,25 @@ static int process_mount(struct afpfsd_client * c)
         /* A mount still starting may succeed: its result is not known yet. */
         if (starting) {
             log_for_client((void *)c, AFPFSD, LOG_NOTICE,
-                           "Still trying to mount...");
+                           fskit ? "Still trying to mount through FSKit"
+                           ALLOW_EXTENSION : "Still trying to mount...");
             ret = AFPFSD_IPC_RESULT_OK;
             goto done;
+        }
+
+        /* FSKit workaround (no issue yet): macFUSE does not give its reason in
+         * errno, so the message names what most often stops such a mount. */
+        if (fskit && (fuse_result != 0
+                      || volume->mounted == AFP_VOLUME_UNMOUNTED)) {
+            volume->mounted = AFP_VOLUME_UNMOUNTED;
+            log_for_client((void *)c, AFPFSD, LOG_ERR,
+                           "macFUSE could not mount %s through FSKit. If no "
+                           "FUSE error above says why, check that you are not "
+                           "root, and that macFUSE is switched on in System "
+                           "Settings, General, Login Items & Extensions, By "
+                           "Category, File System Extensions" ALLOW_EXTENSION,
+                           req.mountpoint);
+            goto error;
         }
 
         switch (fuse_result) {
@@ -971,6 +1149,13 @@ static int process_mount(struct afpfsd_client * c)
                                "Mounting of volume %s from server %s succeeded.",
                                volume->volume_name_printable,
                                volume->server->server_name_printable);
+
+                if (fskit) {
+                    log_for_client((void *)c, AFPFSD, LOG_NOTICE,
+                                   "Mounted through FSKit: see afpc(1) for "
+                                   "its limits");
+                }
+
                 ret = AFPFSD_IPC_RESULT_OK;
                 goto done;
             }

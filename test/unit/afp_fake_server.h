@@ -20,7 +20,7 @@
 #define AFP_FAKE_SERVER_TOKEN "TOKEN123"
 /* The most connections a listening server serves. */
 #define AFP_FAKE_SERVER_MAX_CONNECTIONS 32
-/* Busy as afpd at its cap: the second connection refused unasked, */
+/* Busy as afpd at its cap: the session's connection refused unasked, */
 #define AFP_FAKE_SERVER_BUSY_AT_ACCEPT 1
 /* or the first DSIOpenSession refused in its answer, */
 #define AFP_FAKE_SERVER_BUSY_AT_OPEN 2
@@ -99,6 +99,8 @@ struct afp_fake_server {
     pthread_mutex_t lock;   /*!< guards the commands and the connections */
     int stopping;           /*!< whether the listener stops accepting */
     int connections[AFP_FAKE_SERVER_MAX_CONNECTIONS];
+    /*! whether each connection asked for the status and opened no session */
+    uint8_t status_only[AFP_FAKE_SERVER_MAX_CONNECTIONS];
     pthread_t connection_threads[AFP_FAKE_SERVER_MAX_CONNECTIONS];
     unsigned int accepted;  /*!< the connections accepted */
     uint8_t replay_cache;   /*!< whether sessions announce afpd's replay cache */
@@ -114,6 +116,7 @@ void afp_fake_server_stop(struct afp_fake_server *fake);
 int afp_fake_server_wait_held(struct afp_fake_server *fake);
 void afp_fake_server_release(struct afp_fake_server *fake);
 unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake);
+int afp_fake_server_connect_within(int fd, const struct sockaddr_in *addr);
 int afp_fake_server_listen(struct afp_fake_server *fake);
 void afp_fake_server_drop(struct afp_fake_server *fake);
 void afp_fake_server_stop_listening(struct afp_fake_server *fake);

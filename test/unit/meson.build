@@ -412,14 +412,27 @@ test(
     verbose: true,
 )
 
-path_conversion_allocs_test = executable(
-    'test_path_conversion_allocs',
+counted_conversion = static_library(
+    'counted_conversion',
     sources: files(
         '../../lib/codepage.c',
         '../../lib/unicode.c',
-        'test_path_conversion_allocs.c',
     ),
     include_directories: incdir,
+    dependencies: root_dependencies,
+    c_args: cflags
+    + [
+        '-Dmalloc=counted_malloc',
+        '-Dcalloc=counted_calloc',
+        '-Drealloc=counted_realloc',
+    ],
+)
+
+path_conversion_allocs_test = executable(
+    'test_path_conversion_allocs',
+    sources: files('test_path_conversion_allocs.c'),
+    include_directories: incdir,
+    link_with: counted_conversion,
     dependencies: root_dependencies,
     c_args: cflags,
 )
@@ -485,6 +498,22 @@ fuse_ipc_test = executable(
 test(
     'mount daemon command checks',
     fuse_ipc_test,
+    args: ['--tap'],
+    protocol: 'tap',
+    verbose: true,
+)
+
+macfuse_test = executable(
+    'test_macfuse',
+    sources: ['test_macfuse.c', '../../fuse/macfuse.c'],
+    include_directories: incdir,
+    link_with: libafpclient,
+    c_args: cflags,
+)
+
+test(
+    'macFUSE back end choice',
+    macfuse_test,
     args: ['--tap'],
     protocol: 'tap',
     verbose: true,
@@ -568,7 +597,10 @@ test(
 
 dsi_recv_test = executable(
     'test_dsi_recv',
-    sources: ['test_dsi_recv.c'],
+    sources: files(
+        'afp_fake_server.c',
+        'test_dsi_recv.c',
+    ),
     include_directories: incdir,
     link_with: libafpclient,
     dependencies: root_dependencies,

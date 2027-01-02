@@ -154,8 +154,9 @@ with the scripts in `contrib/scripts`, which read the CSV files of
         -z 0.00390625,0.0078125,0.015625,0.03125,0.0625,0.125,0.25,0.5,1,2,4,8,16,32,64,128,256 \
         -P /mnt/afpfs > speedtest.csv
 
-They are built on Linux with `-Dwith-testsuite=true`; see `vfs_lantest(1)`,
-`vfs_speedtest(1)` and [Benchmarking a mounted filesystem](docs/benchmarks.md).
+`-Dwith-testsuite=true` builds both on Linux, and `vfs_speedtest` without
+ServerCopy on macOS; see `vfs_lantest(1)`, `vfs_speedtest(1)` and
+[Benchmarking a mounted filesystem](docs/benchmarks.md).
 
 ## Differences with afpfs-ng
 

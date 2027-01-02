@@ -15,9 +15,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -38,10 +41,10 @@
 #define AFP_FAKE_SERVER_PIECE 4096U
 /* A write of one quantum and its command fit the largest request read. */
 #define AFP_FAKE_SERVER_QUANTUM (AFP_FAKE_SERVER_MAX_REQUEST - 64U)
-/* Waits for a connection or for bytes go in poll() slices, each looking
- * afresh: OpenBSD 8.0's accept() can miss a connection that completed, and
- * macOS's read() its socketpair peer's shutdown. */
+/* Waits go in poll() slices: OpenBSD 8.0's accept() and connect() can miss a
+ * completed connection, and macOS's read() a socketpair peer's shutdown. */
 #define AFP_FAKE_SERVER_SLICE_MS 50
+#define AFP_FAKE_SERVER_CONNECT_WAIT_MS 5000
 
 /*!
  * @brief Read len bytes from a stream that may deliver them in pieces
@@ -835,6 +838,35 @@ static void send_busy(const struct afp_fake_server *fake, int fd,
 }
 
 /*!
+ * @brief Refuse unasked the connection beside a status's, as afpd at its cap
+ *
+ * The connection that asked for no status is the session's, whichever was
+ * accepted first.
+ *
+ * @param[in,out] fake  the fake server
+ * @param[in]     fd    the status's connection
+ */
+static void refuse_beside_status(struct afp_fake_server *fake, int fd)
+{
+    int session = -1;
+    pthread_mutex_lock(&fake->lock);
+
+    for (unsigned int i = 0; i < fake->accepted && fake->refused == 0; i++) {
+        if (fake->connections[i] != fd && !fake->status_only[i]) {
+            session = fake->connections[i];
+            fake->refused = 1;
+        }
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+
+    if (session >= 0) {
+        send_busy(fake, session, 0);
+        shutdown(session, SHUT_RDWR);
+    }
+}
+
+/*!
  * @brief Answer DSIGetStatus and DSIOpenSession; a tickle gets no answer
  *
  * @param[in,out] fake     the fake server
@@ -866,7 +898,7 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
 
         for (int waited = 0; waited <= fake->hold_status_ms; waited++) {
             pthread_mutex_lock(&fake->lock);
-            accepted = fake->accepted + fake->refused;
+            accepted = fake->accepted;
             pthread_mutex_unlock(&fake->lock);
 
             if (accepted >= 2 || waited == fake->hold_status_ms) {
@@ -879,6 +911,11 @@ static int answer_dsi(struct afp_fake_server *fake, int fd,
         pthread_mutex_lock(&fake->lock);
         fake->status_sent_after = accepted;
         pthread_mutex_unlock(&fake->lock);
+
+        if (fake->busy == AFP_FAKE_SERVER_BUSY_AT_ACCEPT) {
+            refuse_beside_status(fake, fd);
+        }
+
         body_len = status_block(fake, body);
     } else if (request->command == DSI_DSIOpenSession) {
         int refuse = 0;
@@ -1004,6 +1041,26 @@ unsigned int afp_fake_server_open_access(const struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Note whether an accepted connection is a status's, with no session
+ *
+ * @param[in,out] fake    the fake server
+ * @param[in]     fd      the connection
+ * @param[in]     status  1 for a status's connection, 0 for a session's
+ */
+static void note_status(struct afp_fake_server *fake, int fd, int status)
+{
+    pthread_mutex_lock(&fake->lock);
+
+    for (unsigned int i = 0; i < fake->accepted; i++) {
+        if (fake->connections[i] == fd) {
+            fake->status_only[i] = (uint8_t) status;
+        }
+    }
+
+    pthread_mutex_unlock(&fake->lock);
+}
+
+/*!
  * @brief Answer the requests of one connection until it ends
  *
  * Each AFP request gets the answer fake's fields ask for, or kFPNoErr alone;
@@ -1056,6 +1113,11 @@ static void serve_connection(struct afp_fake_server *fake, int fd, int opened)
                 && header.command != DSI_DSIWrite) {
             free(payload);
             opened |= header.command == DSI_DSIOpenSession;
+
+            if (header.command == DSI_DSIGetStatus
+                    || header.command == DSI_DSIOpenSession) {
+                note_status(fake, fd, header.command == DSI_DSIGetStatus);
+            }
 
             if (header.flags == DSI_REQUEST
                     && answer_dsi(fake, fd, &header) < 0) {
@@ -1157,11 +1219,14 @@ static void *serve_accepted(void *arg)
 static void *accept_connections(void *arg)
 {
     struct afp_fake_server *fake = arg;
+    int nodelay = 1;
+    int reported = 0;
 
     for (;;) {
         struct accepted_connection *connection;
         struct pollfd pfd = { fake->listener, POLLIN, 0 };
         int stopping;
+        int error;
         int fd;
         pthread_mutex_lock(&fake->lock);
         stopping = fake->stopping;
@@ -1171,66 +1236,68 @@ static void *accept_connections(void *arg)
             return NULL;
         }
 
-        if (poll(&pfd, 1, AFP_FAKE_SERVER_SLICE_MS) <= 0) {
-            continue;
-        }
-
         fd = accept(fake->listener, NULL, NULL);
 
-        /* A connection its client ended before the accept is gone. */
-        if (fd < 0 && (errno == EAGAIN || errno == EINTR
-                       || errno == ECONNABORTED || errno == EPROTO)) {
-            continue;
-        }
-
         if (fd < 0) {
-            return NULL;
+            /* A connection its client ended before the accept is gone. */
+            if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED
+                    && errno != EPROTO && errno != reported) {
+                reported = errno;
+                fprintf(stderr, "fake server: accept() failed: %s\n",
+                        strerror(errno));
+            }
+
+            poll(&pfd, 1, AFP_FAKE_SERVER_SLICE_MS);
+            continue;
         }
 
         /* The BSDs give the connection the listener's O_NONBLOCK. */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+        /* As on afpd's sockets: a reply's body, written after its header,
+         * would else wait for the client's delayed ACK, 200 ms on NetBSD. */
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         pthread_mutex_lock(&fake->lock);
 
-        /* The refusal counts once it is sent, so a status that waits for a
-         * second connection goes after it. */
-        if (fake->busy == AFP_FAKE_SERVER_BUSY_AT_ACCEPT && !fake->stopping
-                && fake->accepted + fake->refused == 1) {
+        if (fake->stopping) {
             pthread_mutex_unlock(&fake->lock);
-            send_busy(fake, fd, 0);
             close(fd);
-            pthread_mutex_lock(&fake->lock);
-            fake->refused++;
+            return NULL;
+        }
+
+        if (fake->accepted == AFP_FAKE_SERVER_MAX_CONNECTIONS) {
             pthread_mutex_unlock(&fake->lock);
+            fprintf(stderr, "fake server: connection dropped: all %d places "
+                            "taken\n", AFP_FAKE_SERVER_MAX_CONNECTIONS);
+            close(fd);
             continue;
         }
 
-        if (fake->stopping
-                || fake->accepted == AFP_FAKE_SERVER_MAX_CONNECTIONS
-                || (connection = malloc(sizeof(*connection))) == NULL) {
-            stopping = fake->stopping;
+        if ((connection = malloc(sizeof(*connection))) == NULL) {
             pthread_mutex_unlock(&fake->lock);
+            fprintf(stderr, "fake server: connection dropped: no memory for "
+                            "its record\n");
             close(fd);
-
-            if (stopping) {
-                return NULL;
-            }
-
             continue;
         }
 
         connection->fake = fake;
         connection->fd = fd;
         fake->connections[fake->accepted] = fd;
+        error = pthread_create(&fake->connection_threads[fake->accepted],
+                               NULL, serve_accepted, connection);
 
-        if (pthread_create(&fake->connection_threads[fake->accepted], NULL,
-                           serve_accepted, connection) != 0) {
-            free(connection);
-            close(fd);
-        } else {
+        if (error == 0) {
             fake->accepted++;
         }
 
         pthread_mutex_unlock(&fake->lock);
+
+        if (error != 0) {
+            fprintf(stderr, "fake server: connection dropped: no thread: %s\n",
+                    strerror(error));
+            free(connection);
+            close(fd);
+        }
     }
 }
 
@@ -1325,6 +1392,43 @@ void afp_fake_server_stop(struct afp_fake_server *fake)
 }
 
 /*!
+ * @brief Connect a socket to a listener's address, within 5 s
+ *
+ * @param[in] fd    the socket, its flags as they were on return
+ * @param[in] addr  the address
+ * @returns 0, or -1
+ */
+int afp_fake_server_connect_within(int fd, const struct sockaddr_in *addr)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    int error = 0;
+    socklen_t len = sizeof(error);
+    int ret = -1;
+
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return -1;
+    }
+
+    if (connect(fd, (const struct sockaddr *) addr, sizeof(*addr)) == 0) {
+        ret = 0;
+    } else if (errno == EINPROGRESS) {
+        for (int waited = 0; waited < AFP_FAKE_SERVER_CONNECT_WAIT_MS;
+                waited += AFP_FAKE_SERVER_SLICE_MS) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+
+            if (poll(&pfd, 1, AFP_FAKE_SERVER_SLICE_MS) == 1) {
+                ret = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0
+                      && error == 0 ? 0 : -1;
+                break;
+            }
+        }
+    }
+
+    fcntl(fd, F_SETFL, flags);
+    return ret;
+}
+
+/*!
  * @brief Listen on the loopback address and serve every connection to it
  *
  * The caller zeroes the fake, then sets the fields that shape its answers.
@@ -1365,16 +1469,24 @@ int afp_fake_server_listen(struct afp_fake_server *fake)
 }
 
 /*!
- * @brief End the last accepted connection, a session's, from the server's side
+ * @brief End the session's connection from the server's side
+ *
+ * OpenBSD 8.0 may accept a connect's status connection after its session's.
  *
  * @param[in,out] fake  the fake server
  */
 void afp_fake_server_drop(struct afp_fake_server *fake)
 {
+    unsigned int i;
     pthread_mutex_lock(&fake->lock);
+    i = fake->accepted;
 
-    if (fake->accepted > 0) {
-        shutdown(fake->connections[fake->accepted - 1], SHUT_RDWR);
+    while (i > 0 && fake->status_only[i - 1]) {
+        i--;
+    }
+
+    if (i > 0) {
+        shutdown(fake->connections[i - 1], SHUT_RDWR);
     }
 
     pthread_mutex_unlock(&fake->lock);

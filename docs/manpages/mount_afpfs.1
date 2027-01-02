@@ -106,6 +106,16 @@ How long the kernel on Linux and
 .Fx
 answers that a name does not exist (default: 0, asked every time).
 The client keeps an absence for one to two seconds.
+.It Cm backend Ns = Ns Cm fskit | kernel
+On macOS, mount through Apple's FSKit, or through macFUSE's kernel extension
+alone.
+Without this option FSKit takes the place of a kernel extension that is
+missing.
+The
+.Fl O
+option in
+.Xr afpc 1
+has what FSKit needs and its limits.
 .El
 .It Ar afp_url
 The AFP URL to mount, in the format:

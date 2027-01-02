@@ -136,7 +136,20 @@ The macfuse cask runs the official installer. Allow its kernel extension as
 [the macFUSE website](https://macfuse.github.io/) describes. Install macFUSE 5.1.3 or later for the FUSE client.
 macFUSE 5.1.2 and earlier cannot write extended attributes, so copying files to a FUSE mount in the Finder fails.
 
-The FUSE library must be macFUSE. FUSE-T, the alternative without a kernel extension, reports version 1.2.9
+On macOS 26 and later, the FUSE client also works without the kernel extension, through Apple's FSKit.
+Install macFUSE 5.5.0 or later and switch *macFUSE* on in System Settings under General, Login Items & Extensions,
+By Category, File System Extensions. The kernel extension is the better choice: the client uses it wherever it is
+there. A mount that finds none uses FSKit, says so, and tells how to allow the extension:
+
+    macFUSE kernel extension not found, falling back to FSKit
+    The kernel extension is recommended: run /Library/Filesystems/macfuse.fs/Contents/Resources/load_macfuse and allow it in System Settings, Privacy & Security
+
+FSKit has limits that can cost data. Read the `-O` option in the *afpc*(1) manual page first. The FUSE option
+`backend=fskit` chooses FSKit on a Mac that has the kernel extension, and `backend=kernel` never uses FSKit.
+If macOS switches macFUSE off again after some mounts, follow
+[macFUSE's troubleshooting page](https://github.com/macfuse/macfuse/wiki/Troubleshooting).
+
+The FUSE library must be macFUSE. FUSE-T, which has no kernel extension either, reports version 1.2.9
 in its `fuse3.pc`, below the 3.0 the build requires. The [configure summary](#configuring-the-build) then
 shows *AFP FUSE client: NO*.
 
@@ -210,7 +223,7 @@ Installing.
 | `zeroconf`                  | `auto`       | `enabled` fails the configure step without a backend, `disabled` omits  |
 | `zeroconf-backend`          | `auto`       | `avahi` or `dnssd`, `auto` picks Avahi, or DNS-SD on macOS              |
 | `enable-docs`               | `true`       | install the manual pages and these guides                               |
-| `with-testsuite`            | `false`      | build the *vfs_lantest* and *vfs_speedtest* benchmark tools, Linux only |
+| `with-testsuite`            | `false`      | build *vfs_speedtest* (Linux, macOS) and *vfs_lantest* (Linux)          |
 | `pkg_config_path`           | empty        | additional pkg-config search directories                                |
 | `werror`                    | `true`       | treat compiler warnings as errors                                       |
 
@@ -288,7 +301,8 @@ leaves the install log root-owned, so use a build directory without one:
 
 Verify the installation by running `afpc version`, which every build installs. `afpcmd -h` and `afpc discover`
 work when the configure summary listed the command line client and Zeroconf discovery. Mounting with the
-FUSE client requires access to `/dev/fuse`. [Getting started](getting_started.html) covers the FUSE
+FUSE client requires access to `/dev/fuse`. On macOS it requires macFUSE instead, set up as
+[macOS with Homebrew](#macos-with-homebrew) describes. [Getting started](getting_started.html) covers the FUSE
 configuration.
 
 On Linux, a program that fails to start because `libafpsl.so.1` or `libafpclient.so.1` is missing has its
@@ -327,6 +341,8 @@ and stops them. The replaced programs and libraries must not be in use:
     afpc fs unmount /path/to/mountpoint
     afpc fs exit
     afpc sl exit
+
+On macOS, `umount /path/to/mountpoint` takes the place of the first command.
 
 Then install. Installing over a previous version replaces its files in place and removes nothing. Uninstall
 the previous version first when it came from a different build directory or prefix. Do the same when a

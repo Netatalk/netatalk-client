@@ -2075,7 +2075,8 @@ static struct fuse_operations afp_oper = {
  * @param[in] argc    count of argv
  * @param[in] argv    FUSE's arguments, the mount point among them
  * @param[in] volume  the volume, the mount's private data
- * @returns fuse_main()'s result
+ * @returns fuse_main()'s result, or 4, its "mounting failed", where it returns
+ *          0 though the mount never came up
  */
 int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
 {
@@ -2095,5 +2096,14 @@ int afp_fuse_main(int argc, char *argv[], struct afp_volume *volume)
 #endif
     fuse_capture_stderr_start();
     ret = fuse_main(argc, argv, &oper, (void *) volume);
+
+    /* FSKit workaround (macfuse/macfuse#1227, closed: it is by design): a mount
+     * that fails can end the loop before afp_init(), and libfuse then returns
+     * 0. Every other end has changed this state. */
+    if (ret == 0 && __atomic_load_n(&volume->mounted, __ATOMIC_ACQUIRE)
+            == AFP_VOLUME_MOUNTED) {
+        ret = 4;
+    }
+
     return ret;
 }

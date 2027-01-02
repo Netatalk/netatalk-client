@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -90,7 +91,10 @@ long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void))
 }
 
 /*!
- * @brief Allocate a zeroed buffer for the data transfers
+ * @brief Allocate a zeroed, page-aligned buffer for the data transfers
+ *
+ * The kernel cuts a FUSE write where a page of an unaligned buffer is
+ * absent, so the first write through one goes in pieces.
  *
  * @param[in] len  bytes
  *
@@ -98,12 +102,13 @@ long vfs_opt_number(const char *arg, long lo, long hi, void (*usage)(void))
  */
 char *vfs_zeroed(size_t len)
 {
-    char *p = calloc(1, len);
+    void *p;
 
-    if (p == NULL) {
+    if (posix_memalign(&p, (size_t)sysconf(_SC_PAGESIZE), len) != 0) {
         vfs_fatal_msg("cannot allocate a data buffer");
     }
 
+    memset(p, 0, len);
     return p;
 }
 
@@ -144,15 +149,39 @@ int vfs_open(const char *path, int flags)
  * @brief Leave the kernel no cached page of an open file
  *
  * A read that follows asks the filesystem behind the mount for its bytes.
+ * macOS has no posix_fadvise(): there msync() drops the pages, through a
+ * mapping of the file.
  */
 void vfs_uncache(int fd, const char *path)
 {
+#ifdef __APPLE__
+    struct stat st;
+    void *map;
+
+    if (fstat(fd, &st) != 0) {
+        vfs_fatal("fstat", path);
+    }
+
+    map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+
+    if (map == MAP_FAILED) {
+        vfs_fatal("mmap", path);
+    }
+
+    if (msync(map, (size_t)st.st_size, MS_INVALIDATE) != 0) {
+        vfs_fatal("msync", path);
+    }
+
+    munmap(map, (size_t)st.st_size);
+#else
     int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 
     if (rc != 0) {
         errno = rc;
         vfs_fatal("posix_fadvise", path);
     }
+
+#endif
 }
 
 /*!
@@ -197,12 +226,20 @@ void vfs_unlink(const char *path)
 
 /*!
  * @brief Create an empty regular file without opening it, as FPCreateFile
+ *
+ * macOS lets only root call mknod(), so there the file is opened and closed.
  */
 void vfs_mknod(const char *path)
 {
+#ifdef __APPLE__
+    vfs_close(vfs_open(path, O_WRONLY | O_CREAT | O_EXCL), path);
+#else
+
     if (mknod(path, S_IFREG | FILE_MODE, 0) != 0) {
         vfs_fatal("mknod", path);
     }
+
+#endif
 }
 
 /*!
@@ -284,12 +321,13 @@ void vfs_pread(int fd, char *buf, size_t len, off_t off, const char *path)
     }
 }
 
+#ifndef __APPLE__
 /*!
  * @brief Copy len bytes between two open files with copy_file_range()
  *
  * The kernel or the filesystem moves the data: an SMB or NFS server as a
  * server-side copy, a FUSE daemon through its copy_file_range operation,
- * otherwise the kernel itself.
+ * otherwise the kernel itself. macOS does not have this call.
  *
  * @param[in] in    source descriptor at its current offset
  * @param[in] out   destination descriptor at its current offset
@@ -317,6 +355,7 @@ void vfs_copy_range(int in, int out, size_t len, const char *path)
         len -= (size_t)n;
     }
 }
+#endif
 
 /*!
  * @brief Start the timed region

@@ -174,6 +174,5 @@ int main(int argc, char **argv)
         CHECK(strstr(last_log_message, "Could not pick a matching UAM") != NULL);
         afp_fake_server_stop_listening(&fake);
     }
-    libafpclient_register(NULL);
     return test_tap_finish();
 }

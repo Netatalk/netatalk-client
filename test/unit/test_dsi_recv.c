@@ -25,11 +25,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
+#include "afp_fake_server.h"
 #include "lib/afp_internal.h"
 #include "lib/afp_protocol.h"
 #include "lib/client.h"
@@ -58,9 +64,33 @@ static void discard_log(void *priv, enum logtypes logtype, int loglevel,
     }
 }
 
+/* Added to a nice value, which may be negative: 0 then says none yet */
+#define NICE_OFFSET 21
+
+/* The nice value of the loop's thread, once the loop has started */
+static int loop_nice;
+#ifdef __APPLE__
+/* Its quality-of-service class, known before the nice value */
+static unsigned int loop_class;
+#endif
+
+/*!
+ * @brief Take the priority of the loop's thread, which runs this as the loop
+ *        starts
+ */
+static void take_loop_priority(void)
+{
+#ifdef __APPLE__
+    __atomic_store_n(&loop_class, qos_class_self(), __ATOMIC_RELEASE);
+#endif
+    __atomic_store_n(&loop_nice, getpriority(PRIO_PROCESS, 0) + NICE_OFFSET,
+                     __ATOMIC_RELEASE);
+}
+
 /* The library's log lines would otherwise land in the TAP stream. */
 static struct libafpclient quiet_client = {
     .log_for_client = discard_log,
+    .loop_started = take_loop_priority,
 };
 
 /*!
@@ -121,6 +151,63 @@ static int utest_loop_start_wakes_every_waiter(void)
 
     return __atomic_load_n(&started, __ATOMIC_ACQUIRE) == 2 ? 0 : 3;
 }
+
+/*!
+ * @brief Take one priority step in a child, as the loop's thread does
+ *
+ * A system may refuse the step, to root in a container too, so the child's
+ * attempt says what the loop's thread can have.
+ *
+ * @returns the child's nice value with NICE_OFFSET added, or -1 without one
+ */
+static int nice_after_one_step(void)
+{
+    int status;
+    pid_t child = fork();
+
+    if (child == 0) {
+        (void) setpriority(PRIO_PROCESS, 0, getpriority(PRIO_PROCESS, 0) - 1);
+        _exit(getpriority(PRIO_PROCESS, 0) + NICE_OFFSET);
+    }
+
+    if (child < 0 || waitpid(child, &status, 0) != child
+            || !WIFEXITED(status)) {
+        return -1;
+    }
+
+    return WEXITSTATUS(status);
+}
+
+/*!
+ * @brief The loop's thread is one priority step above the program
+ *
+ * @param[in] expected  what nice_after_one_step() gave before the loop's start
+ * @returns 0, or 1 for another nice value or none within two seconds
+ */
+static int utest_loop_thread_is_one_step_up(int expected)
+{
+    for (int i = 0;
+            i < 200 && __atomic_load_n(&loop_nice, __ATOMIC_ACQUIRE) == 0; i++) {
+        sleep_ms(10);
+    }
+
+    return __atomic_load_n(&loop_nice, __ATOMIC_ACQUIRE) != expected;
+}
+
+#ifdef __APPLE__
+/*!
+ * @brief The loop's thread is one quality-of-service class above the default
+ *
+ * The check of its nice value has waited for both.
+ *
+ * @returns 0, or 1 for another class
+ */
+static int utest_loop_thread_is_one_class_up(void)
+{
+    return __atomic_load_n(&loop_class, __ATOMIC_ACQUIRE)
+           != QOS_CLASS_USER_INITIATED;
+}
+#endif
 
 /*!
  * @brief The loop's wake-up keeps its handler through a delivery
@@ -888,43 +975,6 @@ static int accept_within(int fd)
     return -1;
 }
 
-/*!
- * @brief Connect a socket to a listener's address, within SOCKET_WAIT_MS
- *
- * @param[in] fd    the socket, in blocking mode again on return
- * @param[in] addr  the address
- * @returns 0, or -1
- */
-static int connect_within(int fd, const struct sockaddr_in *addr)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    int error = 0;
-    socklen_t len = sizeof(error);
-    int ret = -1;
-
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        return -1;
-    }
-
-    if (connect(fd, (const struct sockaddr *) addr, sizeof(*addr)) == 0) {
-        ret = 0;
-    } else if (errno == EINPROGRESS) {
-        for (int waited = 0; waited < SOCKET_WAIT_MS;
-                waited += SOCKET_SLICE_MS) {
-            struct pollfd pfd = { fd, POLLOUT, 0 };
-
-            if (poll(&pfd, 1, SOCKET_SLICE_MS) == 1) {
-                ret = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0
-                      && error == 0 ? 0 : -1;
-                break;
-            }
-        }
-    }
-
-    fcntl(fd, F_SETFL, flags);
-    return ret;
-}
-
 /*! A run of the receiver on its own thread, and its result. */
 struct receive_call {
     struct afp_server *server;
@@ -1611,7 +1661,7 @@ static int utest_disconnect_shuts_the_write_side(void)
     s.server->fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (s.server->fd < 0
-            || connect_within(s.server->fd, &l.addr) != 0
+            || afp_fake_server_connect_within(s.server->fd, &l.addr) != 0
             || (s.peer = accept_within(l.fd)) < 0) {
         ret = 3;
     } else {
@@ -2175,25 +2225,29 @@ static int utest_reply_of_another_command_is_dropped(void)
 }
 
 /*!
- * @brief Accept one connection and close it unanswered
+ * @brief Accept a connect's two connections and close them unanswered
+ *
+ * OpenBSD 8.0 may accept the session's before the status's.
  *
  * @param[in] listener  the listener
  * @returns NULL
  */
 static void *accept_and_close(void *listener)
 {
-    int fd = accept_within(*(int *) listener);
+    for (int i = 0; i < 2; i++) {
+        int fd = accept_within(*(int *) listener);
 
-    if (fd >= 0) {
-        close(fd);
+        if (fd >= 0) {
+            close(fd);
+        }
     }
 
     return NULL;
 }
 
 /*!
- * @brief Open a listener whose server closes its one connection unanswered,
- *        and a server to connect to it
+ * @brief Open a listener whose server closes a connect's two connections
+ *        unanswered, and a server to connect to it
  *
  * A connect that fails before it connects leaves the acceptor waiting, so a
  * test joins it only after a connect that reached it.
@@ -3125,7 +3179,7 @@ static int small_tcp_pair(struct listener *l, int *client, int *peer)
     if (setsockopt(*client, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) != 0
             || setsockopt(l->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size))
             != 0
-            || connect_within(*client, &l->addr) != 0) {
+            || afp_fake_server_connect_within(*client, &l->addr) != 0) {
         close(*client);
         return -1;
     }
@@ -5037,12 +5091,19 @@ static int utest_request_takes_its_connections_id(void)
  */
 int main(int argc, char **argv)
 {
+    int one_step_up = nice_after_one_step();
     test_tap_init(argc, argv);
     /* A write to a peer the test has closed must fail, not end the test. */
     signal(SIGPIPE, SIG_IGN);
     libafpclient_register(&quiet_client);
     TEST_int(utest_loop_start_wakes_every_waiter(), 0,
              "the loop's start wakes every thread waiting for it");
+    TEST_int(utest_loop_thread_is_one_step_up(one_step_up), 0,
+             "the loop's thread is one priority step up where that is allowed");
+#ifdef __APPLE__
+    TEST_int(utest_loop_thread_is_one_class_up(), 0,
+             "the loop's thread is one class above the default");
+#endif
     TEST_int(utest_wake_up_keeps_its_handler(), 0,
              "the loop's wake-up keeps its handler through a delivery");
     TEST_int(utest_tickle_with_pending_id_is_a_request(), 0,

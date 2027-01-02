@@ -1,0 +1,151 @@
+name: macOS
+
+on:
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - 'AUTHORS'
+      - 'BUGS'
+      - 'COPYING'
+      - 'INSTALL.md'
+      - 'NEWS'
+      - 'README.md'
+      - 'TODO'
+
+  # perf.yml runs it for every pull request, as its dashboard shows the
+  # speedtest's results.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  NETATALK_REF: 2ac88c1345b7e798a91280b655904bb68adafd34
+  MACFUSE_VERSION: 5.5.0
+  MACFUSE_SHA256: 92c21ef2db4199bcf5bddc8e6efb57b23ecb9715f74ab38cba2c77ab226d3830
+
+jobs:
+  fskit-mount:
+    name: FSKit mount tests - macOS 26 (Apple Silicon)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      AFP_TEST_SHARE_DIR: /private/tmp/afpfs_test
+      SPEEDTEST_SHARE_DIR: /private/tmp/speedtest
+    steps:
+      # A hosted runner's programs have a low priority, and macOS holds those back
+      - name: Switch off macOS's throttle for low-priority programs
+        run: sudo sysctl debug.lowpri_throttle_enabled=0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install \
+            bstring cmark-gfm cracklib iniparser libev libgcrypt \
+            libiconv meson openldap talloc
+      - name: Install macFUSE
+        run: |
+          image="$RUNNER_TEMP/macfuse.dmg"
+          curl --proto '=https' --location --fail --silent --show-error -o "$image" \
+            "https://github.com/macfuse/macfuse/releases/download/macfuse-$MACFUSE_VERSION/macfuse-$MACFUSE_VERSION.dmg"
+          echo "$MACFUSE_SHA256  $image" | shasum -a 256 -c -
+          hdiutil attach "$image" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/macfuse"
+          sudo installer -pkg "$RUNNER_TEMP/macfuse/Extras/macFUSE $MACFUSE_VERSION.pkg" -target /
+      - name: Build and install the client
+        run: |
+          meson setup build -Dbuildtype=release -Dwith-testsuite=true
+          meson compile -C build
+          sudo meson install -C build
+      - name: Test the speedtest tool
+        timeout-minutes: 5
+        run: meson test -C build --print-errorlogs 'vfs_speedtest CSV layout'
+      - name: Checkout netatalk at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: Netatalk/netatalk
+          ref: ${{ env.NETATALK_REF }}
+          path: netatalk
+      - name: Build and install netatalk
+        env:
+          PKG_CONFIG_PATH: /opt/homebrew/lib/pkgconfig
+          DYLD_LIBRARY_PATH: /opt/homebrew/lib
+        run: |
+          # Its launchd service would start at once and hold the port.
+          meson setup netatalk/build netatalk -Dbuildtype=release \
+            -Dwith-homebrew=true -Dwith-init-style=none
+          meson compile -C netatalk/build
+          sudo meson install -C netatalk/build
+      - name: Serve two volumes to guests
+        id: server
+        timeout-minutes: 2
+        run: |
+          mkdir "$AFP_TEST_SHARE_DIR" "$SPEEDTEST_SHARE_DIR"
+          cat > "$RUNNER_TEMP/afp.conf" << EOF
+          [Global]
+          afp listen = 127.0.0.1
+          guest account = $(id -un)
+          uam list = uams_guest.so
+          cnid scheme = sqlite
+          log file = $RUNNER_TEMP/afpd.log
+          log level = default:info
+          spotlight = no
+          zeroconf = no
+
+          [afpfs_test]
+          path = $AFP_TEST_SHARE_DIR
+
+          [speedtest]
+          path = $SPEEDTEST_SHARE_DIR
+          EOF
+          sudo "$(brew --prefix)/sbin/netatalk" -F "$RUNNER_TEMP/afp.conf"
+          until nc -z 127.0.0.1 548; do
+            sleep 1
+          done
+      - name: Test a mount with macFUSE's file system extension off
+        timeout-minutes: 3
+        env:
+          AFP_TEST_FSKIT_OFF: 1
+        run: prove -v test/integration/test_macos_fskit.t
+      - name: Switch macFUSE's file system extensions on
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 2
+        run: sh .github/scripts/enable_macfuse_fskit.sh
+      - name: Test mounts through FSKit
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 15
+        run: prove -v test/integration/test_macos_fskit.t
+      # For the dashboard, which a pull request from a fork or by Dependabot does
+      # not have.
+      - name: Run vfs_speedtest on this client's mount and on Apple's
+        id: speedtest
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+        timeout-minutes: 30
+        run: bash test/perf/macos_speedtest.sh sweep speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
+      # FSKit workaround (macfuse/macfuse#1246): after heavy writes an unmount, with
+      # which the count begins, can take an hour. The sweep's figures do not wait for it.
+      - name: Count the TCP segments of a file on each mount
+        if: ${{ steps.speedtest.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash test/perf/macos_speedtest.sh count speedtest "$SPEEDTEST_SHARE_DIR" "$RUNNER_TEMP/speedtest-macos"
+      - name: Upload speedtest results
+        if: ${{ !cancelled() && steps.speedtest.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speedtest-macos
+          path: ${{ runner.temp }}/speedtest-macos
+          retention-days: 30
+      - name: Show the logs
+        if: failure()
+        timeout-minutes: 3
+        run: |
+          # Each connect that the speedtest times leaves an "exited 4"
+          sudo grep -v 'exited 4$' "$RUNNER_TEMP/afpd.log" | tail -100 || true
+          log show --last 20m --style compact --predicate \
+            'process CONTAINS "io.macfuse" OR process == "fskitd" OR process == "afpfsd" OR sender IN {"afpfs", "asp_tcp"}' \
+            | tail -2000

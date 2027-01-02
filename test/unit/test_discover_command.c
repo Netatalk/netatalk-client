@@ -57,14 +57,15 @@ int main(int argc, char **argv)
     char output[4096];
     char host[256];
     uint16_t port = 0;
+    /* Discover waits its time out: 100 ms leave room for a busy machine. */
     char *json_argv[] = {
-        "discover", "--json", "--timeout", "5", NULL,
+        "discover", "--json", "--timeout", "100", NULL,
     };
     char *verbose_argv[] = {
-        "discover", "--verbose", "--timeout", "5", NULL,
+        "discover", "--verbose", "--timeout", "100", NULL,
     };
     char *human_argv[] = {
-        "discover", "--timeout", "5", NULL,
+        "discover", "--timeout", "100", NULL,
     };
     char *afpc_help_argv[] = {
         "discover", "--help", NULL,

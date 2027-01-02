@@ -22,7 +22,7 @@ runs:
   using: composite
   steps:
     - name: Publish to gh-pages branch
-      shell: sh
+      shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         GH_REPO: ${{ github.repository }}
@@ -32,6 +32,7 @@ runs:
         COMMIT_PREFIX: ${{ inputs.commit-prefix }}
       run: |
         set -e
+        trap 'rm -rf "$GITHUB_WORKSPACE/gh-pages"' EXIT
         # Full clone (not --depth 1) so the prune below can read file age
         # from git commit timestamps.
         git clone --branch gh-pages \
@@ -57,13 +58,13 @@ runs:
         git diff --cached --quiet && echo "No chart change to commit" && exit 0
         git commit -m "${COMMIT_PREFIX}: chart for PR ${PR_NUMBER}"
         pushed=0
-        for attempt in 1 2 3; do
+        for attempt in $(seq 10); do
           if git push origin gh-pages; then
             pushed=1
             break
           fi
           echo "gh-pages push rejected (attempt ${attempt}); rebasing..."
-          git pull --rebase origin gh-pages
-          sleep $((attempt * 3))
+          sleep $((RANDOM % 10 + 1))
+          git pull --rebase origin gh-pages || true
         done
         [ "$pushed" = "1" ] || { echo "ERROR: gh-pages push failed after retries" >&2; exit 1; }

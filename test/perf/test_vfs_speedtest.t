@@ -20,6 +20,10 @@ my ($tool) = @ARGV;
 $tool = File::Spec->rel2abs($tool);
 -x $tool or BAIL_OUT("vfs_speedtest is not executable: $tool");
 
+# macOS has no copy_file_range(), which ServerCopy needs.
+my @operations = qw(Read Write Copy);
+push @operations, 'ServerCopy' if $^O ne 'darwin';
+
 my $dir      = tempdir(CLEANUP => 1);
 my $ops      = qr/(?:Read|Write|Copy|ServerCopy)/;
 my $run_re   = qr/^$ops,\d+,\d+\.\d{3},\d+,\d+\.\d\d$/;
@@ -28,7 +32,7 @@ my $row_8k   = qr/^8192,0\.008,(?:\d+\.\d\d,){4}\d+\.\d,\d+\.\d$/;
 my $row_1m   = qr/^1048576,1\.000,(?:\d+\.\d\d,){4}\d+\.\d,\d+\.\d$/;
 my $header   = "file_size_bytes,file_size_mb,mean_throughput_mbs,median_throughput_mbs,"
   . "min_throughput_mbs,max_throughput_mbs,stddev_ms,mean_time_ms\n";
-my @sweep = ('-c', '-n', '3', '-z', '0.0078125,1', '-f', 'Read,Write,Copy,ServerCopy', '-P', $dir);
+my @sweep = ('-c', '-n', '3', '-z', '0.0078125,1', '-f', join(',', @operations), '-P', $dir);
 
 # Run the tool and return its stdout lines and exit code; stderr passes
 # through to the harness.
@@ -72,16 +76,16 @@ is($summary_rows, 0, 'single: one size prints no summary block');
 is(leftovers(), 0, 'single: the test directory is removed');
 
 # -----------------------------------------------------------------------
-# sweep: four operations over two sizes, three measured runs each
+# sweep: every operation over two sizes, three measured runs each
 # -----------------------------------------------------------------------
 ($out, $rc) = run_tool(@sweep);
 is($rc, 0, 'sweep: run exits 0');
 @runs = grep {/$run_re/} @$out;
-is(scalar @runs, 24, 'sweep: 4 operations x 2 sizes x 3 runs');
+is(scalar @runs, @operations * 2 * 3, 'sweep: every operation x 2 sizes x 3 runs');
 my @stats = grep {/$stats_re/} @$out;
-is(scalar @stats, 40, 'sweep: five statistics rows per operation and size');
+is(scalar @stats, @operations * 2 * 5, 'sweep: five statistics rows per operation and size');
 
-for my $op (qw(Read Write Copy ServerCopy)) {
+for my $op (@operations) {
     my ($i) = grep { $out->[$_] eq "# File Size Performance Summary for $op\n" } 0 .. $#$out;
     ok(defined $i, "sweep: summary block for $op");
     is($out->[$i + 1], $header, "sweep: $op summary header");
@@ -90,5 +94,14 @@ for my $op (qw(Read Write Copy ServerCopy)) {
 }
 
 is(leftovers(), 0, 'sweep: the test directory is removed');
+
+# -----------------------------------------------------------------------
+# refused: ServerCopy where the system has no call for it
+# -----------------------------------------------------------------------
+if ($^O eq 'darwin') {
+    ($out, $rc) = run_tool('-c', '-d', '1', '-f', 'ServerCopy', '-P', $dir);
+    is($rc,         2, 'refused: ServerCopy on macOS exits 2');
+    is(leftovers(), 0, 'refused: the test directory is removed');
+}
 
 done_testing;
