@@ -28,7 +28,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #include "afp_internal.h"
 #include "compat.h"
@@ -508,6 +512,13 @@ int afp_main_loop(int command_fd)
     struct sigaction wake;
     main_thread = pthread_self();
     main_thread_valid = 1;
+    /* Every read and write waits for this thread: one step above other
+     * programs, where the system lets its user take one. */
+    (void) setpriority(PRIO_PROCESS, 0, getpriority(PRIO_PROCESS, 0) - 1);
+#ifdef __APPLE__
+    /* A class needs no right: this is the one above the default. */
+    (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     pthread_mutex_lock(&rds_mutex);
     FD_ZERO(&rds);
     pthread_mutex_unlock(&rds_mutex);
