@@ -1,55 +1,55 @@
 apple_segments_macos.read.segments:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 728.1
+  ts: '2027-01-02T04:52:49Z'
+  value: 728
 apple_segments_macos.read.short:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 4.3
+  ts: '2027-01-02T04:52:49Z'
+  value: 4.2
 apple_segments_macos.write.segments:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 726.1
+  ts: '2027-01-02T04:52:49Z'
+  value: 726
 apple_segments_macos.write.short:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 2.2
+  ts: '2027-01-02T04:52:49Z'
+  value: 2
 apple_speedtest_macos.copy.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 166
+  ts: '2027-01-02T04:52:49Z'
+  value: 174
 apple_speedtest_macos.copy.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 143
+  ts: '2027-01-02T04:52:49Z'
+  value: 153
 apple_speedtest_macos.copy.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 433
+  ts: '2027-01-02T04:52:49Z'
+  value: 494
 apple_speedtest_macos.read.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 281
+  ts: '2027-01-02T04:52:49Z'
+  value: 312
 apple_speedtest_macos.read.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 231
+  ts: '2027-01-02T04:52:49Z'
+  value: 239
 apple_speedtest_macos.read.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 566
+  ts: '2027-01-02T04:52:49Z'
+  value: 661
 apple_speedtest_macos.write.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 357
+  ts: '2027-01-02T04:52:49Z'
+  value: 355
 apple_speedtest_macos.write.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 323
+  ts: '2027-01-02T04:52:49Z'
+  value: 313
 apple_speedtest_macos.write.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 990
+  ts: '2027-01-02T04:52:49Z'
+  value: 1000
 lantest.avg_op_time_us:
 - pr: 385
   ts: '2026-10-21T08:06:52Z'
@@ -2481,20 +2481,20 @@ segments_2ms.write.short:
   value: 1
 segments_macos.read.segments:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 726
+  ts: '2027-01-02T04:52:49Z'
+  value: 726.4
 segments_macos.read.short:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 3.1
+  ts: '2027-01-02T04:52:49Z'
+  value: 3.9
 segments_macos.write.segments:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 726.3
+  ts: '2027-01-02T04:52:49Z'
+  value: 726.2
 segments_macos.write.short:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 2.4
+  ts: '2027-01-02T04:52:49Z'
+  value: 2.3
 smb_lantest.avg_op_time_us:
 - pr: 385
   ts: '2026-10-21T08:06:52Z'
@@ -9426,37 +9426,37 @@ speedtest_2ms.write.peak_mean_mbs:
   value: 388
 speedtest_macos.copy.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 75
+  ts: '2027-01-02T04:52:49Z'
+  value: 85
 speedtest_macos.copy.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 64
+  ts: '2027-01-02T04:52:49Z'
+  value: 67
 speedtest_macos.copy.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 156
+  ts: '2027-01-02T04:52:49Z'
+  value: 177
 speedtest_macos.read.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 270
+  ts: '2027-01-02T04:52:49Z'
+  value: 286
 speedtest_macos.read.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
+  ts: '2027-01-02T04:52:49Z'
   value: 230
 speedtest_macos.read.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 674
+  ts: '2027-01-02T04:52:49Z'
+  value: 805
 speedtest_macos.write.avg_max_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 104
+  ts: '2027-01-02T04:52:49Z'
+  value: 123
 speedtest_macos.write.avg_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 86
+  ts: '2027-01-02T04:52:49Z'
+  value: 95
 speedtest_macos.write.peak_mean_mbs:
 - pr: 461
-  ts: '2027-01-02T04:19:50Z'
-  value: 193
+  ts: '2027-01-02T04:52:49Z'
+  value: 241
