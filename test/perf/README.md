@@ -259,6 +259,14 @@ one mount and then on the other. The one that is first changes each time, so a
 change in the runner's speed slows both alike. The ratio Netatalk-client/Apple is
 above 1.00 where this client was faster.
 
+A hosted runner starts the job's programs in macOS's class "utility", at priority
+20 where a user's have 31. macOS puts such a program to sleep for 40 ms when it
+uses a device that a program of a higher class has just used. Every macOS job
+switches that off as it starts (`debug.lowpri_throttle_enabled=0`), as a user's
+programs never wait like that. Nothing switches it on again, as the runner is gone
+after the job. It restores what a user has, and is no setting for a user to copy.
+The step's log has the setting, and the class and the I/O tier of the programs.
+
 The write figures rest on `close` returning only once the server has every byte.
 The script checks that on both mounts before the sweep, with 20 ms added each way,
 and stops where it does not hold.

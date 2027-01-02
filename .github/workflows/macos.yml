@@ -35,6 +35,9 @@ jobs:
       AFP_TEST_SHARE_DIR: /private/tmp/afpfs_test
       SPEEDTEST_SHARE_DIR: /private/tmp/speedtest
     steps:
+      # A hosted runner's programs have a low priority, and macOS holds those back
+      - name: Switch off macOS's throttle for low-priority programs
+        run: sudo sysctl debug.lowpri_throttle_enabled=0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

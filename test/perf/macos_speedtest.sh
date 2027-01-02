@@ -192,6 +192,22 @@ link_counters() {
     sudo dnctl show
 }
 
+# The limits that this script, the server and the client run under. A hosted runner
+# starts the job's programs in the class "utility", at priority 20 where a user's
+# have 31. Their I/O is of tier 1: macOS puts such a program to sleep for 40 ms when
+# it uses a device that one of tier 0 has just used. A user's programs are never held
+# back, so the job switches that off as it starts.
+limits() {
+    local process
+    echo "*** The limits of the programs:"
+    sysctl debug.lowpri_throttle_enabled
+
+    for process in $$ $(pgrep 'afpd|afpfsd'); do
+        echo "$(ps -o pri= -o comm= -p "$process")," \
+            "$(sudo taskinfo "$process" | grep -E 'eff (qos clamp|iotier)' | xargs)"
+    done
+}
+
 on_client() {
     sweep client "$client" "$@"
 }
@@ -261,6 +277,7 @@ queues=$(mktemp)
 tcp_before=$(mktemp)
 tcp_statistics > "$tcp_before"
 trap link_counters EXIT
+limits
 
 for size in $sizes; do
     for operation in Read Write Copy; do
@@ -281,7 +298,8 @@ for size in $sizes; do
 done
 
 cat > "$out/notes.md" << EOF
-Server: netatalk \`$NETATALK_REF\` · TCP connect: $(median < "$out/connects") ms \
+Server: netatalk \`$NETATALK_REF\` · priority of the job's programs: $(ps -o pri= -p $$ | xargs), a user's have 31 · \
+TCP connect: $(median < "$out/connects") ms \
 ($(sort -n "$out/connects" | head -1) to $(sort -n "$out/connects" | tail -1)) · \
 macFUSE's extension was busy in $busy of the $turns turns of Apple's client · \
 runs that stalled, over three times their median and 10 ms beyond it: $(stalled "$out/client.csv"), \
